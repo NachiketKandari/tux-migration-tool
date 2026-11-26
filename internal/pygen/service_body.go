@@ -846,6 +846,7 @@ func (e *svcEmitter) emitAssign(b *strings.Builder, s *pystmt.Stmt) {
 }
 
 func (e *svcEmitter) emitIf(b *strings.Builder, s *pystmt.Stmt) {
+	s = e.hoistConditionAssign(b, s)
 	e.line(b, "if %s:", e.cond(b, s))
 	e.indent++
 	if len(s.Body) == 0 {
@@ -862,7 +863,8 @@ func (e *svcEmitter) emitElse(b *strings.Builder, list []pystmt.Stmt) {
 		return
 	}
 	if len(list) == 1 && list[0].Kind == pystmt.If && list[0].Chain == pystmt.ChainElseIf {
-		e.line(b, "elif %s:", e.cond(b, &list[0]))
+		arm := e.hoistConditionAssign(b, &list[0])
+		e.line(b, "elif %s:", e.cond(b, arm))
 		e.indent++
 		if len(list[0].Body) == 0 {
 			e.line(b, "pass")
@@ -952,6 +954,87 @@ func (e *svcEmitter) cond(b *strings.Builder, s *pystmt.Stmt) string {
 		return "False"
 	}
 	return r.Text
+}
+
+// hoistConditionAssign rewrites C's assignment-inside-condition
+// (`if ((p = alloc()) == NULL)`) into an assignment statement followed by a
+// condition on the assigned name. Python has no assignment expression with
+// this shape, so emitting the C tree verbatim is a syntax error.
+func (e *svcEmitter) hoistConditionAssign(b *strings.Builder, s *pystmt.Stmt) *pystmt.Stmt {
+	lhs, rhs, cond, ok := splitConditionAssign(s.CondText)
+	if !ok {
+		return s
+	}
+	r := pystmt.RenderExprText(rhs)
+	if !r.OK() {
+		e.todoAt(b, "assign-in-cond", strings.Join(r.TODOs, "; ")+" — "+oneLine(s.CondText), s.Span.StartLine)
+		return s
+	}
+	e.line(b, "%s = %s  # legacy assignment inside a condition", lhs, r.Text)
+	parsed := pred.Parse(cond)
+	s2 := *s
+	s2.CondText = cond
+	s2.Cond = &parsed
+	return &s2
+}
+
+var condAssignRE = regexp.MustCompile(`\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*=`)
+
+// splitConditionAssign finds the first `(<ident> = <rhs>)` group and returns
+// the name, the right-hand side, and the condition with the group replaced by
+// the name. It deliberately handles only a simple identifier on the left; a
+// compound target stays untouched.
+func splitConditionAssign(text string) (lhs, rhs, cond string, ok bool) {
+	loc := condAssignRE.FindStringSubmatchIndex(text)
+	if loc == nil {
+		return "", "", "", false
+	}
+	open := loc[0]
+	lhs = text[loc[2]:loc[3]]
+	// The regexp matches `=` too; reject `==`.
+	eq := loc[1] - 1
+	if eq+1 < len(text) && text[eq+1] == '=' {
+		return "", "", "", false
+	}
+	depth, quote := 0, byte(0)
+	close := -1
+	for i := open; i < len(text); i++ {
+		c := text[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				close = i
+			}
+		}
+		if close >= 0 {
+			break
+		}
+	}
+	if close < 0 {
+		return "", "", "", false
+	}
+	inner := text[open+1 : close]
+	eq = strings.Index(inner, "=")
+	if eq < 0 {
+		return "", "", "", false
+	}
+	rhs = strings.TrimSpace(inner[eq+1:])
+	if rhs == "" {
+		return "", "", "", false
+	}
+	cond = text[:open] + lhs + text[close+1:]
+	return lhs, rhs, cond, true
 }
 
 func (e *svcEmitter) emitWhile(b *strings.Builder, s *pystmt.Stmt) {
