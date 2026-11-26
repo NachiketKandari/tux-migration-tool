@@ -9,6 +9,7 @@
                 cur.execute({{.Const}})
 {{- end}}
                 row = cur.fetchone()
+                self._record({{.Const}}, "read", {{.BindNames}}, rowcount=1 if row is not None else 0)
 {{- if .NoRowsIsError}}
                 if row is None:
                     # The legacy guard read `SQLCODE != 0` (or the bare

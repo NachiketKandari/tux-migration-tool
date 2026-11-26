@@ -66,7 +66,7 @@ Deliverable shape (violations are rejected by automated gates):
 - Implement EVERY block of the orchestration contract, in order, with the SAME control flow the code view shows: same loops, same branches, same state initializations and resets. Do not drop, merge, reorder, or summarize blocks or branches. A branch you consider dead still gets implemented.
 - Every repository method listed under "must call" MUST be called in the body at least once, under the same condition the code view shows for it.
 - Mirror the userlog sites as logger.info/logger.debug calls (debug-gated ones -> logger.debug); wrap the orchestration in try/except Exception -> logger.error + raise. Never swallow exceptions.
-- The entrypoint must be def ` + p.Entrypoint + `(self, workers: int = 1) -> Dict[str, Any]: returning {"status": "SUCCESS", ...} with per-block counts.
+- The entrypoint must be def ` + p.Entrypoint + `(self, process_date: Any = None, workers: int = 1) -> BatchResult: returning self._result("SUCCESS", **counts) with per-block counts.
 - Preserve legacy quirks verbatim (even suspicious arithmetic) with a NOTE comment flagging them for review.
 - If you need a small state holder, use plain local variables or a nested plain class (dataclasses/typing imports are NOT available). No time.sleep, no retry logic of your own.`
 }
@@ -230,7 +230,7 @@ func contractIssues(p *pyplan.Plan, body string) []pychk.Issue {
 	var issues []pychk.Issue
 	if !strings.Contains(body, "def "+p.Entrypoint+"(") {
 		issues = append(issues, pychk.Issue{
-			Msg: "orchestration contract: the body must define " + p.Entrypoint + "(self, workers: int = 1) -> Dict[str, Any]"})
+			Msg: "orchestration contract: the body must define " + p.Entrypoint + "(self, process_date: Any = None, workers: int = 1) -> BatchResult"})
 	}
 	for _, m := range p.Repo {
 		if !strings.Contains(body, "."+m.Name+"(") {

@@ -180,7 +180,7 @@ def attempt(repo, method):
 
 def stmt_count(repo_cls):
     return len([n for n, _ in inspect.getmembers(repo_cls, predicate=inspect.isfunction)
-                if not n.startswith("_") and n != "transaction"])
+                if not n.startswith("_") and n not in ("transaction", "trace_text")])
 
 
 # ===========================================================================
@@ -412,8 +412,8 @@ else:
         suite.check("%s runs to completion against a finite result set" % ENTRY,
                     error is None, error or "")
         if error is None:
-            suite.check("%s returns a summary mapping" % ENTRY,
-                        isinstance(outcome, dict), repr(outcome))
+            suite.check("%s returns a BatchResult (or summary mapping)" % ENTRY,
+                        isinstance(outcome, dict) or hasattr(outcome, "status"), repr(outcome))
             suite.eq("every transaction the run opened ended inside it",
                      len(run.txn_ends), len(run.modes))
             suite.check("the run opened at least one transaction",

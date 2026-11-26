@@ -66,6 +66,9 @@ type repoData struct {
 	OutBinds    []string
 	HasOutBinds bool
 	BindAll     string
+	// BindNames is the bind set as a Python list literal, for the repository
+	// trace (`binds=['sql_a', ...]`) — names only, never values.
+	BindNames string
 	// NoRowsIsError mirrors the legacy SQLCODE guard's polarity: does an
 	// empty result count as a failure? The templates use it to decide whether
 	// a single-row fetch that came back empty raises or returns None.
@@ -105,7 +108,8 @@ func renderRepoMethod(prov templates.Provider, p *pyplan.Plan, m pyplan.RepoMeth
 		ReadMode: p.Wrapper.ReadMode, WriteMode: p.Wrapper.WriteMode,
 		Binds: m.Binds, HasBinds: len(m.Binds) > 0, BindKwargs: kwargs(m.Binds),
 		OutBinds: m.OutBinds, HasOutBinds: len(m.OutBinds) > 0,
-		BindAll: kwargs(append(append([]string{}, m.Binds...), m.OutBinds...)),
+		BindAll:   kwargs(append(append([]string{}, m.Binds...), m.OutBinds...)),
+		BindNames: pyStrList(append(append([]string{}, m.Binds...), m.OutBinds...)),
 		// The legacy guard decides whether an empty result is a failure. Only
 		// an explicit strict verdict raises; tolerant and unset keep the
 		// pre-existing return-None behaviour, because "the source said
@@ -175,4 +179,13 @@ func kwargs(binds []string) string {
 		parts[i] = strconv.Quote(b) + ": " + b
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+// pyStrList renders a string slice as a Python list literal (names only).
+func pyStrList(names []string) string {
+	parts := make([]string, len(names))
+	for i, n := range names {
+		parts[i] = strconv.Quote(n)
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
 }

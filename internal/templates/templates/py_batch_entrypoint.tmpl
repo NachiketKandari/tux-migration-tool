@@ -1,4 +1,4 @@
-    def {{.Entrypoint}}(self, workers: int = 1) -> Dict[str, Any]:
+    def {{.Entrypoint}}(self, process_date: Any = None, workers: int = 1) -> BatchResult:
         """Unified runner entry point orchestrating all phases."""
         logger.info("Invoking {{.ServiceName}} via unified runner with %d workers.", workers)
         logger.info("****** {{.ServiceName}} - starting ******")
@@ -7,12 +7,7 @@
             {{.Key}} = self.{{.Method}}()
 {{- end}}
             logger.info("****** {{.ServiceName}} - exiting ******")
-            return {
-                "status": "SUCCESS",
-{{- range .Calls}}
-                "{{.Key}}": {{.Key}},
-{{- end}}
-            }
+            return self._result("SUCCESS"{{range .Calls}}, {{.Key}}={{.Key}}{{end}})
         except Exception as ex:
             logger.error("Application error caught during batch sequence: %s", ex)
             raise

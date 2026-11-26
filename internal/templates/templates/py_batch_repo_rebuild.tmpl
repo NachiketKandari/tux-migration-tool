@@ -3,5 +3,7 @@
         with self._write_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute({{.Const}})
+                self._record({{.Const}}, "write", [], rowcount=None)
                 cur.execute({{.Const2}})
+                self._record({{.Const2}}, "write", [], rowcount=cur.rowcount)
                 return cur.rowcount

@@ -7,5 +7,6 @@
 {{- else}}
                 cur.execute({{.Const}})
 {{- end}}
+                self._record({{.Const}}, "read", {{.BindNames}})
                 for row in cur:
                     yield row

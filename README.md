@@ -328,6 +328,12 @@ the suite lands beside it as `<module>_test.py` plus the two support modules
   summary says so, because an unexecuted suite is not a gate. `-strict`
   additionally fails on a not-asserted claim (a skip), not only on a failed
   check.
+- **The emitted module follows the batch standard**: it imports
+  `core/batch_runtime.py` (`BatchResult`, `BaseService`, run-id logging) and
+  `core/externals.py`, repository methods carry named binds and a bounded
+  execution trace, and the service keeps source order and transaction blocks.
+  The remaining physical split into `_repository.py` / `_service.py` is
+  tracked in `services/_standard/README.md` §8.
 - **A shape it cannot audit fails loudly, never silently passes.** The suite
   asserts the *repository* shape's method contract, so a `simple`-shape
   target is reported as `not audited` with the reason (cursor-DAL functions

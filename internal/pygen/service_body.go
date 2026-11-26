@@ -44,6 +44,7 @@ func translatedBody(p *pyplan.Plan) (string, bool) {
 		dateMath:      map[string]pyplan.DateMathStmt{},
 		sprintfFormat: map[string]string{},
 		sprintfArgs:   map[string][]string{},
+		constStrings:  map[string]string{},
 	}
 	for _, m := range p.Repo {
 		e.methods[m.Name] = m
@@ -69,12 +70,19 @@ func translatedBody(p *pyplan.Plan) (string, bool) {
 	e.indent = 2
 	e.line(&code, "_rowcount = 0")
 	e.line(&code, "_sqlcode = 0")
+	if usesIdent(fn.Stmts, "argv") || usesIdent(fn.Stmts, "argc") {
+		// The legacy entry read positional argv. The converted entry point is
+		// keyword-driven, so expose the one invocation-level argument as a
+		// one-element argv instead of leaving an undefined Python name.
+		e.line(&code, "argv = [None, process_date]  # legacy positional arguments")
+		e.line(&code, "argc = len(argv)")
+	}
 	e.emitList(&code, fn.Stmts)
 	if e.endsWithReturn(&code) {
 		// The source's own exit(0)/return already produced the method's
 		// result; nothing to append.
 	} else {
-		e.line(&code, "return {\"status\": \"SUCCESS\"}")
+		e.line(&code, "return self._result(\"SUCCESS\")")
 	}
 
 	var b strings.Builder
@@ -86,7 +94,7 @@ func translatedBody(p *pyplan.Plan) (string, bool) {
 		}
 		fmt.Fprintf(&b, ", %s: Any = None", pystmt.PyName(prm.Name))
 	}
-	b.WriteString(", workers: int = 1) -> Dict[str, Any]:\n")
+	b.WriteString(", process_date: Any = None, workers: int = 1) -> BatchResult:\n")
 	b.WriteString("        \"\"\"Deterministic service body translated from the source (P3).\n\n")
 	b.WriteString("        Statements keep their source order. Every repository call is placed\n")
 	b.WriteString("        at its own source site; conditions, loops and transaction blocks are\n")
@@ -139,6 +147,9 @@ type svcEmitter struct {
 	// call_batch(detached) instead of an anonymous run_script.
 	sprintfFormat map[string]string
 	sprintfArgs   map[string][]string
+	// constStrings remembers simple string constants (`c_flag = 'U'`) so a
+	// later seam call can branch on the actual value instead of a default.
+	constStrings map[string]string
 
 	indent     int
 	statements int
@@ -502,11 +513,14 @@ func (e *svcEmitter) emitSQLCall(b *strings.Builder, s *pystmt.Stmt, m pyplan.Re
 	switch {
 	case e.rowMethod(m):
 		e.line(b, "row = %s  # source %s", call, spanText(s.Span))
+		e.line(b, "_sqlcode = 0 if row is not None else 100")
 	case len(m.OutBinds) > 0:
 		e.line(b, "%s = %s  # source %s", pystmt.PyName(m.OutBinds[0]), call, spanText(s.Span))
 		e.line(b, "_rowcount = 1  # RETURNING OUT bind: the repository returns the value, not a count")
+		e.line(b, "_sqlcode = 0")
 	default:
 		e.line(b, "_rowcount = %s  # source %s", call, spanText(s.Span))
+		e.line(b, "_sqlcode = 0")
 	}
 }
 
@@ -642,22 +656,20 @@ func (e *svcEmitter) emitChoreography(b *strings.Builder, s *pystmt.Stmt) {
 		// A truncate without a query id is the first half of a rebuild pair.
 		// The repository method performs both halves at the INSERT site, so a
 		// second call here would truncate twice.
-		e.comment(b, "source %d: %s — folded into the rebuild call at its INSERT site",
-			s.Span.StartLine, oneLine(s.Text))
+		e.comment(b, "source %d: TRUNCATE folded into the rebuild call at its INSERT site", s.Span.StartLine)
 	case strings.Contains(text, "include"):
-		e.comment(b, "source %d: %s — schema declaration consumed at analysis",
-			s.Span.StartLine, oneLine(s.Text))
+		e.comment(b, "source %d: schema declaration consumed at analysis", s.Span.StartLine)
 	case strings.Contains(text, "exec sql prepare"), strings.Contains(text, "exec sql deallocate"):
 		// Dynamic SQL's PREPARE half: the statement text is the repository
 		// constant, and the EXECUTE site is the mapped call below it.
-		e.comment(b, "source %d: %s — dynamic SQL preparation is owned by the repository method",
-			s.Span.StartLine, oneLine(s.Text))
+		e.comment(b, "source %d: dynamic SQL preparation is owned by the repository method", s.Span.StartLine)
 	case strings.Contains(text, "exec sql commit"), strings.Contains(text, "exec sql rollback"):
-		e.comment(b, "source %d: %s — the repository context owns commit/rollback", s.Span.StartLine, oneLine(s.Text))
+		e.comment(b, "source %d: the repository context owns commit/rollback", s.Span.StartLine)
 	case strings.Contains(text, "declare "), strings.Contains(text, "exec sql open"),
 		strings.Contains(text, "exec sql close"):
-		e.comment(b, "source %d: cursor choreography — the repository method owns the cursor: %s",
-			s.Span.StartLine, oneLine(s.Text))
+		// Never echo the statement text: a cursor DECLARE embeds the SELECT
+		// and its table names, and the constant is the only place SQL lives.
+		e.comment(b, "source %d: cursor choreography — the repository method owns the cursor", s.Span.StartLine)
 	default:
 		e.todoAt(b, "sql", oneLine(s.Text), s.Span.StartLine)
 	}
@@ -744,17 +756,55 @@ func (e *svcEmitter) declInit(s *pystmt.Stmt) string {
 	if strings.Contains(s.Text, "*") {
 		return "None"
 	}
+	// A C array is not a scalar: indexing it is the whole point. Emit a list
+	// of the declared length (numeric) or an empty list, so `x[i] = …` is
+	// valid Python instead of an int-subscript TypeError.
+	if isCharArray(t) {
+		return `""`
+	}
+	if n, ok := arrayCount(s.Text); ok {
+		if isNumericType(t) {
+			return "[0] * " + strconv.Itoa(n)
+		}
+		return "[]"
+	}
+	if strings.Contains(s.Text, "[") {
+		return "[]"
+	}
 	switch {
-	case strings.Contains(t, "char"), strings.Contains(t, "varchar"):
+	case isCharArray(t):
 		return `""`
 	case strings.Contains(t, "double"), strings.Contains(t, "float"):
 		return "0.0"
-	case strings.Contains(t, "int"), strings.Contains(t, "long"), strings.Contains(t, "short"),
-		strings.Contains(t, "size_t"), strings.Contains(t, "unsigned"):
+	case isNumericType(t):
 		return "0"
 	default:
 		return "None"
 	}
+}
+
+func isCharArray(t string) bool {
+	return strings.Contains(t, "char") || strings.Contains(t, "varchar")
+}
+
+func isNumericType(t string) bool {
+	return strings.Contains(t, "int") || strings.Contains(t, "long") ||
+		strings.Contains(t, "short") || strings.Contains(t, "size_t") ||
+		strings.Contains(t, "unsigned")
+}
+
+var arrayDeclRE = regexp.MustCompile(`\[\s*(\d+)\s*\]`)
+
+func arrayCount(text string) (int, bool) {
+	m := arrayDeclRE.FindStringSubmatch(text)
+	if m == nil {
+		return 0, false
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n <= 0 || n > 100000 {
+		return 0, false
+	}
+	return n, true
 }
 
 func (e *svcEmitter) emitAssign(b *strings.Builder, s *pystmt.Stmt) {
@@ -765,6 +815,7 @@ func (e *svcEmitter) emitAssign(b *strings.Builder, s *pystmt.Stmt) {
 	lhs := pystmt.RenderExpr(s.LHS)
 	if !lhs.OK() {
 		e.todoAt(b, "assign-lhs", strings.Join(lhs.TODOs, "; ")+" — "+oneLine(s.Text), s.Span.StartLine)
+		return
 	}
 	if e.seamAssign(b, lhs.Text, s) {
 		return
@@ -780,6 +831,12 @@ func (e *svcEmitter) emitAssign(b *strings.Builder, s *pystmt.Stmt) {
 	rhs := pystmt.RenderExpr(s.RHS)
 	if !rhs.OK() {
 		e.todoAt(b, "assign", strings.Join(rhs.TODOs, "; ")+" — "+oneLine(s.Text), s.Span.StartLine)
+		return
+	}
+	if s.LHS.Kind == pystmt.ExprIdent && s.RHS.Kind == pystmt.ExprLit {
+		if lit, ok := pystmt.LiteralText(s.RHS); ok {
+			e.constStrings[s.LHS.Name] = lit
+		}
 	}
 	op := s.Op
 	if op == "" {
@@ -842,6 +899,10 @@ func (e *svcEmitter) emitElse(b *strings.Builder, list []pystmt.Stmt) {
 func (e *svcEmitter) cond(b *strings.Builder, s *pystmt.Stmt) string {
 	if pystmt.IsDebugCond(s.CondText) {
 		return "logger.isEnabledFor(logging.DEBUG)"
+	}
+	if expr, ok := lifecycleCondition(s.CondText); ok {
+		e.comment(b, "tuxconv:SEAM[lifecycle] source %d — the Tuxedo runtime's own init/term is not available in-process", s.Span.StartLine)
+		return expr
 	}
 	if expr, ok := e.seamCondition(s); ok {
 		e.comment(b, "tuxconv:SEAM[external] source %d — external call in condition", s.Span.StartLine)
@@ -1115,7 +1176,7 @@ func (e *svcEmitter) emitBreak(b *strings.Builder, s *pystmt.Stmt) {
 
 func (e *svcEmitter) emitReturn(b *strings.Builder, s *pystmt.Stmt) {
 	if s.RHS == nil {
-		e.line(b, `return {"status": "SUCCESS"}`)
+		e.line(b, `return self._result("SUCCESS")`)
 		return
 	}
 	r := pystmt.RenderExpr(s.RHS)
@@ -1127,13 +1188,13 @@ func (e *svcEmitter) emitReturn(b *strings.Builder, s *pystmt.Stmt) {
 	// rather than returning a bare int the runner cannot read.
 	if n, ok := simpleInt(r.Text); ok {
 		if n == 0 {
-			e.line(b, `return {"status": "SUCCESS"}`)
+			e.line(b, `return self._result("SUCCESS")`)
 		} else {
-			e.line(b, `return {"status": "FAILED", "code": %d}`, n)
+			e.line(b, `return self._result("FAILED", error="legacy exit %d")`, n)
 		}
 		return
 	}
-	e.line(b, `return {"status": "RETURN", "value": %s}`, r.Text)
+	e.line(b, `return self._result("SUCCESS", value=%s)`, r.Text)
 }
 
 // simpleInt reads a rendered integer literal, including the renderer's
@@ -1155,7 +1216,7 @@ func (e *svcEmitter) endsWithReturn(code *strings.Builder) bool {
 		if t == "" || strings.HasPrefix(t, "#") {
 			continue
 		}
-		return strings.HasPrefix(t, "return ")
+		return strings.HasPrefix(t, "return ") || strings.HasPrefix(t, "raise ")
 	}
 	return false
 }
@@ -1222,7 +1283,7 @@ func (e *svcEmitter) emitCall(b *strings.Builder, s *pystmt.Stmt) {
 			code = e.arg(&s.Args[0])
 		}
 		if code == "0" {
-			e.line(b, `return {"status": "SUCCESS"}  # legacy exit(0)`)
+			e.line(b, `return self._result("SUCCESS")  # legacy exit(0)`)
 		} else {
 			e.line(b, `raise RuntimeError("legacy exit(%s) at source %d")`, code, s.Span.StartLine)
 		}
@@ -1398,11 +1459,24 @@ func (e *svcEmitter) emitSprintf(b *strings.Builder, s *pystmt.Stmt) {
 		e.sprintfFormat[lhs] = format
 		e.sprintfArgs[lhs] = append([]string(nil), parts...)
 	}
+	// A dynamic SQL statement is the repository's constant, not a string the
+	// service holds. Emitting it here would put table/column names back into
+	// the service body (and the variable is never consumed by a repo call).
+	if looksLikeSQL(format) {
+		e.comment(b, "source %d: dynamic SQL text is owned by the repository constant", s.Span.StartLine)
+		return
+	}
 	if len(s.Args) == 2 || !strings.Contains(format, "%") {
 		e.line(b, "%s = %s  # legacy sprintf", lhs, msg)
 		return
 	}
 	e.line(b, "%s = %s %% (%s,)  # legacy sprintf", lhs, msg, strings.Join(parts, ", "))
+}
+
+var sqlTextRE = regexp.MustCompile(`(?i)\b(select|insert|update|delete|merge|truncate)\b`)
+
+func looksLikeSQL(text string) bool {
+	return sqlTextRE.MatchString(text)
 }
 
 func (e *svcEmitter) arg(a *pystmt.Expr) string {
@@ -1417,6 +1491,45 @@ func (e *svcEmitter) arg(a *pystmt.Expr) string {
 func isUnbounded(cond string) bool {
 	n := strings.ToUpper(strings.Join(strings.Fields(cond), ""))
 	return n == "1" || n == "TRUE" || n == "1==1"
+}
+
+// lifecycleCondition recognises the Tuxedo runtime's own init/term calls.
+// The converted program runs in a process that owns its connections, so the
+// init is a success; the legacy error arm is dead and must not be emitted as
+// `if 0 == -1`.
+func lifecycleCondition(cond string) (string, bool) {
+	lower := strings.ToLower(cond)
+	for _, name := range []string{"tpinit", "tpopen", "tpterm", "tpclose"} {
+		if !strings.Contains(lower, name+"(") {
+			continue
+		}
+		if strings.Contains(cond, "!=") || strings.Contains(cond, "== 0") {
+			return "True", true
+		}
+		return "False", true
+	}
+	return "", false
+}
+
+// usesIdent reports whether any statement in the tree mentions name. It is
+// deliberately textual: the point is to decide whether the legacy positional
+// argv plumbing needs a Python prologue, not to resolve the identifier.
+func usesIdent(stmts []pystmt.Stmt, name string) bool {
+	for i := range stmts {
+		s := &stmts[i]
+		if strings.Contains(s.Text, name) || strings.Contains(s.CondText, name) {
+			return true
+		}
+		if usesIdent(s.Body, name) || usesIdent(s.Else, name) {
+			return true
+		}
+		for _, arm := range s.Arms {
+			if usesIdent(arm.Body, name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // countedFor recognises `for (i = a; i < b; i++)` and returns the Python

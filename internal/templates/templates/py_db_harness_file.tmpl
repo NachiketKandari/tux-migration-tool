@@ -289,6 +289,60 @@ def install():
     sys.modules["core"] = core
     sys.modules["core.db_router"] = db_router
 
+    # The generated service's run lifecycle (BatchResult/BaseService) comes
+    # from `core.batch_runtime`. Load the generated twin next to this module so
+    # the suite exercises the real object rather than a second implementation.
+    runtime_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "core", "batch_runtime.py")
+    runtime = types.ModuleType("core.batch_runtime")
+    if os.path.exists(runtime_path):
+        spec = importlib.util.spec_from_file_location("core.batch_runtime", runtime_path)
+        runtime = importlib.util.module_from_spec(spec)
+        sys.modules["core.batch_runtime"] = runtime
+        spec.loader.exec_module(runtime)
+    else:
+        # A suite rendered without the generated support files still has to
+        # import a module that names these two symbols. Keep the fallback
+        # minimal; batchpy always writes the real core/batch_runtime.py.
+        class BatchResult:
+            def __init__(self, status="SUCCESS", processed=0, failed=0, skipped=0,
+                         run_id="-", duration_ms=0.0, error=None, extra=None):
+                self.status = status
+                self.processed = processed
+                self.failed = failed
+                self.skipped = skipped
+                self.run_id = run_id
+                self.duration_ms = duration_ms
+                self.error = error
+                self.extra = extra or {}
+
+            @property
+            def ok(self):
+                return self.status in ("SUCCESS", "PARTIAL", "SKIPPED")
+
+            def as_dict(self):
+                return {"status": self.status}
+
+        class BaseService:
+            service_name = "batch"
+            def __init__(self, repo=None, externals=None, *, log=None):
+                self.repo = repo
+                self.externals = externals
+                self.run_id = "-"
+                self.log = log
+            def log_step(self, *args, **kwargs):
+                return None
+            def log_skip(self, *args, **kwargs):
+                return None
+            def _result(self, status="SUCCESS", **extra):
+                return BatchResult(status=status, extra=extra)
+
+        runtime.BatchResult = BatchResult
+        runtime.BaseService = BaseService
+        runtime.configure_logging = lambda *a, **k: None
+    core.batch_runtime = runtime
+    sys.modules["core.batch_runtime"] = runtime
+
     # The generated service imports its external-call runtime from
     # `core.externals`. The suite must not spawn a real batch/SVC/script, so
     # install a recording no-op with the same surface. Seam calls are

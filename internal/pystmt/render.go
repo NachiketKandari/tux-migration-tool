@@ -615,3 +615,20 @@ func LiteralString(e *Expr) (string, bool) {
 	}
 	return t[1 : len(t)-1], true
 }
+
+// LiteralText accepts both C string literals and char literals. A one-letter
+// `'U'` is the shape a legacy flag constant takes; treat its content as the
+// value so a seam can branch on it.
+func LiteralText(e *Expr) (string, bool) {
+	if v, ok := LiteralString(e); ok {
+		return v, true
+	}
+	if e == nil || e.Kind != ExprLit {
+		return "", false
+	}
+	t := strings.TrimSpace(e.Text)
+	if len(t) >= 2 && t[0] == '\'' && t[len(t)-1] == '\'' {
+		return t[1 : len(t)-1], true
+	}
+	return "", false
+}

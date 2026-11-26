@@ -61,6 +61,10 @@ const (
 	// services/_standard/externals.py; the generated service imports
 	// Externals/NO_INPUTS from it, so the file must be written with the module.
 	PyExternalsFile ID = "py_externals_file"
+	// PyBatchRuntimeFile emits `core/batch_runtime.py`: BatchResult, the
+	// BaseService run/log lifecycle and the run-id log format. It is the
+	// generated twin of services/_standard/service.py + logging_setup.py.
+	PyBatchRuntimeFile ID = "py_batch_runtime_file"
 	// PyDBHarnessFile emits the stdlib-only exec harness (pygentest plan §4
 	// Phase 2b): fake router/cursor, import-by-path with fakes injected, and
 	// the (txn_id, sql, binds) recorder. It renders from the *same*
@@ -134,6 +138,7 @@ var AllIDs = []ID{
 	PyBatchRepoRebuild,
 	PyDBRouterFile,
 	PyExternalsFile,
+	PyBatchRuntimeFile,
 	PyDBHarnessFile,
 	PySQLRulesFile,
 	PyTestSuiteFile,

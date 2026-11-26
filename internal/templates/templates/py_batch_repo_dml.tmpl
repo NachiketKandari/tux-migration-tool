@@ -13,7 +13,9 @@
                 cur.execute({{.Const}})
 {{- end}}
 {{- if .HasOutBinds}}
+                self._record({{.Const}}, "write", {{.BindNames}}, rowcount=1)
                 return {{range $i, $b := .OutBinds}}{{if $i}}, {{end}}{{$b}}.getvalue(){{end}}
 {{- else}}
+                self._record({{.Const}}, "write", {{.BindNames}}, rowcount=cur.rowcount)
                 return cur.rowcount
 {{- end}}

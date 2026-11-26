@@ -100,7 +100,7 @@ standard kit uses generic names (`T_ACCOUNT`, `T_LEDGER`, `T_STAGE`).
                     └──────────────┬───────────────┘
                                    │ writes
                                    ▼
-             <module>.py   core/db_router.py   core/externals.py
+             <module>.py   core/{db_router,externals,batch_runtime}.py
                  │
                  │ pygentest (structural gates)
                  ▼
@@ -387,11 +387,12 @@ written down in `APP_INVOCATION.md` §4; it is not implemented yet.
 | Transaction blocks | emitted |
 | Service body | `tuxconv:PARTIAL` (source order + recognised control flow; remaining gaps are reason-coded TODOs) |
 | External calls | `self.externals.*` with `tuxconv:SEAM[...]` markers |
-| `core/db_router.py`, `core/externals.py` | written |
+| `core/db_router.py`, `core/externals.py`, `core/batch_runtime.py` | written |
 | Syntax gate | module not written on `py_compile` failure |
 | Generated tests | `pygentest` structural suite |
 | File split into `_repository.py` / `_service.py` | **pending** |
-| `BaseRepository` / `BatchResult` adoption | **pending** |
+| `BatchResult` / `BaseService` / run-id logging | **emitted** |
+| `BaseRepository` adoption (shared execution primitives) | **pending** |
 | One `JobSpec` per batch | **pending** |
 
 The reference batch set currently converts, compiles, and runs `pygentest`
@@ -433,7 +434,8 @@ the documented partial-body skips.
    the mail helpers). This is the largest remaining conversion gap.
 2. **FML payload fields** are not reconstructed; those seams emit
    `NO_INPUTS` + a marker and need wiring.
-3. **File split / `BaseRepository` adoption** in generated output.
+3. **File split / `BaseRepository` adoption** in generated output (the trace and
+   `BatchResult`/`BaseService` lifecycle are already emitted).
 4. **One `JobSpec` registry** for CLI and API, plus the fixes for the
    registry drift in `APP_INVOCATION.md`.
 5. **Identifier alias map** for schema names at naming time (SQL stays

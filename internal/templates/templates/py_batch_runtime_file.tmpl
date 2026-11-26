@@ -1,0 +1,182 @@
+"""Run lifecycle and logging shared by generated batch services.
+
+This is the generated twin of ``services/_standard/service.py`` and
+``services/_standard/logging_setup.py``: one ``BatchResult``, one run id on
+every log line, and one process boundary that turns an unhandled exception
+into ``BatchResult(status="FAILED")``.
+
+A generated module imports ``BaseService``/``BatchResult`` from here; the
+repository stays independent of the service. Configure logging once at the
+process entry::
+
+    from core.batch_runtime import configure_logging
+    configure_logging("INFO", logfile="log/batch.log")
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import logging
+import os
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any, Dict, Optional
+
+RUN_ID = contextvars.ContextVar("batch_run_id", default="-")
+
+
+class _RunIdFilter(logging.Filter):
+    """Put the current run id on every record's ``run_id`` attribute."""
+
+    def filter(self, record):
+        record.run_id = RUN_ID.get()
+        return True
+
+
+_LOG_FORMAT = "%(asctime)s %(levelname)s [%(run_id)s] %(name)s:%(lineno)d %(message)s"
+
+
+def configure_logging(level="INFO", logfile=None):
+    """Install the one log format, with the run id on every line."""
+    root = logging.getLogger()
+    root.setLevel(getattr(logging, str(level).upper(), logging.INFO))
+    handler = logging.StreamHandler()
+    if logfile:
+        parent = os.path.dirname(logfile)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        handler = logging.FileHandler(logfile)
+    handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+    handler.addFilter(_RunIdFilter())
+    root.handlers[:] = [handler]
+    # Keep the generated service loggers on the root handler even when a
+    # host application has already configured logging.
+    logging.getLogger("app").propagate = True
+    return root
+
+
+def new_run_id(service_name, process_date=None):
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    suffix = ""
+    if isinstance(process_date, (date, datetime)):
+        suffix = "-" + process_date.isoformat()
+    return "%s-%s-%s%s" % (service_name, stamp, uuid.uuid4().hex[:6], suffix)
+
+
+@contextlib.contextmanager
+def run_context(run_id):
+    token = RUN_ID.set(run_id or "-")
+    try:
+        yield run_id
+    finally:
+        RUN_ID.reset(token)
+
+
+@dataclass
+class BatchResult:
+    """The machine-readable outcome of one batch run."""
+
+    status: str = "SUCCESS"  # SUCCESS | PARTIAL | SKIPPED | FAILED
+    processed: int = 0
+    failed: int = 0
+    skipped: int = 0
+    run_id: str = "-"
+    duration_ms: float = 0.0
+    error: Optional[str] = None
+    extra: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def ok(self):
+        return self.status in ("SUCCESS", "PARTIAL", "SKIPPED")
+
+    def as_dict(self):
+        data = {
+            "status": self.status,
+            "processed": self.processed,
+            "failed": self.failed,
+            "skipped": self.skipped,
+            "run_id": self.run_id,
+            "duration_ms": round(self.duration_ms, 1),
+        }
+        if self.error:
+            data["error"] = self.error
+        data.update(self.extra)
+        return data
+
+
+def _fields(**fields):
+    return " ".join("%s=%s" % (key, value) for key, value in fields.items() if value is not None)
+
+
+class BaseService:
+    """Shared run lifecycle and named-field logging for one batch."""
+
+    service_name = "batch"
+    entrypoint = "process_daily_batch"
+
+    def __init__(self, repo, externals=None, *, log=None):
+        self.repo = repo
+        self.externals = externals
+        self.run_id = "-"
+        self.log = log or logging.getLogger("app.services.%s" % self.service_name)
+
+    # -- logging ----------------------------------------------------------
+
+    def log_step(self, step, **fields):
+        tail = _fields(**fields)
+        self.log.info("%s.%s%s", self.service_name, step, (" " + tail) if tail else "")
+
+    def log_skip(self, step, **fields):
+        tail = _fields(**fields)
+        self.log.info("%s.%s skipped%s", self.service_name, step, (" " + tail) if tail else "")
+
+    # -- lifecycle --------------------------------------------------------
+
+    def _result(self, status="SUCCESS", processed=0, failed=0, skipped=0, **extra):
+        error = extra.pop("error", None)
+        return BatchResult(status=status, processed=processed, failed=failed,
+                           skipped=skipped, run_id=self.run_id, error=error,
+                           extra=extra)
+
+    def run(self, workers=1, process_date=None, **kwargs):
+        """Process boundary: always returns a ``BatchResult``.
+
+        ``process_daily_batch`` propagates so a test can assert the exact
+        failure; this wrapper logs exactly once and converts the unhandled
+        exception into a FAILED result.
+        """
+        started = time.perf_counter()
+        self.run_id = new_run_id(self.service_name, process_date)
+        with run_context(self.run_id):
+            self.log_step("start", date=process_date, workers=workers, run_id=self.run_id)
+            try:
+                result = self.process_daily_batch(
+                    workers=workers, process_date=process_date, **kwargs)
+            except Exception as exc:
+                self.log.exception("%s.failed run_id=%s", self.service_name, self.run_id)
+                result = self._result("FAILED", error="%s: %s" % (type(exc).__name__, exc))
+            if not isinstance(result, BatchResult):
+                raise TypeError(
+                    "%s.process_daily_batch must return BatchResult, got %s"
+                    % (self.service_name, type(result).__name__))
+            result.run_id = self.run_id
+            result.duration_ms = (time.perf_counter() - started) * 1000
+            self.log_step("end", status=result.status, processed=result.processed,
+                          failed=result.failed, skipped=result.skipped,
+                          duration_ms=round(result.duration_ms, 1))
+            return result
+
+    def process_daily_batch(self, workers=1, process_date=None, **kwargs):
+        raise NotImplementedError("%s.process_daily_batch" % type(self).__name__)
+
+    @staticmethod
+    def require(condition, message, **fields):
+        if not condition:
+            tail = _fields(**fields)
+            raise ValueError(str(message) + ((" " + tail) if tail else ""))
+
+
+__all__ = ["BatchResult", "BaseService", "configure_logging", "new_run_id", "run_context", "RUN_ID"]

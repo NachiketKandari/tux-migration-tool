@@ -353,6 +353,10 @@ func renderSupportFiles(prov templates.Provider, p *pyplan.Plan) []SupportFile {
 		Path:    "core/externals.py",
 		Content: render(prov, templates.PyExternalsFile, nil),
 	})
+	files = append(files, SupportFile{
+		Path:    "core/batch_runtime.py",
+		Content: render(prov, templates.PyBatchRuntimeFile, nil),
+	})
 	if strings.TrimSpace(p.Wrapper.Import) == "" {
 		return files
 	}
@@ -377,7 +381,7 @@ func importToPath(imp string) string {
 // a checklist is guidance, not orchestration.
 func placeholderBody(p *pyplan.Plan, sourcePath string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "    def %s(self, workers: int = 1) -> Dict[str, Any]:\n", p.Entrypoint)
+	fmt.Fprintf(&b, "    def %s(self, process_date: Any = None, workers: int = 1) -> BatchResult:\n", p.Entrypoint)
 	b.WriteString("        \"\"\"Unified runner entry point orchestrating all phases.\n\n")
 	b.WriteString("        Deterministic call order from the source (the repository\n")
 	b.WriteString("        docstrings carry the matching .pc line ranges):\n")

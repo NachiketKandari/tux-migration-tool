@@ -62,13 +62,15 @@ func (e *svcEmitter) seamExpr(kind seamKind, name string, args []pystmt.Expr, te
 		if len(args) > 0 {
 			if lit, ok := pystmt.LiteralString(&args[0]); ok {
 				target = strconv.Quote(lit)
+			} else if args[0].Kind == pystmt.ExprIdent {
+				target = "_text(" + e.arg(&args[0]) + ")"
 			}
 		}
 		async := strings.EqualFold(strings.TrimSpace(name), "tpacall")
 		noTran := strings.Contains(strings.ToUpper(oneLine(text)), "TPNOTRAN")
 		return fmt.Sprintf(
-			"self.externals.call_service(%s, payload=NO_INPUTS, async_=%t, no_tran=%t, required=%t)",
-			target, async, noTran, required)
+			"self.externals.call_service(%s, payload=NO_INPUTS, async_=%s, no_tran=%s, required=%s)",
+			target, pyBool(async), pyBool(noTran), pyBool(required))
 
 	case seamScript:
 		// A `sprintf` + `system(var)` pair often builds a batch hand-off
@@ -100,10 +102,16 @@ func (e *svcEmitter) seamExpr(kind seamKind, name string, args []pystmt.Expr, te
 
 	case seamRegistration:
 		service := strconv.Quote(e.p.ServiceName)
+		flag := ""
 		if len(args) > 0 {
-			if lit, ok := pystmt.LiteralString(&args[0]); ok && strings.EqualFold(lit, "U") {
-				return fmt.Sprintf("self.externals.release(%s)", service)
+			if lit, ok := pystmt.LiteralText(&args[0]); ok {
+				flag = lit
+			} else if args[0].Kind == pystmt.ExprIdent {
+				flag = e.constStrings[args[0].Name]
 			}
+		}
+		if strings.EqualFold(flag, "U") {
+			return fmt.Sprintf("self.externals.release(%s)", service)
 		}
 		return fmt.Sprintf("self.externals.claim(%s)", service)
 
@@ -119,10 +127,22 @@ func (e *svcEmitter) seamExpr(kind seamKind, name string, args []pystmt.Expr, te
 		return fmt.Sprintf("self.externals.release(%s)", service)
 
 	case seamStatus:
+		// fn_bat_pst_msg(service, event, tag, ...): the second argument is the
+		// human message. Keep a literal as-is; render an identifier so the
+		// generated call carries the variable the source built, not a
+		// placeholder string.
 		message := `"legacy status"`
-		if len(args) > 0 {
+		if len(args) > 1 {
+			if lit, ok := pystmt.LiteralString(&args[1]); ok {
+				message = strconv.Quote(lit)
+			} else {
+				message = "_text(" + e.arg(&args[1]) + ")"
+			}
+		} else if len(args) > 0 {
 			if lit, ok := pystmt.LiteralString(&args[0]); ok {
 				message = strconv.Quote(lit)
+			} else {
+				message = "_text(" + e.arg(&args[0]) + ")"
 			}
 		}
 		return fmt.Sprintf("self.externals.publish_status(%s)", message)
@@ -176,12 +196,18 @@ func (e *svcEmitter) seamAssign(b *strings.Builder, lhs string, s *pystmt.Stmt) 
 		op = "="
 	}
 	// ATMI/shell return -1 on failure and the legacy code compares to -1.
+	// fn_rgstr_bat is the exception: it returns 1 on success, so a caller that
+	// branches on `!= 1` must get the success sentinel, not 0.
 	marker := kind
 	if kind == seamScript && strings.Contains(expr, ".call_batch(") {
 		marker = seamBatch
 	}
-	e.line(b, "%s %s (0 if (%s).ok else -1)  # tuxconv:SEAM[%s] source %d",
-		lhs, op, expr, marker, s.Span.StartLine)
+	success := 0
+	if kind == seamRegistration {
+		success = 1
+	}
+	e.line(b, "%s %s (%d if (%s).ok else -1)  # tuxconv:SEAM[%s] source %d",
+		lhs, op, success, expr, marker, s.Span.StartLine)
 	e.seams++
 	return true
 }
@@ -249,4 +275,14 @@ func isSimpleLocal(name string) bool {
 		}
 	}
 	return true
+}
+
+// pyBool renders a Go bool as a Python literal. Go's %t writes `true`/`false`,
+// which is a NameError in the generated module; the target language spelling
+// belongs in the emitter, not in the template or the caller.
+func pyBool(v bool) string {
+	if v {
+		return "True"
+	}
+	return "False"
 }

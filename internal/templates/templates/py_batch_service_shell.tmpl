@@ -8,6 +8,30 @@ class {{.RepoName}}:
         # block share a single connection instead of committing per statement
         # (the reference conversion's repository keeps the same scope).
         self._transaction_connection = None
+        # Bounded execution trace: names, modes and rowcounts only, never bind
+        # values. A failed service can log trace_text() instead of a debugger.
+        self._trace = deque(maxlen=50)
+
+    @property
+    def trace(self):
+        """The recent statements, oldest first. Safe to log."""
+        return tuple(self._trace)
+
+    def trace_text(self, limit=5):
+        rows = list(self._trace)[-limit:]
+        if not rows:
+            return "no statements executed"
+        return "\n".join(
+            "  #%d %s %s binds=%s rowcount=%s"
+            % (i + 1, row["operation"], row["mode"], row["binds"], row["rowcount"])
+            for i, row in enumerate(rows))
+
+    def _record(self, operation, mode, binds=(), rowcount=None, outcome="ok", error=None):
+        row = {"operation": operation, "mode": mode, "binds": list(binds),
+               "rowcount": rowcount, "outcome": outcome, "error": error}
+        self._trace.append(row)
+        logger.debug("sql operation=%s mode=%s binds=%s rowcount=%s outcome=%s",
+                     operation, mode, list(binds), rowcount, outcome)
 
     @contextmanager
     def transaction(self) -> Iterator[Any]:
@@ -40,15 +64,20 @@ class {{.RepoName}}:
 
     @contextmanager
     def _read_connection(self) -> Iterator[Any]:
-        """Borrow a READ connection; reads never join a WRITE block."""
+        """Borrow a READ connection; inside a write block, reuse its snapshot."""
+        if self._transaction_connection is not None:
+            yield self._transaction_connection
+            return
         with self.db_router.get_connection(mode={{.ReadMode}}) as connection:
             yield connection
 
 {{.RepoBlocks}}
 
 
-class {{.ClassName}}:
+class {{.ClassName}}(BaseService):
     """{{.ServiceName}} — converted from {{.SourcePath}} (BP rubric v1)."""
+
+    service_name = "{{.ServiceName}}"
 
     def __init__(self, repo: Optional[{{.RepoName}}] = None, db_router: Optional[{{.RouterClass}}] = None, externals: Optional[Externals] = None):
         # BP-5: the router context manager owns commit/rollback; DI keeps the
@@ -56,5 +85,11 @@ class {{.ClassName}}:
         self.db_router = db_router or {{.RouterClass}}()
         self.repo = repo or {{.RepoName}}(self.db_router)
         self.externals = externals or Externals()
+        super().__init__(self.repo, self.externals, log=logger)
 
 {{.Body}}
+
+
+if __name__ == "__main__":
+    configure_logging()
+    raise SystemExit(0 if {{.ClassName}}().run().ok else 1)

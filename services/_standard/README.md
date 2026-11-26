@@ -460,13 +460,15 @@ emitters, not by hand-editing each batch. Current status:
 
 1. **Pending** — split the flat module into `<module>_repository.py` /
    `_service.py`.
-2. **Partial** — repository methods have named binds, an operation name and
-   the DML rowcount/RETURNING contract; the generated class still has its own
+2. **Partial** — repository methods have named binds, an operation name, a
+   bounded execution trace (`repo.trace`/`trace_text()`) and the DML
+   rowcount/RETURNING contract; the generated class still owns its
    transaction shell rather than subclassing `BaseRepository`.
 3. **Done** — `with self.repo.transaction():` from the recognised
    `tpbegin`/`tpcommit` pairs; never per statement.
-4. **Partial** — service calls use keyword arguments; the body returns a dict,
-   not `BatchResult` yet.
+4. **Done** — the service subclasses the generated `BaseService`, returns
+   `BatchResult`, and `core/batch_runtime.py` carries the run-id logging and
+   the process boundary. Repository calls use keyword arguments.
 5. **Pending** — split into `test_<module>_repository.py` and
    `test_<module>_service.py`; the existing `pygentest` suite is the
    structural gate, not this behavioural table.
