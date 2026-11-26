@@ -67,7 +67,11 @@ type CursorGroup struct {
 type Step struct {
 	Query       *ir.Query `json:"query"`
 	TruncateSQL string    `json:"truncate_sql,omitempty"` // raw EXEC SQL TRUNCATE immediately preceding (rebuild pairing)
-	InLoop      bool      `json:"in_loop"`
+	// TruncateQueryID is the IR id of that truncate when it is a query unit
+	// in the flow. It lets the plan account for the truncate half instead of
+	// leaving it as SQL residue.
+	TruncateQueryID string `json:"truncate_query_id,omitempty"`
+	InLoop          bool   `json:"in_loop"`
 }
 
 // Shape names the rubric outcome: "simple" (every query covered by the
@@ -212,6 +216,30 @@ func Build(f *ir.File, facts *scanner.SourceFacts, src string) *Flow {
 			}
 		}
 	}
+	// Rebuild pairing is a narrow idiom: a TRUNCATE immediately followed by
+	// an INSERT of the same table (≤15 source lines, no statement between).
+	// A truncate outside that window is a standalone statement and keeps its
+	// own repository method — the reference reg conversion keeps
+	// TRUNCATE_TMP_MF_FOL_CONV separate from the insert even though the two
+	// sit in the same C-mode block.
+	truncByQuery := map[*ir.Query]*ir.Query{}
+	claimedTrunc := map[int]bool{}
+	for _, q := range flow.Queries {
+		if q.Type != ir.QueryInsert || isDMLPaired(q, claimed) {
+			continue
+		}
+		if line, ok := truncateLineBefore(facts, q.StartLine); ok && line > 0 {
+			var tq *ir.Query
+			for _, cand := range flow.Queries {
+				if cand.Type == ir.QueryTruncate && cand.StartLine == line {
+					tq = cand
+					break
+				}
+			}
+			truncByQuery[q] = tq
+			claimedTrunc[line] = true
+		}
+	}
 	for _, c := range cursorSelects {
 		if g := claimed[c]; g != nil {
 			flow.CursorGroups = append(flow.CursorGroups, g)
@@ -223,7 +251,15 @@ func Build(f *ir.File, facts *scanner.SourceFacts, src string) *Flow {
 		if q.CursorFlattened || isDMLPaired(q, claimed) {
 			continue
 		}
-		flow.Steps = append(flow.Steps, &Step{Query: q, TruncateSQL: truncateBefore(facts, q.StartLine), InLoop: InLoop(flow.Loops, q.StartLine)})
+		if q.Type == ir.QueryTruncate && claimedTrunc[q.StartLine] {
+			continue // it is the truncate half of a rebuild pair
+		}
+		step := &Step{Query: q, InLoop: InLoop(flow.Loops, q.StartLine)}
+		if tq := truncByQuery[q]; tq != nil {
+			step.TruncateSQL = strings.TrimSpace(strings.TrimSuffix(tq.SQL, ";"))
+			step.TruncateQueryID = tq.ID
+		}
+		flow.Steps = append(flow.Steps, step)
 	}
 
 	for _, s := range facts.AllSQL {
@@ -263,6 +299,19 @@ func censusGuards(facts *scanner.SourceFacts, f *ir.File, queries []*ir.Query, s
 		}
 		guard, ok := flow.GuardAfter(facts, q)
 		if !ok {
+			continue
+		}
+		if q.CursorFlattened {
+			// A cursor FETCH loop's `SQLCODE != 0` is the end-of-cursor
+			// arm, not a repository failure contract: the generated method
+			// yields rows and stops. Recording it as strict makes pygentest
+			// demand NoRowsError from an iterator, which is the wrong
+			// contract. The no-rows outcome is a success for this unit.
+			if _, exists := g.ByQuery[q.ID]; !exists {
+				g.ByQuery[q.ID] = contract.PolicyTolerantNoRows
+				g.TolerantNoRows++
+				g.Views = append(g.Views, viewOf(guard))
+			}
 			continue
 		}
 		switch {
@@ -519,7 +568,7 @@ func loopHeader(trimmed string) string {
 // immediately before the query starting at startLine (the truncate+insert
 // rebuild pairing). Comment lines between the two are tolerated; another SQL
 // statement between them breaks the pairing.
-func truncateBefore(facts *scanner.SourceFacts, startLine int) string {
+func truncateLineBefore(facts *scanner.SourceFacts, startLine int) (int, bool) {
 	var trunc *scanner.ExecSQLStatement
 	for i := range facts.AllSQL {
 		s := &facts.AllSQL[i]
@@ -533,11 +582,11 @@ func truncateBefore(facts *scanner.SourceFacts, startLine int) string {
 			continue
 		}
 		if trunc != nil && s.StartLine > trunc.EndLine && s.StartLine < startLine {
-			return "" // another statement in between — not a rebuild pair
+			return 0, false // another statement in between — not a rebuild pair
 		}
 	}
 	if trunc == nil {
-		return ""
+		return 0, false
 	}
-	return strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(trunc.Raw, "EXEC SQL"), ";"))
+	return trunc.StartLine, true
 }

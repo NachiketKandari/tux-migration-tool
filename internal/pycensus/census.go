@@ -266,6 +266,17 @@ func sqlAccounting(in Input) SQLAccounting {
 			a.QuerySites++
 		}
 	}
+	// A sprintf+PREPARE/EXECUTE statement has no EXEC SQL region of a query
+	// kind: the pre-scan sees PREPARE/EXECUTE as plumbing. It is still a
+	// logical query site the plan must account for, so count it here rather
+	// than reporting query_sites < query_unique on a batch with dynamic SQL.
+	for _, q := range in.Flow.Queries {
+		if q.Dynamic {
+			a.QuerySites++
+			a.ByKind["DYNAMIC"]++
+			a.ByClass[string(SQLQuery)]++
+		}
+	}
 	a.QueryUnique = len(in.Flow.Queries)
 	if a.QuerySites > a.QueryUnique {
 		a.Folded += a.QuerySites - a.QueryUnique
@@ -370,7 +381,7 @@ func dateMathOps(stmts []pyplan.DateMathStmt) map[string]int {
 // classOf maps a scanner SQL kind to its accounting class.
 func classOf(kind string) SQLClass {
 	switch kind {
-	case "SELECT", "DECLARE_CURSOR", "INSERT", "UPDATE", "DELETE", "MERGE":
+	case "SELECT", "DECLARE_CURSOR", "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE":
 		return SQLQuery
 	case "OPEN", "FETCH", "CLOSE":
 		return SQLChoreo

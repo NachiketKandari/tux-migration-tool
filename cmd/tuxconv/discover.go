@@ -63,7 +63,7 @@ func runDiscover(ctx context.Context, args []string) error {
 		path = cfg.Convert.Input
 	}
 	if path == "" {
-		return fmt.Errorf("must provide a .pc/.pcf file or directory, or set convert.input in .tuxconv.yaml")
+		return fmt.Errorf("must provide a Pro*C file or directory, or set convert.input in .tuxconv.yaml")
 	}
 
 	// Read-only preview modes (scenario-filter plan §5): the axes registry
@@ -119,7 +119,7 @@ func discoverCore(ctx context.Context, target, out string, stdout bool, cfg *con
 		return 0, err
 	}
 	if len(irFiles) == 0 {
-		return 0, fmt.Errorf("no .pc or .pcf files found in %s", target)
+		return 0, fmt.Errorf("no Pro*C files found in %s", target)
 	}
 
 	rec := auditRecorder(ctx)

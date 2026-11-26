@@ -204,6 +204,11 @@ def unbound_predicates(sql):
     return bad
 
 
+def _literal_key(column, rhs):
+    """Case/space-insensitive identity for one `COL = literal` predicate."""
+    return (column.lower(), " ".join(rhs.split()).lower())
+
+
 _COMMENT = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
 
 
@@ -224,12 +229,16 @@ def _unbalanced(sql):
     return abs(depth), _COMMENT.sub(" ", sql).count("'") % 2
 
 
-def check(sql, kind="", declared_binds=None, row_shape=0):
+def check(sql, kind="", declared_binds=None, out_binds=None, row_shape=0,
+          source_sql=None):
     """Findings for one statement: [(rule_id, message)].
 
     `declared_binds` is the bind set the emitter's plan recorded for the
     constant (R2 compares it with the SQL's own placeholders), and `row_shape`
     the row tuple the plan declares for it (R4; 0 = not declared, R4 skipped).
+    `source_sql` is the extracted statement before the executable derivation.
+    R3 uses it to distinguish a literal the legacy wrote (faithful, not a
+    finding) from a literal an emitter introduced.
     """
     findings = []
     if not sql or not sql.strip():
@@ -258,14 +267,27 @@ def check(sql, kind="", declared_binds=None, row_shape=0):
 
     found = placeholders(sql)
     if declared_binds is not None:
-        declared = sorted(set(declared_binds))
+        # R2 compares every placeholder the emitter must supply. OUT targets
+        # are supplied too — by the driver's cursor.var(), not the caller —
+        # so they belong in the declared set even though they are not on the
+        # method signature.
+        declared = sorted(set(declared_binds) | set(out_binds or []))
         actual = sorted(set(found))
         if declared != actual:
             findings.append(("R2", "binds %s but the SQL placeholders %s"
                              % (declared or "nothing", actual or "nothing")))
 
     if head in ("UPDATE", "DELETE", "MERGE"):
+        source_literals = set()
+        if source_sql:
+            # Source fidelity is the conversion contract. A literal the legacy
+            # wrote is not an unbound predicate; only a literal the emitter
+            # introduced (one absent from the source statement) is a finding.
+            source_literals = {_literal_key(c, r)
+                               for c, r in unbound_predicates(source_sql)}
         for column, rhs in unbound_predicates(sql):
+            if _literal_key(column, rhs) in source_literals:
+                continue
             findings.append(("R3", "predicate column %s is compared to %s, "
                                    "not to a bind" % (column, rhs)))
 

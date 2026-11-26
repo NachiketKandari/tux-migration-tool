@@ -14,6 +14,7 @@ import (
 	"tux-migration-tool/internal/common"
 	"tux-migration-tool/internal/contract"
 	"tux-migration-tool/internal/ir"
+	"tux-migration-tool/internal/pystmt"
 	"tux-migration-tool/internal/sqltext"
 )
 
@@ -44,7 +45,18 @@ type QueryConst struct {
 	Name  string
 	Kind  string
 	SQL   string
-	Binds []string // binds of the executable SQL (INTO stripped), textual order, unique
+	Binds []string // input binds of the executable SQL (INTO stripped), textual order, unique
+	// SourceSQL is the extracted statement text before the executable-SQL
+	// derivation. The suite uses it to tell a literal the legacy wrote from
+	// a literal an emitter introduced (predicate-binding rule R3): source
+	// fidelity is the contract, so an unchanged `COL = 'X'` is not a defect.
+	SourceSQL string
+	// OutBinds are the OUT targets of an executable `RETURNING … INTO`
+	// clause. They stay in SQL and are supplied by the DML emitter as driver
+	// variables; they are not on the method signature.
+	OutBinds []string
+	SrcStart int
+	SrcEnd   int
 }
 
 // DALFn is one pure cursor function of the simple shape (mockable with a
@@ -81,12 +93,16 @@ type RepoMethod struct {
 	QueryKind string // ir.QueryType of the backing query ("" for truncate halves)
 	Consts    []string
 	Binds     []string // kwarg bind names of the executable SQL
-	RowShape  []string
+	// OutBinds are RETURNING … INTO targets: executable Oracle SQL, filled by
+	// the driver. Kept off Binds so callers are never asked for them.
+	OutBinds []string
+	RowShape []string
 	// InLoop is RESERVED as data — block assignment runs off SrcLine
 	// ranges (Orchestration); InLoop stays for the diff/plan JSON review
 	// surface (engine-wiring audit Tier-2 note).
 	InLoop  bool
 	SrcLine int // source line of the backing query (orchestration-block assignment)
+	SrcEnd  int // last source line of the backing query (provenance comment)
 	// MergedSrcLines are the source lines of the query units that folded
 	// into this method (Phase 1 consolidation): identical statement, spelled
 	// with different inter-token whitespace. Orchestration reads them so a
@@ -175,7 +191,11 @@ type Plan struct {
 	// DateMath holds the `FROM DUAL` statements the repository does not own.
 	// It is empty for the simple shape and for a batch with no dual queries.
 	DateMath []DateMathStmt
-	Flow     *batchflow.Flow
+	// Unit is the entry file's statement IR (pystmt). It is what lets the
+	// deterministic service emitter place every SQLRef site in source order
+	// instead of sorting repository methods by their retained line.
+	Unit *pystmt.Unit `json:"unit,omitempty"`
+	Flow *batchflow.Flow
 
 	constByQuery map[string]string // IR query id → constant name
 	callByQuery  map[string]string // IR query id → DAL fn or repo method name
@@ -209,25 +229,54 @@ func Build(flow *batchflow.Flow, opts Options) *Plan {
 
 	used := map[string]bool{}
 	take := func(base string) string {
-		name := base
+		name := cleanPyName(base)
 		for i := 2; used[strings.ToLower(name)]; i++ {
-			name = base + "_" + strconv.Itoa(i)
+			name = cleanPyName(base) + "_" + strconv.Itoa(i)
 		}
 		used[strings.ToLower(name)] = true
 		return name
 	}
+	// takeAlt uses a meaning-bearing alternative only when the base name is
+	// already taken. First occurrences keep the compact
+	// `<verb>_<table>` spelling; a second statement against the same table
+	// becomes `<verb>_<table>_<meaning>` instead of `_2`, and a repeated
+	// UPDATE names the column it writes. Ordinal suffixes remain the last
+	// resort.
+	takeAlt := func(base, alt string) string {
+		base = cleanPyName(base)
+		alt = cleanPyName(alt)
+		if !used[strings.ToLower(base)] {
+			used[strings.ToLower(base)] = true
+			return base
+		}
+		if alt != "" && alt != base && !used[strings.ToLower(alt)] {
+			used[strings.ToLower(alt)] = true
+			return alt
+		}
+		return take(base)
+	}
 
 	for _, g := range flow.CursorGroups {
 		sel := g.Select
-		sc := take("SELECT_" + strings.ToUpper(g.CursorName) + "_QUERY")
-		p.Consts = append(p.Consts, QueryConst{ID: sel.ID, Name: sc, Kind: string(sel.Type), SQL: emitSQL(sel), Binds: bindsOf(sel)})
-		p.constByQuery[sel.ID] = sc
+		var sc, dc string
+		// In repo shape the repository builder below owns every query unit,
+		// cursor SELECT included. Emitting a cursor constant here as well
+		// produced a second, unused constant for the same SQL (the
+		// SELECT_<cursor>/FETCH_<cursor> pair) and broke the "every constant
+		// is executed" contract. Non-repo shapes still need the DAL names.
+		if p.Shape != "repo" {
+			sc = take("SELECT_" + strings.ToUpper(g.CursorName) + "_QUERY")
+			p.Consts = append(p.Consts, QueryConst{ID: sel.ID, Name: sc, Kind: string(sel.Type), SQL: emitSQL(sel), Binds: bindsOf(sel), SourceSQL: sel.SQL, SrcStart: sel.StartLine, SrcEnd: sel.EndLine})
+			p.constByQuery[sel.ID] = sc
+		}
 		if g.DML == nil {
 			continue
 		}
-		dc := take(strings.ToUpper(verbOf(g.DML.Type)) + "_" + strings.ToUpper(g.CursorName) + "_QUERY")
-		p.Consts = append(p.Consts, QueryConst{ID: g.DML.ID, Name: dc, Kind: string(g.DML.Type), SQL: emitSQL(g.DML), Binds: bindsOf(g.DML)})
-		p.constByQuery[g.DML.ID] = dc
+		if p.Shape != "repo" {
+			dc = take(strings.ToUpper(verbOf(g.DML.Type)) + "_" + strings.ToUpper(g.CursorName) + "_QUERY")
+			p.Consts = append(p.Consts, QueryConst{ID: g.DML.ID, Name: dc, Kind: string(g.DML.Type), SQL: emitSQL(g.DML), Binds: bindsOf(g.DML), SourceSQL: g.DML.SQL, OutBinds: outBindsOf(g.DML), SrcStart: g.DML.StartLine, SrcEnd: g.DML.EndLine})
+			p.constByQuery[g.DML.ID] = dc
+		}
 		if p.Shape == "repo" {
 			continue // groups become repository methods below, not DAL phases
 		}
@@ -253,17 +302,17 @@ func Build(flow *batchflow.Flow, opts Options) *Plan {
 	// every query unit goes through repoBuilder, which folds units that are
 	// the same statement and routes `FROM DUAL` arithmetic into the DateMath
 	// bucket. Before this, each unit got its own constant and method.
-	rb := newRepoBuilder(p, take)
+	rb := newRepoBuilder(p, take, takeAlt)
 	// Cursor groups → repository methods (forced-repo over a simple rubric
 	// flow keeps every query, but the orchestration becomes the LLM seam's).
 	for _, g := range flow.CursorGroups {
-		rb.add(g.Select, "", false, strings.ToLower(g.CursorName))
+		rb.add(g.Select, "", "", false, strings.ToLower(g.CursorName))
 		if g.DML != nil {
-			rb.add(g.DML, "", batchflow.InLoop(flow.Loops, g.DML.StartLine), strings.ToLower(g.CursorName))
+			rb.add(g.DML, "", "", batchflow.InLoop(flow.Loops, g.DML.StartLine), strings.ToLower(g.CursorName))
 		}
 	}
 	for _, s := range flow.Steps {
-		rb.add(s.Query, s.TruncateSQL, s.InLoop, firstTable(s.Query))
+		rb.add(s.Query, s.TruncateSQL, s.TruncateQueryID, s.InLoop, firstTable(s.Query))
 	}
 	rb.finish()
 
@@ -293,11 +342,12 @@ func Build(flow *batchflow.Flow, opts Options) *Plan {
 // fold can record itself on the retained entry without aliasing a slice
 // element that a later append would move.
 type repoBuilder struct {
-	p      *Plan
-	take   func(base string) string
-	byKey  map[string]*repoEntry // fold key → retained entry
-	truncs map[string]string     // truncate text key → constant name
-	order  []*repoEntry          // source order, which is the emitted order
+	p       *Plan
+	take    func(base string) string
+	takeAlt func(base, alt string) string
+	byKey   map[string]*repoEntry // fold key → retained entry
+	truncs  map[string]string     // truncate text key → constant name
+	order   []*repoEntry          // source order, which is the emitted order
 }
 
 // repoEntry is one retained statement, under construction. It is held here
@@ -307,9 +357,9 @@ type repoEntry struct {
 	method RepoMethod
 }
 
-func newRepoBuilder(p *Plan, take func(base string) string) *repoBuilder {
+func newRepoBuilder(p *Plan, take func(base string) string, takeAlt func(base, alt string) string) *repoBuilder {
 	return &repoBuilder{
-		p: p, take: take,
+		p: p, take: take, takeAlt: takeAlt,
 		byKey:  map[string]*repoEntry{},
 		truncs: map[string]string{},
 	}
@@ -318,27 +368,27 @@ func newRepoBuilder(p *Plan, take func(base string) string) *repoBuilder {
 // add folds one query unit into the plan. truncate is the raw paired TRUNCATE
 // statement when there is one, inLoop the flow's loop-membership flag, and
 // scope the naming base the caller derived (a cursor name, or the table).
-func (b *repoBuilder) add(q *ir.Query, truncate string, inLoop bool, scope string) {
+func (b *repoBuilder) add(q *ir.Query, truncate, truncateID string, inLoop bool, scope string) {
 	sql := emitSQL(q)
 	binds := bindsOf(q)
 	if isDateMath(q, sql, binds) {
 		b.addDateMath(q, sql, binds, inLoop)
 		return
 	}
-	truncConst := b.truncateConst(q, truncate)
+	truncConst := b.truncateConst(q, truncate, truncateID)
 	key := foldKey(sql, rowShapeOf(q), string(q.Type), truncConst != "")
 	if e, ok := b.byKey[key]; ok {
 		b.foldInto(e, q)
 		return
 	}
-	e := &repoEntry{method: b.newMethod(q, sql, binds, truncConst, inLoop, scope)}
+	e := &repoEntry{method: b.newMethod(q, sql, binds, truncConst, truncateID, inLoop, scope)}
 	b.byKey[key] = e
 	b.order = append(b.order, e)
 }
 
 // newMethod builds a fresh repository entry: its constant (plus the truncate
 // half when paired) and the method that owns them.
-func (b *repoBuilder) newMethod(q *ir.Query, sql string, binds []string, truncConst string, inLoop bool, scope string) RepoMethod {
+func (b *repoBuilder) newMethod(q *ir.Query, sql string, binds []string, truncConst, truncateID string, inLoop bool, scope string) RepoMethod {
 	nameScope := scope
 	if dualOnly(q) {
 		// `FROM DUAL` is not a table: name after the value the statement
@@ -346,20 +396,32 @@ func (b *repoBuilder) newMethod(q *ir.Query, sql string, binds []string, truncCo
 		nameScope = common.PyIdent(dualScope(q))
 	}
 	cn := b.take(strings.ToUpper(verbOf(q.Type)) + "_" + strings.ToUpper(nameScope) + "_QUERY")
-	b.p.Consts = append(b.p.Consts, QueryConst{ID: q.ID, Name: cn, Kind: string(q.Type), SQL: sql, Binds: binds})
+	outBinds := outBindsOf(q)
+	b.p.Consts = append(b.p.Consts, QueryConst{
+		ID: q.ID, Name: cn, Kind: string(q.Type), SQL: sql, Binds: binds,
+		SourceSQL: q.SQL, OutBinds: outBinds, SrcStart: q.StartLine, SrcEnd: q.EndLine,
+	})
 	b.p.constByQuery[q.ID] = cn
+	methodBase := verbOf(q.Type) + "_" + nameScope
 	m := RepoMethod{
-		Name: b.take(verbOf(q.Type) + "_" + nameScope),
+		Name: b.takeAlt(methodBase, methodBase+"_"+discriminator(q)),
 		Kind: verbOf(q.Type), QueryKind: string(q.Type), Consts: []string{cn},
-		Binds: binds, RowShape: q.RowShape, InLoop: inLoop, SrcLine: q.StartLine,
+		Binds: binds, OutBinds: outBinds, RowShape: q.RowShape, InLoop: inLoop,
+		SrcLine: q.StartLine, SrcEnd: q.EndLine,
 		MergedQueryIDs: []string{q.ID},
 	}
 	if truncConst != "" {
 		m.Kind = "rebuild"
 		m.Consts = []string{truncConst, cn}
-		m.Name = b.take("rebuild_" + nameScope)
+		m.Name = b.takeAlt("rebuild_"+nameScope, "rebuild_"+nameScope)
+		if truncateID != "" {
+			m.MergedQueryIDs = append(m.MergedQueryIDs, truncateID)
+		}
 	}
 	b.p.callByQuery[q.ID] = m.Name
+	if truncateID != "" {
+		b.p.callByQuery[truncateID] = m.Name
+	}
 	return m
 }
 
@@ -392,7 +454,7 @@ func (b *repoBuilder) addDateMath(q *ir.Query, sql string, binds []string, inLoo
 // truncateConst returns the constant name for a paired TRUNCATE half,
 // creating it once per distinct statement. A truncate half carries no query
 // id of its own, so it folds on its text alone.
-func (b *repoBuilder) truncateConst(q *ir.Query, truncate string) string {
+func (b *repoBuilder) truncateConst(q *ir.Query, truncate, truncateID string) string {
 	if truncate == "" || q.Type != ir.QueryInsert {
 		return ""
 	}
@@ -400,8 +462,24 @@ func (b *repoBuilder) truncateConst(q *ir.Query, truncate string) string {
 	if name, ok := b.truncs[key]; ok {
 		return name
 	}
+	id := truncateID
+	if id == "" {
+		id = q.ID + "-trunc"
+	}
+	var src *ir.Query
+	for _, fq := range b.p.Flow.Queries {
+		if fq.ID == id {
+			src = fq
+			break
+		}
+	}
 	name := b.take("TRUNCATE_" + strings.ToUpper(firstTable(q)) + "_QUERY")
-	b.p.Consts = append(b.p.Consts, QueryConst{ID: q.ID + "-trunc", Name: name, Kind: "TRUNCATE", SQL: truncate})
+	c := QueryConst{ID: id, Name: name, Kind: "TRUNCATE", SQL: truncate, SourceSQL: truncate}
+	if src != nil {
+		c.SrcStart, c.SrcEnd = src.StartLine, src.EndLine
+	}
+	b.p.Consts = append(b.p.Consts, c)
+	b.p.constByQuery[id] = name
 	b.truncs[key] = name
 	return name
 }
@@ -438,7 +516,205 @@ func firstTable(q *ir.Query) string {
 	}
 	// DB-link-qualified tables (SCHEME@CONTENT_DB) and schema-qualified
 	// names sanitize to Python-safe identifiers.
-	return strings.ToLower(common.PyIdent(q.Tables[0]))
+	return cleanPyName(strings.ToLower(common.PyIdent(q.Tables[0])))
+}
+
+// cleanPyName keeps generated identifiers from ending or doubling on the
+// underscore the sanitizer uses for punctuation. `TMP_MF_FOL_CONV(` used to
+// become `tmp_mf_fol_conv_`, and the constant `..._CONV__QUERY`.
+func cleanPyName(s string) string {
+	s = strings.Trim(s, "_")
+	for strings.Contains(s, "__") {
+		s = strings.ReplaceAll(s, "__", "_")
+	}
+	return strings.Trim(s, "_")
+}
+
+// discriminator names what a repeated statement does, so the second method
+// for one table is reviewable rather than `_2`:
+//
+//	MERGE  -> matched | not_matched
+//	UPDATE -> the first assigned column
+//	DELETE -> the first WHERE column
+//	SELECT -> the first selected column
+//
+// It is consulted only when `<verb>_<table>` is already taken; first
+// occurrences keep the compact name. Returns "" when the statement shape
+// yields no stable token, in which case the ordinal suffix remains.
+func discriminator(q *ir.Query) string {
+	sql := strings.TrimSpace(q.SQL)
+	up := strings.ToUpper(sql)
+	switch q.Type {
+	case ir.QueryMerge:
+		switch {
+		case strings.Contains(up, "WHEN NOT MATCHED"):
+			return "not_matched"
+		case strings.Contains(up, "WHEN MATCHED"):
+			return "matched"
+		}
+	case ir.QueryUpdate:
+		if i := topSQLKeyword(up, "SET"); i >= 0 {
+			return columnToken(sql[i+len("SET"):])
+		}
+	case ir.QueryDelete:
+		if i := topSQLKeyword(up, "WHERE"); i >= 0 {
+			return columnToken(sql[i+len("WHERE"):])
+		}
+	case ir.QuerySelectSingle, ir.QuerySelectMulti:
+		if i := topSQLKeyword(up, "SELECT"); i >= 0 {
+			return columnToken(sql[i+len("SELECT"):])
+		}
+	}
+	return ""
+}
+
+// topSQLKeyword finds a clause keyword outside string literals and
+// parentheses. Parentheses matter: `NVL(x,0)` must not answer a SELECT
+// clause lookup, and `DECODE(a,'SET',…)` must not answer an UPDATE one.
+func topSQLKeyword(s, keyword string) int {
+	depth := 0
+	inStr := false
+	for i := 0; i+len(keyword) <= len(s); i++ {
+		ch := s[i]
+		if inStr {
+			if ch == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inStr = true
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		}
+		if depth != 0 || !strings.EqualFold(s[i:i+len(keyword)], keyword) {
+			continue
+		}
+		beforeOK := i == 0 || !isWordByte(s[i-1])
+		after := i + len(keyword)
+		afterOK := after >= len(s) || !isWordByte(s[after])
+		if beforeOK && afterOK {
+			return i
+		}
+	}
+	return -1
+}
+
+func isWordByte(b byte) bool {
+	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// columnToken extracts the first column reference from a clause. SQL
+// function calls are transparent to it (`NVL(T_ACCOUNT_ID,0)` yields
+// `account_id`), a dotted alias takes its last segment, and a short table
+// prefix is dropped when enough segments remain
+// (`T_ACCOUNT_STATUS_FLG` -> `status_flg`).
+func columnToken(clause string) string {
+	token := firstColumnRef(clause)
+	if token == "" {
+		return ""
+	}
+	token = strings.ToLower(token)
+	parts := strings.Split(token, "_")
+	if len(parts) >= 3 && len(parts[0]) <= 4 {
+		parts = parts[1:]
+	}
+	token = strings.Join(parts, "_")
+	if token == "" {
+		return ""
+	}
+	return cleanPyName(token)
+}
+
+// firstColumnRef returns the first identifier that names a column, skipping
+// function names and descending into their argument lists.
+func firstColumnRef(s string) string {
+	for i := 0; i < len(s); i++ {
+		if !isWordByte(s[i]) {
+			continue
+		}
+		start := i
+		for i < len(s) && (isWordByte(s[i]) || s[i] == '.') {
+			i++
+		}
+		token := s[start:i]
+		j := i
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
+			j++
+		}
+		if j < len(s) && s[j] == '(' {
+			// A function call is a wrapper, not a column. Look inside its
+			// argument list; when nothing there names a column (`COUNT(*)`),
+			// continue after the closing paren.
+			inner, end := balancedSQLArgs(s, j)
+			if got := firstColumnRef(inner); got != "" {
+				return got
+			}
+			if end > i {
+				i = end
+			}
+			continue
+		}
+		if dot := strings.LastIndexByte(token, '.'); dot >= 0 {
+			token = token[dot+1:]
+		}
+		if token == "" || sqlKeywordToken(token) {
+			continue
+		}
+		return token
+	}
+	return ""
+}
+
+// balancedSQLArgs returns the text inside the parentheses starting at open
+// and the index of the closing parenthesis.
+func balancedSQLArgs(s string, open int) (string, int) {
+	depth := 0
+	inStr := false
+	for i := open; i < len(s); i++ {
+		ch := s[i]
+		if inStr {
+			if ch == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inStr = true
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return s[open+1 : i], i
+			}
+		}
+	}
+	return s[open+1:], len(s)
+}
+
+func sqlKeywordToken(tok string) bool {
+	switch strings.ToUpper(tok) {
+	case "SELECT", "FROM", "WHERE", "SET", "INTO", "VALUES", "AND", "OR", "NOT",
+		"CASE", "WHEN", "THEN", "ELSE", "END", "AS", "DISTINCT", "NULL",
+		"TRUNC", "SYSDATE", "ROWID", "ROWNUM":
+		return true
+	}
+	return false
 }
 
 // pyIdent coerces a C/SQL identifier fragment into a Python-safe one:
@@ -454,13 +730,40 @@ func emitSQL(q *ir.Query) string {
 	return sqltext.CanonicalSQL(q.SQL)
 }
 
-// bindsOf returns the bind names of the EXECUTABLE SQL (emitSQL: the INTO
-// host-target list is stripped from SELECTs) — the exact names a caller
-// must supply for oracledb's named binds. Binds derived from the raw
-// source SQL would count INTO targets as binds and mismatch the const at
-// runtime (ORA-01008 class). It delegates to sqltext.ExecutableBinds
+// bindsOf returns the INPUT bind names of the EXECUTABLE SQL (emitSQL: the
+// SELECT INTO host-target list is stripped) — the exact names a caller must
+// supply for oracledb's named binds. DML RETURNING OUT targets are excluded:
+// Oracle fills them, the caller does not (see outBindsOf). Binds derived from
+// the raw source SQL would count INTO targets as binds and mismatch the const
+// at runtime (ORA-01008 class). It delegates to sqltext.ExecutableBinds
 // (uniform-ir plan §3.2).
-func bindsOf(q *ir.Query) []string { return sqltext.ExecutableBinds(emitSQL(q)) }
+func bindsOf(q *ir.Query) []string {
+	binds := sqltext.ExecutableBinds(emitSQL(q))
+	out := outBindsOf(q)
+	if len(out) == 0 {
+		return binds
+	}
+	skip := make(map[string]bool, len(out))
+	for _, b := range out {
+		skip[strings.ToLower(b)] = true
+	}
+	kept := binds[:0]
+	for _, b := range binds {
+		if !skip[strings.ToLower(b)] {
+			kept = append(kept, b)
+		}
+	}
+	return kept
+}
+
+// outBindsOf returns the OUT targets of an executable RETURNING … INTO
+// clause, preserving source order. Empty for every non-DML statement.
+func outBindsOf(q *ir.Query) []string {
+	if len(q.ReturningInto) > 0 {
+		return q.ReturningInto
+	}
+	return sqltext.ReturningInto(emitSQL(q))
+}
 
 // bindOrder returns the unique bind names in textual order of appearance
 // (`: name` with whitespace counts — Pro*C tolerates the space).

@@ -32,6 +32,7 @@ const (
 	QueryUpdate     QueryKind = "update"
 	QueryDelete     QueryKind = "delete"
 	QueryMerge      QueryKind = "merge"
+	QueryTruncate   QueryKind = "truncate"
 )
 
 // QueryKindOf maps the IR query type to the contract kind.
@@ -49,6 +50,8 @@ func QueryKindOf(t ir.QueryType) QueryKind {
 		return QueryDelete
 	case ir.QueryMerge:
 		return QueryMerge
+	case ir.QueryTruncate:
+		return QueryTruncate
 	default:
 		return QueryKind(strings.ToLower(string(t)))
 	}
@@ -57,7 +60,7 @@ func QueryKindOf(t ir.QueryType) QueryKind {
 // IsDML reports whether the kind mutates.
 func (k QueryKind) IsDML() bool {
 	switch k {
-	case QueryInsert, QueryUpdate, QueryDelete, QueryMerge:
+	case QueryInsert, QueryUpdate, QueryDelete, QueryMerge, QueryTruncate:
 		return true
 	}
 	return false

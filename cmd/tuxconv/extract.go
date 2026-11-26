@@ -53,7 +53,7 @@ func runExtract(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(positional) == 0 {
-		return fmt.Errorf("must provide a .pc/.pcf file or a directory to extract")
+		return fmt.Errorf("must provide a Pro*C file or a directory to extract")
 	}
 	target := positional[0]
 
@@ -75,7 +75,7 @@ func runExtract(ctx context.Context, args []string) error {
 			return err
 		}
 		if len(files) == 0 {
-			fmt.Fprintf(os.Stderr, "no .pc or .pcf files found in %s\n", target)
+			fmt.Fprintf(os.Stderr, "no Pro*C files found in %s\n", target)
 			return nil
 		}
 		// Cross-file fn helpers are materialized into their caller before
@@ -171,7 +171,7 @@ func resolveInput(positional []string, cfg *config.Config) (string, error) {
 	if cfg.Convert.Input != "" {
 		return cfg.Convert.Input, nil
 	}
-	return "", fmt.Errorf("no input target: pass a .pc/.pcf file or directory, or set convert.input in .tuxconv.yaml")
+	return "", fmt.Errorf("no input target: pass a Pro*C file or directory, or set convert.input in .tuxconv.yaml")
 }
 
 // resolveBatchInput picks the batchpy conversion target: the CLI positional
@@ -183,7 +183,7 @@ func resolveBatchInput(positional []string, cfg *config.Config) (string, error) 
 	if cfg.Batchpy.Input != "" {
 		return cfg.Batchpy.Input, nil
 	}
-	return "", fmt.Errorf("no input target: pass a .pc/.pcf file or directory, or set batchpy.input in .tuxconv.yaml")
+	return "", fmt.Errorf("no input target: pass a Pro*C file or directory, or set batchpy.input in .tuxconv.yaml")
 }
 
 // defaultMappingsDir is the mapping-draft convention: discover and

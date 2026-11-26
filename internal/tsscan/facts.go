@@ -38,6 +38,12 @@ const (
 	// the open instead of standing as its own DECLARE. It is appended last so
 	// the pinned numeric values above never shift.
 	SQLOpenCursorFor
+	// SQLTruncate is `TRUNCATE TABLE <table>`. Appended after
+	// SQLOpenCursorFor so the pinned numeric values above never shift.
+	// A truncate is a logical statement, not plumbing: the Python target
+	// gives it its own repository method even when the plan also recognises
+	// a neighbouring truncate+insert rebuild pair.
+	SQLTruncate
 )
 
 // IsQuery reports whether the kind is a logical database query (the SELECT,
@@ -45,7 +51,7 @@ const (
 func (k SQLKind) IsQuery() bool {
 	switch k {
 	case SQLSelect, SQLDeclareCursor, SQLInsert, SQLUpdate, SQLDelete, SQLMerge,
-		SQLOpenCursorFor:
+		SQLOpenCursorFor, SQLTruncate:
 		return true
 	}
 	return false
@@ -86,6 +92,8 @@ func (k SQLKind) String() string {
 		return "OTHER"
 	case SQLOpenCursorFor:
 		return "OPEN_CURSOR_FOR"
+	case SQLTruncate:
+		return "TRUNCATE"
 	}
 	return "UNKNOWN"
 }

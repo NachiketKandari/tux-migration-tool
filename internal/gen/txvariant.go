@@ -32,6 +32,11 @@ func TemplateFor(qtype ir.QueryType, tx bool) string {
 		return ir.TemplateDeleteTx
 	case ir.QueryMerge:
 		return ir.TemplateMerge
+	case ir.QueryTruncate:
+		if !tx {
+			return "db_method_dml_plain"
+		}
+		return ir.TemplateDeleteTx
 	}
 	return ""
 }

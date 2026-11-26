@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"tux-migration-tool/internal/common"
 	"tux-migration-tool/internal/config"
 	"tux-migration-tool/internal/cschk"
 	"tux-migration-tool/internal/csdraft"
@@ -335,16 +336,16 @@ func convertcsDirEntry(dir, mappingPath string) (string, error) {
 		if e.IsDir() {
 			continue
 		}
-		switch strings.ToLower(filepath.Ext(e.Name())) {
-		case ".pc", ".pcf":
-			pcs = append(pcs, e.Name())
+		if !common.IsProcSource(e.Name()) {
+			continue
 		}
+		pcs = append(pcs, e.Name())
 	}
 	if len(pcs) == 1 {
 		return pcs[0], nil
 	}
 	if len(pcs) == 0 {
-		return "", fmt.Errorf("convertcs: no .pc/.pcf files found in %s", dir)
+		return "", fmt.Errorf("convertcs: no Pro*C (%s) files found in %s", common.ProcSourceLabel(), dir)
 	}
 	return "", fmt.Errorf("convertcs: %s holds %d entry files — pass -mapping <file> for one component (mapping dir %s cannot disambiguate)", dir, len(pcs), mappingPath)
 }
@@ -375,7 +376,7 @@ func resolveConvertcsInput(positional []string, cfg *config.Config) (string, err
 	if cfg.Convertcs.Input != "" {
 		return cfg.Convertcs.Input, nil
 	}
-	return "", fmt.Errorf("no input target: pass a .pc/.pcf file or directory, or set convertcs.input in .tuxconv.yaml")
+	return "", fmt.Errorf("no input target: pass a Pro*C file or directory, or set convertcs.input in .tuxconv.yaml")
 }
 
 // resolveDirSource picks the mapping's source entry from a directory

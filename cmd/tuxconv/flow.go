@@ -44,7 +44,7 @@ func runFlow(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(positional) == 0 {
-		return fmt.Errorf("must provide a .pc/.pcf file or a directory to flow-analyze")
+		return fmt.Errorf("must provide a Pro*C file or a directory to flow-analyze")
 	}
 	target := positional[0]
 
@@ -58,7 +58,7 @@ func runFlow(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(irFiles) == 0 {
-		return fmt.Errorf("no .pc or .pcf files found in %s", target)
+		return fmt.Errorf("no Pro*C files found in %s", target)
 	}
 
 	scenOut := *scenDir

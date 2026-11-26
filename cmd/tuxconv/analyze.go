@@ -11,6 +11,7 @@ import (
 
 	"tux-migration-tool/internal/analyzer"
 	"tux-migration-tool/internal/audit"
+	"tux-migration-tool/internal/common"
 	"tux-migration-tool/internal/telemetry"
 )
 
@@ -158,10 +159,10 @@ func findAnalysisFile(dir, name string) (string, error) {
 		if info.IsDir() {
 			return nil
 		}
-		ext := strings.ToLower(filepath.Ext(path))
-		if ext != ".pc" && ext != ".pcf" {
+		if !common.IsProcSource(path) {
 			return nil
 		}
+		ext := strings.ToLower(filepath.Ext(path))
 		base := strings.ToLower(filepath.Base(path))
 		if base == want || strings.TrimSuffix(base, ext) == wantStem {
 			matches = append(matches, path)
@@ -175,7 +176,7 @@ func findAnalysisFile(dir, name string) (string, error) {
 	case 1:
 		return matches[0], nil
 	case 0:
-		return "", fmt.Errorf("no .pc/.pcf file matching %q under %s", name, dir)
+		return "", fmt.Errorf("no Pro*C file matching %q under %s", name, dir)
 	default:
 		return "", fmt.Errorf("%q is ambiguous under %s — %d files match, name one exactly: %s",
 			name, dir, len(matches), strings.Join(matches, ", "))
@@ -186,7 +187,7 @@ func runAnalyze(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
 	csvPath := fs.String("csv", "", "Path to export CSV report (defaults to stdout)")
 	weightsPath := fs.String("weights", "", "Path to a previously generated analysis CSV whose external_fns weights override the defaults (edit the CSV and re-run to re-score)")
-	pattern := fs.String("pattern", "", "Directory mode only: analyze only the .pc/.pcf files whose base name contains this substring (case-insensitive), e.g. -pattern px_")
+	pattern := fs.String("pattern", "", "Directory mode only: analyze only the Pro*C files whose base name contains this substring (case-insensitive), e.g. -pattern px_")
 
 	flagArgs, positional := reorderArgs(args)
 	if err := fs.Parse(flagArgs); err != nil {
@@ -254,7 +255,7 @@ func runAnalyze(ctx context.Context, args []string) error {
 				}
 			}
 			if len(kept) == 0 {
-				return fmt.Errorf("analyze: no .pc/.pcf file in %s matches -pattern %q", targetPath, needle)
+				return fmt.Errorf("analyze: no Pro*C file in %s matches -pattern %q", targetPath, needle)
 			}
 			telemetry.Log(ctx).Info("analyze pattern applied",
 				"pattern", needle, "matched", len(kept), "of", len(reps))
@@ -275,7 +276,7 @@ func runAnalyze(ctx context.Context, args []string) error {
 	}
 
 	if len(reports) == 0 {
-		fmt.Fprintf(os.Stderr, "no .pc or .pcf files found in %s\n", strings.Join(paths, ", "))
+		fmt.Fprintf(os.Stderr, "no Pro*C files found in %s\n", strings.Join(paths, ", "))
 		return nil
 	}
 

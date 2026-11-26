@@ -10,6 +10,7 @@ package pygen
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -104,7 +105,8 @@ type SupportFile struct {
 
 // Generate renders the module for one plan. The LLM seam runs only for the
 // repository shape when a client is supplied and NoLLM is false; failures
-// degrade to the placeholder body with a note (never a silent SQL invention).
+// degrade to the deterministic translated body (or the placeholder when the
+// statement unit is unavailable) with a note — never a silent SQL invention.
 func Generate(ctx context.Context, opts Options) (Result, error) {
 	res := Result{}
 	p := opts.Plan
@@ -119,7 +121,10 @@ func Generate(ctx context.Context, opts Options) (Result, error) {
 	secs = append(secs, renderHeader(prov, p, opts.SourcePath))
 	secs = append(secs, banner("SQL Query Constants (source fidelity-gated via sqlchk)"))
 	for _, c := range p.Consts {
-		secs = append(secs, render(prov, templates.PyBatchConst, constData{Name: c.Name, SQL: c.SQL}))
+		secs = append(secs, render(prov, templates.PyBatchConst, constData{
+			Name: c.Name, SQL: c.SQL,
+			SourceRef: sourceRef(opts.SourcePath, c.SrcStart, c.SrcEnd),
+		}))
 	}
 
 	if p.Shape == "simple" {
@@ -159,7 +164,12 @@ func Generate(ctx context.Context, opts Options) (Result, error) {
 		secs = append(secs, banner("Service Layer"))
 		secs = append(secs, svc...)
 	} else {
-		body := placeholderBody(p.Entrypoint)
+		body := placeholderBody(p, opts.SourcePath)
+		translated := false
+		if seq, ok := translatedBody(p); ok {
+			body = seq
+			translated = true
+		}
 		if !opts.NoLLM && opts.Client != nil {
 			filled, calls, notes, err := fillServiceBody(ctx, opts)
 			res.LLMCalls = calls
@@ -170,10 +180,22 @@ func Generate(ctx context.Context, opts Options) (Result, error) {
 				// Rejected-attempt notes are failure context, not findings —
 				// on success the audit trail already archives every attempt.
 				res.Notes = append(res.Notes, notes...)
-				res.Notes = append(res.Notes, "llm fill failed: "+err.Error()+" — placeholder body emitted")
+				fallback := "placeholder body emitted"
+				if translated {
+					fallback = "deterministic translated body emitted"
+				}
+				res.Notes = append(res.Notes, "llm fill failed: "+err.Error()+" — "+fallback)
 			}
 		} else if !opts.NoLLM {
-			res.Notes = append(res.Notes, "no llm client available — placeholder body emitted")
+			if translated {
+				res.Notes = append(res.Notes, "no llm client available — deterministic translated body emitted")
+			} else {
+				res.Notes = append(res.Notes, "no llm client available — placeholder body emitted")
+			}
+		}
+		if translated && !res.LLMFilled {
+			res.Notes = append(res.Notes,
+				"service body: deterministic translation (P3) — SQL sites keep source order and conditions, loops and transaction blocks are emitted; any remaining construct is a tuxconv:TODO marker")
 		}
 		serviceBody = body
 		secs = append(secs, repoSection(prov, p, opts.SourcePath, body))
@@ -228,7 +250,7 @@ func repoSection(prov templates.Provider, p *pyplan.Plan, sourcePath, body strin
 	secs = append(secs, banner("Repository (deterministic scaffold — BP-3)"))
 	var blocks []string
 	for _, m := range p.Repo {
-		blocks = append(blocks, renderRepoMethod(prov, p, m))
+		blocks = append(blocks, renderRepoMethod(prov, p, m, sourcePath))
 	}
 	if strings.HasPrefix(strings.TrimSpace(body), "class ") {
 		secs = append(secs, strings.TrimRight(strings.TrimSpace(body), "\n"))
@@ -236,6 +258,7 @@ func repoSection(prov templates.Provider, p *pyplan.Plan, sourcePath, body strin
 		secs = append(secs, render(prov, templates.PyBatchServiceShell, serviceShellData{
 			RepoName: p.RepoName, ClassName: p.ClassName, ServiceName: p.ServiceName,
 			SourcePath: sourcePath, RouterClass: p.Wrapper.RouterClass,
+			WriteMode: p.Wrapper.WriteMode, ReadMode: p.Wrapper.ReadMode,
 			RepoBlocks: strings.Join(blocks, "\n\n"), Body: body,
 		}))
 	}
@@ -291,7 +314,10 @@ func assembleModule(prov templates.Provider, p *pyplan.Plan, sourcePath, body st
 	secs = append(secs, renderHeader(prov, p, sourcePath))
 	secs = append(secs, banner("SQL Query Constants (source fidelity-gated via sqlchk)"))
 	for _, c := range p.Consts {
-		secs = append(secs, render(prov, templates.PyBatchConst, constData{Name: c.Name, SQL: c.SQL}))
+		secs = append(secs, render(prov, templates.PyBatchConst, constData{
+			Name: c.Name, SQL: c.SQL,
+			SourceRef: sourceRef(sourcePath, c.SrcStart, c.SrcEnd),
+		}))
 	}
 	secs = append(secs, repoSection(prov, p, sourcePath, body))
 	if reg := consolidationRegister(p); reg != "" {
@@ -316,13 +342,24 @@ func interpreterGate(content string) (bool, string, string) {
 // module is a precondition of every check below this layer. A caller that
 // already wrote the file overwrites it with identical bytes.
 func renderSupportFiles(prov templates.Provider, p *pyplan.Plan) []SupportFile {
-	if p == nil || strings.TrimSpace(p.Wrapper.Import) == "" {
+	if p == nil {
 		return nil
 	}
-	return []SupportFile{{
+	files := make([]SupportFile, 0, 2)
+	// The header always imports core.externals (the service constructor and
+	// seam calls use it), so that file is emitted even when the wrapper import
+	// is empty.
+	files = append(files, SupportFile{
+		Path:    "core/externals.py",
+		Content: render(prov, templates.PyExternalsFile, nil),
+	})
+	if strings.TrimSpace(p.Wrapper.Import) == "" {
+		return files
+	}
+	return append(files, SupportFile{
 		Path:    importToPath(p.Wrapper.Import),
 		Content: render(prov, templates.PyDBRouterFile, templates.NewPyDBRouterData(p.Wrapper.RouterClass, p.Wrapper.ReadMode, p.Wrapper.WriteMode)),
-	}}
+	})
 }
 
 // importToPath converts a Python import path to its file location under the
@@ -333,11 +370,38 @@ func importToPath(imp string) string {
 }
 
 // placeholderBody is the -no-llm service body (BP-6): a loud, resumable gap.
-func placeholderBody(entrypoint string) string {
-	return `    def ` + entrypoint + `(self, workers: int = 1) -> Dict[str, Any]:
-        """Unified runner entry point orchestrating all phases."""
-        # tuxconv:TODO service body — pending LLM fill (BP-6; -no-llm run)
-        raise NotImplementedError("batchpy: service body pending LLM fill")`
+// It carries the deterministic call order the plan already knows, so a human
+// (or a later LLM pass) starts from the reference conversion's sequence
+// instead of an empty method: every repository call, its bind names, its OUT
+// target and its source line range, in source order. The body still raises —
+// a checklist is guidance, not orchestration.
+func placeholderBody(p *pyplan.Plan, sourcePath string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "    def %s(self, workers: int = 1) -> Dict[str, Any]:\n", p.Entrypoint)
+	b.WriteString("        \"\"\"Unified runner entry point orchestrating all phases.\n\n")
+	b.WriteString("        Deterministic call order from the source (the repository\n")
+	b.WriteString("        docstrings carry the matching .pc line ranges):\n")
+	methods := append([]pyplan.RepoMethod(nil), p.Repo...)
+	sort.SliceStable(methods, func(i, j int) bool { return methods[i].SrcLine < methods[j].SrcLine })
+	for i, m := range methods {
+		call := m.Name + "(" + strings.Join(m.Binds, ", ") + ")"
+		if len(m.OutBinds) > 0 {
+			call += " -> OUT " + strings.Join(m.OutBinds, ", ")
+		}
+		ref := sourceRef(sourcePath, m.SrcLine, m.SrcEnd)
+		if ref == "" {
+			fmt.Fprintf(&b, "        %d. %s\n", i+1, call)
+		} else {
+			fmt.Fprintf(&b, "        %d. %s  [%s]\n", i+1, call, ref)
+		}
+	}
+	b.WriteString("\n        Wrap each legacy transaction block (tpbegin/tpcommit or\n")
+	b.WriteString("        fn_equ_begintran/committran) in `with self.repo.transaction():`;\n")
+	b.WriteString("        repository methods called inside it share one connection.\n")
+	b.WriteString("        \"\"\"\n")
+	b.WriteString("        # tuxconv:TODO service body — pending LLM fill (BP-6; -no-llm run)\n")
+	b.WriteString("        raise NotImplementedError(\"batchpy: service body pending LLM fill\")")
+	return b.String()
 }
 
 func fidelityOf(p *pyplan.Plan, content string) []sqlchk.Result {

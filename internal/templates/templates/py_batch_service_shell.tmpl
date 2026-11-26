@@ -3,6 +3,46 @@ class {{.RepoName}}:
 
     def __init__(self, db_router: {{.RouterClass}}):
         self.db_router = db_router
+        # Set while a repo.transaction() block is open; None otherwise. It is
+        # what lets every repository call inside one legacy tpbegin/tpcommit
+        # block share a single connection instead of committing per statement
+        # (the reference conversion's repository keeps the same scope).
+        self._transaction_connection = None
+
+    @contextmanager
+    def transaction(self) -> Iterator[Any]:
+        """One WRITE transaction spanning every repository call in the block.
+
+        Mirrors the legacy ``tpbegin``/``tpcommit`` scope. Nested use joins
+        the outer block, so the service can own the scope and a repository
+        method called on its own still owns one statement-level transaction.
+        The router context manager commits on a clean exit and rolls back on
+        an exception.
+        """
+        if self._transaction_connection is not None:
+            yield self._transaction_connection
+            return
+        with self.db_router.get_connection(mode={{.WriteMode}}) as connection:
+            self._transaction_connection = connection
+            try:
+                yield connection
+            finally:
+                self._transaction_connection = None
+
+    @contextmanager
+    def _write_connection(self) -> Iterator[Any]:
+        """Reuse the enclosing transaction, or own a one-statement transaction."""
+        if self._transaction_connection is not None:
+            yield self._transaction_connection
+            return
+        with self.db_router.get_connection(mode={{.WriteMode}}) as connection:
+            yield connection
+
+    @contextmanager
+    def _read_connection(self) -> Iterator[Any]:
+        """Borrow a READ connection; reads never join a WRITE block."""
+        with self.db_router.get_connection(mode={{.ReadMode}}) as connection:
+            yield connection
 
 {{.RepoBlocks}}
 
@@ -10,10 +50,11 @@ class {{.RepoName}}:
 class {{.ClassName}}:
     """{{.ServiceName}} — converted from {{.SourcePath}} (BP rubric v1)."""
 
-    def __init__(self, repo: Optional[{{.RepoName}}] = None, db_router: Optional[{{.RouterClass}}] = None):
+    def __init__(self, repo: Optional[{{.RepoName}}] = None, db_router: Optional[{{.RouterClass}}] = None, externals: Optional[Externals] = None):
         # BP-5: the router context manager owns commit/rollback; DI keeps the
-        # service unit-testable.
+        # service unit-testable. External seams are injected the same way.
         self.db_router = db_router or {{.RouterClass}}()
         self.repo = repo or {{.RepoName}}(self.db_router)
+        self.externals = externals or Externals()
 
 {{.Body}}

@@ -50,7 +50,7 @@ func runWalkreport(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(positional) == 0 {
-		return fmt.Errorf("must provide a .pc/.pcf file or a directory to walk-report")
+		return fmt.Errorf("must provide a Pro*C file or a directory to walk-report")
 	}
 	target := positional[0]
 
@@ -117,7 +117,7 @@ func walkreportCorpus(ctx context.Context, target string, cfg *config.Config, co
 		return nil, err
 	}
 	if len(irFiles) == 0 {
-		return nil, fmt.Errorf("no .pc or .pcf files found in %s", target)
+		return nil, fmt.Errorf("no Pro*C files found in %s", target)
 	}
 
 	for _, f := range irFiles {

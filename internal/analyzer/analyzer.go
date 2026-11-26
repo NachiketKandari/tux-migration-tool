@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"tux-migration-tool/internal/common"
 	"tux-migration-tool/internal/ir"
 	scanner "tux-migration-tool/internal/tsscan"
 )
@@ -375,8 +376,7 @@ func AnalyzeDir(dir string, opts Options) ([]*Report, error) {
 		if info.IsDir() {
 			return nil
 		}
-		ext := strings.ToLower(filepath.Ext(path))
-		if ext == ".pc" || ext == ".pcf" {
+		if common.IsProcSource(path) {
 			paths = append(paths, path)
 		}
 		return nil

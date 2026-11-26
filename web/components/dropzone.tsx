@@ -6,7 +6,7 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 
-const ACCEPT = [".pc", ".pcf", ".zip"];
+const ACCEPT = [".pc", ".pcf", ".spz", ".spc", ".zip"];
 const MAX_FILES = 50;
 const MAX_PER_FILE = 5 * 1024 * 1024;
 const MAX_TOTAL = 30 * 1024 * 1024;
@@ -46,7 +46,7 @@ export function Dropzone({
     for (const f of files) {
       const ok = ACCEPT.some((ext) => f.name.toLowerCase().endsWith(ext));
       if (!ok) {
-        setReject(`“${f.name}” is not a .pc/.pcf file (.zip ok for batches) — Pro*C sources only.`);
+        setReject(`“${f.name}” is not a .pc/.pcf/.spz/.spc file (.zip ok for batches) — Pro*C sources only.`);
         return;
       }
       const isZip = f.name.toLowerCase().endsWith(".zip");
@@ -110,7 +110,8 @@ export function Dropzone({
         </span>
         <p className="text-sm font-medium">
           Drag &amp; drop <code className="rounded bg-muted px-1 font-mono">.pc</code> /{" "}
-          <code className="rounded bg-muted px-1 font-mono">.pcf</code> files here, or{" "}
+          <code className="rounded bg-muted px-1 font-mono">.pcf</code> /{" "}
+          <code className="rounded bg-muted px-1 font-mono">.spz</code> files here, or{" "}
           <span className="text-primary underline underline-offset-2">browse</span>
         </p>
         <p className="max-w-md text-xs text-muted-foreground">
@@ -147,7 +148,7 @@ export function Dropzone({
         <input
           ref={dirInput}
           type="file"
-          accept=".pc,.pcf"
+          accept=".pc,.pcf,.spz,.spc"
           // @ts-expect-error webkitdirectory is non-standard but widely supported
           webkitdirectory=""
           className="hidden"

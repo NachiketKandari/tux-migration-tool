@@ -50,7 +50,7 @@ func runPygentest(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(positional) == 0 {
-		return fmt.Errorf("pygentest: must provide a target (.pc/.pcf file, or a directory of them; several are fine)")
+		return fmt.Errorf("pygentest: must provide a target (Pro*C file, or a directory of them; several are fine)")
 	}
 
 	cfg, cfgSource, err := loadRunConfig(*configPath)
@@ -146,7 +146,7 @@ func pygentestTargets(ctx context.Context, positional []string, cfg *config.Conf
 	targets := positional
 	if len(targets) == 0 {
 		if cfg.Batchpy.Input == "" {
-			return nil, fmt.Errorf("pygentest: no input target: pass a .pc/.pcf file or directory (several are fine), or set batchpy.input in .tuxconv.yaml")
+			return nil, fmt.Errorf("pygentest: no input target: pass a Pro*C (.pc/.pcf/.spz) file or directory (several are fine), or set batchpy.input in .tuxconv.yaml")
 		}
 		targets = []string{cfg.Batchpy.Input}
 	}

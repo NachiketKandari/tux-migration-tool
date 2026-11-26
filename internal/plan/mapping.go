@@ -10,11 +10,11 @@ import (
 	"fmt"
 	"go/token"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 
+	"tux-migration-tool/internal/common"
 	"tux-migration-tool/internal/flow"
 )
 
@@ -261,16 +261,15 @@ func (m *Mapping) ImportPath(folder string) string {
 	return m.Module + "/" + folder
 }
 
-// validEntryName enforces the dir-mode source reference: a bare .pc/.pcf
-// file name — no directories, no other extensions — so the entry-file match
-// stays a plain basename comparison.
+// validEntryName enforces the dir-mode source reference: a bare Pro*C file
+// name — no directories, no other extensions — so the entry-file match stays
+// a plain basename comparison.
 func validEntryName(name string) error {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
-		return fmt.Errorf("source %q must be a bare .pc/.pcf file name", name)
+		return fmt.Errorf("source %q must be a bare %s file name", name, common.ProcSourceLabel())
 	}
-	ext := strings.ToLower(filepath.Ext(name))
-	if ext != ".pc" && ext != ".pcf" {
-		return fmt.Errorf("source %q must end in .pc or .pcf", name)
+	if !common.IsProcSource(name) {
+		return fmt.Errorf("source %q must end in one of %s", name, common.ProcSourceLabel())
 	}
 	return nil
 }

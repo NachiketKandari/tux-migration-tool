@@ -211,16 +211,16 @@ func lex(src string) []token {
 			}
 			out = append(out, token{kind: k, text: src[i:j]})
 			i = j
+		case c >= '0' && c <= '9':
+			j := scanNumber(src, i)
+			out = append(out, token{kind: tNumber, text: src[i:j]})
+			i = j
 		case isIdentByte(c):
 			j := i
 			for j < len(src) && isIdentByte(src[j]) {
 				j++
 			}
 			out = append(out, token{kind: tIdent, text: src[i:j]})
-			i = j
-		case c >= '0' && c <= '9':
-			j := scanNumber(src, i)
-			out = append(out, token{kind: tNumber, text: src[i:j]})
 			i = j
 		default:
 			matched := ""
@@ -318,9 +318,9 @@ func ParseExpr(text string) Expr {
 	return e
 }
 
-func (p *parser) peek() token  { return p.toks[p.pos] }
-func (p *parser) next() token  { t := p.toks[p.pos]; p.pos++; return t }
-func (p *parser) atEOF() bool  { return p.toks[p.pos].kind == tEOF }
+func (p *parser) peek() token { return p.toks[p.pos] }
+func (p *parser) next() token { t := p.toks[p.pos]; p.pos++; return t }
+func (p *parser) atEOF() bool { return p.toks[p.pos].kind == tEOF }
 func (p *parser) at(s string) bool {
 	t := p.peek()
 	return t.kind == tOp && t.text == s

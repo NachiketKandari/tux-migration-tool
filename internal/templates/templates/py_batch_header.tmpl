@@ -5,11 +5,14 @@ Shape: {{.Shape}} · DML loop: {{.DMLLoop}} · transactions: {{.RouterClass}} co
 Template set: tuxconv py v1.
 """
 import logging
+import os
+from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import oracledb
 
 from {{.WrapperImport}} import {{.RouterClass}}, DbMode
+from core.externals import Externals, NO_INPUTS
 
 
 class NoRowsError(Exception):
@@ -21,6 +24,25 @@ class NoRowsError(Exception):
     empty result. Raised only for reads whose guard said so; a tolerant guard
     returns None instead.
     """
+
+
+def _text(value: Any) -> str:
+    """A legacy varchar/char field as a Python str; None becomes empty."""
+    return "" if value is None else str(value)
+
+
+def _number(value: Any) -> int:
+    """A legacy numeric field as an int; unparseable text becomes zero."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _nvl(value: Any, default: Any) -> Any:
+    """SQL NVL: the default when the value is NULL/None."""
+    return default if value is None else value
+
 
 logger = logging.getLogger("{{.LoggerName}}")
 

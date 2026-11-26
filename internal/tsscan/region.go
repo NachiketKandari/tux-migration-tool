@@ -140,6 +140,8 @@ func classifySQL(norm string) (SQLKind, string) {
 		return SQLDelete, ""
 	case "MERGE":
 		return SQLMerge, ""
+	case "TRUNCATE":
+		return SQLTruncate, ""
 	case "COMMIT":
 		return SQLCommit, ""
 	case "ROLLBACK":

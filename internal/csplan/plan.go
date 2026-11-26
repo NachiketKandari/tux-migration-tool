@@ -495,7 +495,7 @@ func buildQueryPlan(q *ir.Query, m *Mapping, hostVars map[string]bool, guards ma
 		qp.Kind = "select-single"
 	case ir.QuerySelectMulti:
 		qp.Kind = "select-multi"
-	case ir.QueryInsert, ir.QueryUpdate, ir.QueryDelete:
+	case ir.QueryInsert, ir.QueryUpdate, ir.QueryDelete, ir.QueryTruncate:
 		qp.Kind = "dml"
 		qp.DML = true
 	case ir.QueryMerge:

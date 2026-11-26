@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"tux-migration-tool/internal/pycensus"
 	"tux-migration-tool/internal/pygen"
 	"tux-migration-tool/internal/pyplan"
+	"tux-migration-tool/internal/pystmt"
 	"tux-migration-tool/internal/sqlchk"
 	"tux-migration-tool/internal/telemetry"
 	scanner "tux-migration-tool/internal/tsscan"
@@ -38,6 +40,7 @@ func runBatchpy(ctx context.Context, args []string) error {
 	noLLM := fs.Bool("no-llm", false, "Deterministic-only run: skip the service-body LLM seam (overrides run.llm)")
 	shape := fs.String("shape", "", "auto|repo — shape rubric override (default: batchpy.shape from config)")
 	dmlLoop := fs.String("dml-loop", "", "batch|rowbyrow — cursor-DML semantics, simple shape only (repo shape renders row-by-row; default: batchpy.dmlLoop from config)")
+	helpers := fs.String("helpers", "", "auto|none — convert sibling fn_*.pc helper files called by a single-file target (default: batchpy.helpers from config)")
 	templatesDir := fs.String("templates", "", "Directory of <template_id>.tmpl overrides (flag > templates.dir config; missing ids keep the embedded set)")
 
 	flagArgs, positional := reorderArgs(args)
@@ -68,6 +71,7 @@ func runBatchpy(ctx context.Context, args []string) error {
 	}{
 		{*shape, "batchpy.shape", []string{"auto", "repo"}},
 		{*dmlLoop, "batchpy.dmlLoop", []string{"batch", "rowbyrow"}},
+		{*helpers, "batchpy.helpers", []string{"auto", "none"}},
 	} {
 		if o.v == "" {
 			continue
@@ -88,6 +92,12 @@ func runBatchpy(ctx context.Context, args []string) error {
 	if *dmlLoop != "" {
 		b.DMLLoop = *dmlLoop
 	}
+	if *helpers != "" {
+		b.Helpers = *helpers
+	}
+	if b.Helpers == "" {
+		b.Helpers = "auto"
+	}
 
 	out := *outDir
 	if out == "" {
@@ -104,6 +114,7 @@ func runBatchpy(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	paths = discoverHelperTargets(ctx, target, paths, b.Helpers)
 
 	client := resolveLLMClient(ctx, cfg, *noLLM, "batch service bodies")
 	llmEnabled := client != nil
@@ -161,6 +172,7 @@ func runBatchpy(ctx context.Context, args []string) error {
 	}
 
 	summary := 0
+	written := 0
 	skipped := 0
 	var firstErr error
 	for _, r := range results {
@@ -178,6 +190,20 @@ func runBatchpy(ctx context.Context, args []string) error {
 			}
 			continue
 		}
+		// The interpreter gate is a write gate, not a report line. A module
+		// that `python3 -m py_compile` rejects must never land: downstream
+		// pygentest would import-fail, and the old behaviour reported
+		// retention=100% for a file that does not parse. "unavailable" means
+		// python3 is missing, which is an environment gap, not a bad module.
+		if !r.res.PyOK && r.res.PyMode == "ast" {
+			gerr := fmt.Errorf("batchpy: %s failed the python syntax gate: %s", r.name, r.res.PyDetail)
+			log.Error("batchpy file failed the python syntax gate", "source", r.path, "detail", r.res.PyDetail)
+			fmt.Fprintf(os.Stderr, "%s: NOT WRITTEN — python syntax gate: %s\n", r.name, r.res.PyDetail)
+			if firstErr == nil {
+				firstErr = gerr
+			}
+			continue
+		}
 		dst := filepath.Join(out, r.name+".py")
 		if werr := os.WriteFile(dst, []byte(r.res.Content), 0o644); werr != nil {
 			log.Error("batchpy file failed", "source", r.path, "error", werr)
@@ -186,6 +212,7 @@ func runBatchpy(ctx context.Context, args []string) error {
 			}
 			continue
 		}
+		written++
 		// Support files the module imports (the db-router wrapper — pygentest
 		// plan F4). Same content every run, so concurrent workers and repeat
 		// runs overwrite identically; write failures fail the run loudly.
@@ -215,7 +242,7 @@ func runBatchpy(ctx context.Context, args []string) error {
 		summary += r.res.Retention.SQLDeviations
 		writeBatchModuleReport(os.Stdout, r.name, r.res, out)
 	}
-	fmt.Printf("batchpy: %d module(s) written under %s — %d sql deviations total", len(paths)-skipped, out, summary)
+	fmt.Printf("batchpy: %d module(s) written under %s — %d sql deviations total", written, out, summary)
 	if skipped > 0 {
 		fmt.Printf(", %d skipped", skipped)
 	}
@@ -377,6 +404,17 @@ func convertBatchFile(ctx context.Context, path string, b config.Batchpy, irOpts
 			ReadMode: b.ReadMode, WriteMode: b.WriteMode,
 		},
 	})
+	// The statement IR is the service emitter's source of order. It is built
+	// from the same facts the flow used, plus one QueryRef per in-body SQL
+	// site; the plan carries it so every downstream stage (and the audit
+	// archive) sees the same tree.
+	unit := pystmt.Build(pystmt.Input{
+		Facts: facts,
+		Src:   string(src),
+		SQL:   pyplan.QueryRefs(flow, irf.Queries),
+		Limit: len(strings.Split(string(src), "\n")),
+	})
+	plan.Unit = &unit
 	gOpts.Plan = plan
 	gOpts.Source = string(src)
 	gOpts.SourcePath = path
@@ -389,7 +427,137 @@ func convertBatchFile(ctx context.Context, path string, b config.Batchpy, irOpts
 	if err != nil {
 		return pygen.Result{}, nil, "", fmt.Errorf("batchpy: generate %s: %w", path, err)
 	}
+	res.Notes = append(res.Notes, unresolvedHelperNotes(string(src), facts)...)
 	return res, plan, plan.Module, nil
+}
+
+// unresolvedHelperNotes records included fn_*.h helpers whose source is not
+// part of the input. The reference conversions extract two SQL statements from
+// fn_get_err_msg.h; without the header the pipeline cannot see them, and a
+// missing statement must be visible rather than silently absent.
+func unresolvedHelperNotes(src string, facts *scanner.SourceFacts) []string {
+	included := map[string]bool{}
+	for _, line := range strings.Split(src, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "#include") {
+			continue
+		}
+		start := strings.IndexAny(trimmed, "<\"")
+		if start < 0 {
+			continue
+		}
+		end := strings.IndexAny(trimmed[start+1:], ">\"")
+		if end < 0 {
+			continue
+		}
+		name := trimmed[start+1 : start+1+end]
+		base := strings.ToLower(filepath.Base(name))
+		if !strings.HasPrefix(base, "fn_") || !strings.HasSuffix(base, ".h") {
+			continue
+		}
+		included[strings.TrimSuffix(base, ".h")] = true
+	}
+	if len(included) == 0 {
+		return nil
+	}
+	called := map[string]bool{}
+	for _, c := range facts.Calls {
+		called[strings.ToLower(c.Name)] = true
+	}
+	var missing []string
+	for name := range included {
+		if called[name] {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	sort.Strings(missing)
+	return []string{"included helper source not available — SQL in " +
+		strings.Join(missing, ", ") + " was not extracted"}
+}
+
+// discoverHelperTargets appends sibling helper sources for a single-file
+// target. The reference conversions keep a called helper in its own file
+// (`fn_upd_fol.pc` → `fnupdfolio.py`), and a directory target already
+// converts every .pc in the directory; this gives the file target the same
+// reach without converting unrelated batch mains.
+//
+// Only files named fn_*.pc are considered, and only when one of their
+// functions is actually called by the target. The helper then goes through the
+// ordinary batchpy pipeline, so its SQL gets the same repository contract.
+func discoverHelperTargets(ctx context.Context, target string, paths []string, mode string) []string {
+	if mode == "none" {
+		return paths
+	}
+	fi, err := os.Stat(target)
+	if err != nil || fi.IsDir() {
+		return paths
+	}
+	facts, err := scanner.ScanFile(target)
+	if err != nil {
+		return paths
+	}
+	defined := map[string]bool{}
+	for _, fn := range facts.Functions {
+		defined[strings.ToLower(fn.Name)] = true
+	}
+	called := map[string]bool{}
+	for _, c := range facts.Calls {
+		name := strings.ToLower(c.Name)
+		if strings.HasPrefix(name, "fn_") && !defined[name] {
+			called[name] = true
+		}
+	}
+	if len(called) == 0 {
+		return paths
+	}
+	seen := map[string]bool{}
+	for _, p := range paths {
+		seen[filepath.Clean(p)] = true
+	}
+	dir := filepath.Dir(target)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return paths
+	}
+	var added []string
+	for _, e := range entries {
+		if e.IsDir() || seen[filepath.Join(dir, e.Name())] {
+			continue
+		}
+		base := strings.ToLower(e.Name())
+		if !strings.HasPrefix(base, "fn_") {
+			continue
+		}
+		switch {
+		case common.IsProcSource(base):
+		default:
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		hf, err := scanner.ScanFile(p)
+		if err != nil {
+			continue
+		}
+		found := false
+		for _, fn := range hf.Functions {
+			if called[strings.ToLower(fn.Name)] {
+				found = true
+				break
+			}
+		}
+		if !found {
+			continue
+		}
+		seen[filepath.Clean(p)] = true
+		added = append(added, p)
+	}
+	if len(added) > 0 {
+		telemetry.Log(ctx).Info("batchpy helper sources discovered", "target", target, "helpers", added)
+	}
+	return append(paths, added...)
 }
 
 // batchTargets resolves the input to a list of .pc/.pcf files (file or dir).
@@ -409,11 +577,8 @@ func batchTargets(ctx context.Context, target string, filter string) ([]string, 
 		if werr != nil {
 			return werr
 		}
-		if !info.IsDir() {
-			switch strings.ToLower(filepath.Ext(p)) {
-			case ".pc", ".pcf":
-				paths = append(paths, p)
-			}
+		if !info.IsDir() && common.IsProcSource(p) {
+			paths = append(paths, p)
 		}
 		return nil
 	})
@@ -429,7 +594,7 @@ func batchTargets(ctx context.Context, target string, filter string) ([]string, 
 			}
 		}
 		if len(kept) == 0 {
-			return nil, fmt.Errorf("batchpy: no .pc/.pcf file in %s matches batchpy.fileFilter %q", target, filter)
+			return nil, fmt.Errorf("batchpy: no Pro*C (%s) file in %s matches batchpy.fileFilter %q", common.ProcSourceLabel(), target, filter)
 		}
 		telemetry.Log(ctx).Info("batchpy.fileFilter applied",
 			"filter", filter, "matched", len(kept), "of", len(paths))

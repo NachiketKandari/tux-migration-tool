@@ -62,14 +62,16 @@ print("  rules:      %s" % ", ".join("%s %s" % (r[0], r[1]) for r in RULES))
 CONSTS = [
 {{- range .Consts}}
     {"name": "{{.Name}}", "kind": "{{.Kind}}", "binds": {{.Binds}},
-     "row_shape": {{.RowShape}}, "used_by": {{.UsedBy}}},
+     "out_binds": {{.OutBinds}}, "row_shape": {{.RowShape}},
+     "used_by": {{.UsedBy}}, "source_sql": {{.SourceSQLPy}}},
 {{- end}}
 ]
 
 METHODS = [
 {{- range .Methods}}
     {"name": "{{.Name}}", "kind": "{{.Kind}}", "consts": {{.Consts}},
-     "binds": {{.Binds}}, "mode": "{{.Mode}}", "returns": "{{.Returns}}",
+     "binds": {{.Binds}}, "out_binds": {{.OutBinds}},
+     "mode": "{{.Mode}}", "returns": "{{.Returns}}",
      "strict_no_rows": {{.StrictNoRowsPy}}},
 {{- end}}
 ]
@@ -85,6 +87,10 @@ DISPATCH = {{.Dispatch}}
 # The row the fake hands back for any SELECT. Its width is irrelevant — the
 # fake serves tuples verbatim — but its VALUES are recognisable in a failure.
 SERVED = ("S1", 2, "S3", 4.5, "S5", 6)
+# A numeric row of the widest shape, for the lifecycle run only: a translated
+# body does arithmetic on fetched columns, and the fixture SERVED tuple is not
+# typed to any one repository row shape.
+RUN_ROW = tuple(range(1, {{.RunRow}} + 1))
 ROWCOUNT = 1
 
 findings = []
@@ -104,6 +110,26 @@ def sentinel(bind):
 
 def want_binds(method):
     return {b: sentinel(b) for b in method["binds"]}
+
+
+def binds_match(recorded, method):
+    """True when every input bind carries its sentinel and every RETURNING
+    OUT bind is a driver variable. The OUT target is not on the signature:
+    Oracle fills it, so comparing it to a sentinel would demand the impossible.
+    """
+    want = want_binds(method)
+    out = set(method.get("out_binds") or [])
+    if recorded is None:
+        return not want and not out
+    if set(recorded) != set(want) | out:
+        return False
+    for name, value in recorded.items():
+        if name in out:
+            if not isinstance(value, H.BindVar):
+                return False
+        elif value != want[name]:
+            return False
+    return True
 
 
 def statements_of(consts):
@@ -154,7 +180,7 @@ def attempt(repo, method):
 
 def stmt_count(repo_cls):
     return len([n for n, _ in inspect.getmembers(repo_cls, predicate=inspect.isfunction)
-                if not n.startswith("_")])
+                if not n.startswith("_") and n != "transaction"])
 
 
 # ===========================================================================
@@ -177,7 +203,8 @@ for c in CONSTS:
     suite.check("constant %s is executed by a repository method" % name,
                 len(c["used_by"]) > 0, "nothing in the repository runs it")
     found = sqlcheck(sql, kind=c["kind"], declared_binds=c["binds"],
-                     row_shape=c["row_shape"])
+                     out_binds=c["out_binds"], row_shape=c["row_shape"],
+                     source_sql=c["source_sql"])
     hard = [f for f in found if f[0] != "SKIP"]
     for rule, message in found:
         if rule == "SKIP":
@@ -221,9 +248,8 @@ for m in METHODS:
              len(recorded), len(m["consts"]))
     suite.eq("%s executes its own constants, in order" % m["name"],
              [entry[1] for entry in recorded], statements_of(m["consts"]))
-    suite.eq("%s binds exactly its signature, per statement" % m["name"],
-             [entry[2] for entry in recorded],
-             [want_binds(m) or None] * len(m["consts"]))
+    suite.check("%s binds exactly its signature, per statement" % m["name"],
+                all(binds_match(entry[2], m) for entry in recorded))
 
     suite.eq("%s opens exactly one transaction" % m["name"], len(router.txn_ends), 1)
     if router.txn_ends:
@@ -246,8 +272,48 @@ for m in METHODS:
         suite.eq("%s returns the served row" % m["name"], got, SERVED)
     elif m["returns"] == "rows":
         suite.eq("%s yields every served row" % m["name"], got, [SERVED])
+    elif m["returns"] == "rowid":
+        suite.eq("%s returns the RETURNING OUT value" % m["name"], got, router.rowid)
+    elif m["returns"] == "rowids":
+        want = tuple(router.rowid for _ in (m.get("out_binds") or []))
+        suite.eq("%s returns every RETURNING OUT value" % m["name"], got, want)
     else:
         suite.eq("%s returns rowcount" % m["name"], got, ROWCOUNT)
+
+# ===========================================================================
+# Tier 2b — repository transaction scope. The reference conversion's
+# transaction() contract: every repository call inside one legacy
+# tpbegin/tpcommit block shares one connection, so a multi-statement batch
+# commits once instead of per statement.
+# ===========================================================================
+
+suite.section("Tier 2b — repository transaction scope")
+
+tx_methods = [m for m in METHODS if m["mode"] == "write"][:2]
+if repo_cls is None:
+    suite.skip("repository transaction scope", "the repository does not exist")
+elif len(tx_methods) < 2:
+    suite.skip("repository transaction scope", "fewer than two WRITE methods")
+else:
+    router = H.DatabaseRouter(pending=[SERVED])
+    repo = repo_cls(router)
+    error = None
+    try:
+        with repo.transaction():
+            for m in tx_methods:
+                _, err = call(repo, m)
+                if err is not None:
+                    raise err
+    except Exception as exc:
+        error = "%s: %s" % (type(exc).__name__, exc)
+    suite.check("repository transaction() runs its calls", error is None, error or "")
+    suite.eq("repository transaction() opens exactly one transaction",
+             len(router.txn_ends), 1)
+    suite.eq("repository transaction() keeps every call in it",
+             sorted({entry[0] for entry in router.log}),
+             [router.txn_ends[0][0]] if router.txn_ends else [])
+    suite.eq("repository transaction() commits once", len(router.commits), 1)
+    suite.eq("repository transaction() rolls nothing back", router.rollbacks, [])
 
 # ===========================================================================
 # Tier 3 — service lifecycle.
@@ -303,8 +369,37 @@ else:
                    "the service body is a stub")
         suite.skip("the run-detail row is closed last with the rowid the insert returned",
                    "the service body is a stub")
+    elif BODY == "sequence":
+        # P2 emits every SQLRef in source order, but conditions and loops are
+        # TODO markers. Running it would execute calls whose bind values do
+        # not exist yet, so the suite reports the partial body and leaves the
+        # lifecycle claims unproven rather than scoring a false green.
+        record("T3", ENTRY, "deterministic sequence body (P2) — SQL sites are "
+                            "in source order; control flow is TODO")
+        suite.skip("one transaction per record", "the sequence body has no control flow yet")
+        suite.skip("the fetch and the updates of a record share it",
+                   "the sequence body has no control flow yet")
+        suite.skip("the loop terminates on an exhausted result set",
+                   "the sequence body has no control flow yet")
+        suite.skip("the run-detail row is closed last with the rowid the insert returned",
+                   "the sequence body has no control flow yet")
+    elif BODY == "partial":
+        # P3 translates the control flow it recognises and tags every gap as
+        # `tuxconv:TODO[...]`. The body is therefore not safe to execute as a
+        # finished service: assertions would fail on the TODO arms, not on the
+        # generated contract. Report the partial body and leave the lifecycle
+        # claims unproven.
+        record("T3", ENTRY, "partially translated service body (P3) — every "
+                            "gap is a reason-coded TODO; lifecycle not executed")
+        suite.skip("one transaction per record", "the service body is partial (P3)")
+        suite.skip("the fetch and the updates of a record share it",
+                   "the service body is partial (P3)")
+        suite.skip("the loop terminates on an exhausted result set",
+                   "the service body is partial (P3)")
+        suite.skip("the run-detail row is closed last with the rowid the insert returned",
+                   "the service body is partial (P3)")
     else:
-        run = H.DatabaseRouter(pending=[SERVED, SERVED, SERVED])
+        run = H.DatabaseRouter(pending=[RUN_ROW, RUN_ROW, RUN_ROW])
         service = getattr(M, SERVICE)(db_router=run)
         # Re-bind from the NEW service: `entry` above is bound to the first
         # instance and would drive the wrong router.

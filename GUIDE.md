@@ -78,6 +78,9 @@ prd/           the architecture sketch (convert-tux-to-go.excalidraw)
 | generated Go logic | `internal/gen/` |
 | Go naming and type projection | `internal/namer/` |
 | Python batch output | `internal/pygen/`, `internal/pyplan/`, `internal/pystmt/` |
+| Python batch standard, tests, external calls | `services/_standard/GUIDE.md` (start here), then `README.md` |
+| how batches are triggered by the app | `services/_standard/APP_INVOCATION.md` |
+| Pro*C → Python conversion rules | `services/_standard/PROC_CONVERSION_RULES.md` |
 | C# output | `internal/csgen/`, `internal/csplan/`, `internal/cschk/` |
 | what a command does, or a new flag | `cmd/tuxconv/<command>.go` |
 | defaults and knobs | `configs/.tuxconv.example.yaml` + `internal/config/` |

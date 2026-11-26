@@ -57,8 +57,10 @@ func systemPrompt(p *pyplan.Plan) string {
 	return `You convert Tuxedo Pro*C batch programs to Python service modules.
 Deliverable shape (violations are rejected by automated gates):
 - Output ONLY the service class BODY: method definitions at one 4-space indent level. No imports, no class line, no module-level statements, no if __name__ block, no logging configuration, no print().
-- The service class is ` + p.ClassName + `. It already has self.db_router and self.repo set in __init__.
+- The service class is ` + p.ClassName + `. It already has self.db_router, self.repo and self.externals set in __init__.
+- External calls use self.externals: call_service(name, payload=..., async_=..., no_tran=..., required=...) for SVC_*; call_batch(name, inputs=..., mode="sync"|"detached", required=...) for another batch; run_script(name, args=(...), required=False) for shell/mail helpers. Use NO_INPUTS when the legacy FML payload is not recoverable; never invent fields. Mark each site with "# tuxconv:SEAM[service|batch|script] source N". Never build a shell string and never call os.system/subprocess directly.
 - Transactions are owned by the ` + p.Wrapper.RouterClass + ` context manager: NEVER call conn.commit() or conn.rollback() anywhere. Never touch self.db_router in the service body — every connection lives inside the repository methods.
+- The repository exposes self.repo.transaction(). Wrap each legacy tpbegin/tpcommit (or fn_equ_begintran/committran) block in "with self.repo.transaction():". Repository methods called inside the block join that one transaction; do not add per-statement commits.
 - Use ONLY the repository methods listed for each block. Do not invent methods, SQL, or constants; do not restate or reformat any SQL (no string containing SELECT/INSERT/UPDATE/DELETE may appear in the body).
 - Cursor rows are positional TUPLES — unpack by index/slice, never by dict key.
 - Implement EVERY block of the orchestration contract, in order, with the SAME control flow the code view shows: same loops, same branches, same state initializations and resets. Do not drop, merge, reorder, or summarize blocks or branches. A branch you consider dead still gets implemented.
@@ -79,6 +81,10 @@ func userPrompt(p *pyplan.Plan, opts Options, notes []string) string {
 			// Row provenance for the positional-tuple rule (engine-wiring
 			// audit Tier-2: the plan computed RowShape and nothing read it).
 			sig += " -> row (" + strings.Join(m.RowShape, ", ") + ")"
+		}
+		if len(m.OutBinds) > 0 {
+			// The value comes back from Oracle, not from the caller.
+			sig += " -> OUT " + strings.Join(m.OutBinds, ", ")
 		}
 		fmt.Fprintf(&sb, "  - %s  [%s]\n", sig, m.Kind)
 	}

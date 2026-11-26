@@ -58,6 +58,11 @@ class _BindVar:
         return self._value
 
 
+# Public name for generated suites: a RETURNING OUT bind is asserted by type,
+# because its value is filled by the driver on execute, not passed by a caller.
+BindVar = _BindVar
+
+
 def _binds_of(binds):
     """The bind values of either a named or a positional bind list."""
     if binds is None:
@@ -283,6 +288,44 @@ def install():
     core.db_router = db_router
     sys.modules["core"] = core
     sys.modules["core.db_router"] = db_router
+
+    # The generated service imports its external-call runtime from
+    # `core.externals`. The suite must not spawn a real batch/SVC/script, so
+    # install a recording no-op with the same surface. Seam calls are
+    # reported by the service-body tier, not executed here.
+    externals = types.ModuleType("core.externals")
+
+    class _CallResult:
+        ok = True
+        status = "ACCEPTED"
+        error = None
+        def as_dict(self):
+            return {"status": self.status}
+
+    class _Externals:
+        def __init__(self, targets=None, *args, **kwargs):
+            self.audit = ()
+        def call_batch(self, *args, **kwargs):
+            return _CallResult()
+        def call_service(self, *args, **kwargs):
+            return _CallResult()
+        def run_script(self, *args, **kwargs):
+            return _CallResult()
+        def claim(self, *args, **kwargs):
+            return _CallResult()
+        def release(self, *args, **kwargs):
+            return _CallResult()
+        def publish_status(self, *args, **kwargs):
+            return _CallResult()
+        def pre_post_hook(self, *args, **kwargs):
+            return _CallResult()
+        def trace_text(self, limit=5):
+            return "no external calls"
+
+    externals.Externals = _Externals
+    externals.NO_INPUTS = {}
+    core.externals = externals
+    sys.modules["core.externals"] = externals
     return oracledb
 
 

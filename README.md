@@ -306,14 +306,22 @@ test target.
 
 The Python counterpart of `gentest`: it generates an assertion suite over the
 modules `convertbatchpy` already wrote, then **runs** it. The target is the
-Pro*C **source** (one `.pc` file or a directory of them — several are fine);
+Pro*C **source** (one `.pc`/`.pcf`/`.spz`/`.spc` file or a directory of them — several are fine);
 `-module-dir` points at the generated Python (default `batchpy.outDir`), and
 the suite lands beside it as `<module>_test.py` plus the two support modules
 `_pygentest_harness.py` and `_pygentest_sqlrules.py`.
 
-- **Four tiers** — Tier 1 SQL well-formedness, Tier 2 repository contract,
-  Tier 3 service lifecycle, Tier 4 negatives. stdlib-only and database-free,
-  so it needs no DSN and never calls an LLM.
+- **Four tiers** — Tier 1 SQL well-formedness, Tier 2 repository contract
+  (plus Tier 2b transaction scope), Tier 3 service lifecycle, Tier 4
+  negatives. stdlib-only and database-free, so it needs no DSN and never
+  calls an LLM. Tier 1's predicate rule compares against the extracted
+  source statement, so a faithful legacy literal is not reported as a
+  rewrite.
+- **Tier 3 branches on the emitted body state**: `stub` asserts the loud
+  `NotImplementedError`; `sequence`/`partial` report the body and skip the
+  lifecycle claims; only `translated` executes the entrypoint. The current
+  P3 output is `partial`, so a green run with a handful of skips is the
+  expected, honest result. `-strict` turns those skips into a failure.
 - **The exit code is the gate**: a suite with findings fails the command,
   because "the generated code is right" has to be a measured claim rather
   than a text diff. `-no-run` writes the suite without executing it — and the
@@ -550,7 +558,7 @@ exactly one template-shaped gap per unit — and only in LLM mode:
 |---|---|---|
 | `convert` | controller body per endpoint (from the query-replaced branch view + flow draft — never raw SQL; the draft doubles as a condition census the gates enforce — every legacy branch condition and its assigned effects must appear, empty `if {}` rejects unconditionally, misses retry with a line-targeted note and fail the unit loudly on exhaustion) | deterministic best-effort body (store calls + row→response mapping + `tuxconv:TODO` residue, marked `skipped` in the ledger); an LLM-enabled re-run upgrades exactly those marker-carrying methods |
 | `convert` | one stub-synthesis attempt per unresolved external fn (call-site lines + inferred in/out signature shown; pure helpers land as idiomatic Go, declines keep the panicking stub) | all stubs stay panicking; synthesis runs first-run-only, a resume never re-calls |
-| `batchpy` | stateful-batch service body | `# tuxconv:TODO service body` placeholder (simple shape is 100% deterministic either way) |
+| `batchpy` | stateful-batch service body | deterministic `tuxconv:PARTIAL`/`TRANSLATED` body (source-ordered SQL calls, branches, loops, transaction blocks; remaining gaps are reason-coded TODOs). A module failing `python3 -m py_compile` is not written and fails the run |
 | `convertcs` | residual arm logic per endpoint (from the query-replaced arm view — never raw SQL); ledger resume never re-generates filled bodies | `tuxconv:TODO` residual-block placeholder, kept on seam exhaustion |
 | `gentest` | field-mapping controller tests (only when no `-log-file` trace exists) | `llm-required` notes (db/handler/passthrough are template-deterministic; `-log-file` makes covered field-mapping controllers deterministic too) |
 | `discover` | endpoint name/route proposals | deterministic names from cursor/FML tokens, marked `# deterministic — edit freely` (`-target cs` is deterministic-only throughout) |

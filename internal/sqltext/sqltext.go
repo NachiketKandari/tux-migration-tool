@@ -17,10 +17,21 @@ import "strings"
 // targets, so the emitted query string must not contain the clause. The
 // leading-`:` guard keeps `INSERT INTO t` untouched; the FROM scan is
 // paren-aware and literal-aware.
+//
+// DML RETURNING INTO is NOT a Pro*C host list: Oracle's own `RETURNING …
+// INTO :out` is executable SQL and oracledb fills the OUT bind from it.
+// Stripping it produced `RETURNING ROWID` with no target — a statement
+// Oracle rejects at execute time; the reference conversion keeps the clause
+// and binds the driver variable.
 func StripInto(sql string) string {
 	lower := strings.ToLower(sql)
 	for i := 0; i+4 <= len(lower); i++ {
 		if lower[i:i+4] != "into" || !wordBoundary(sql, i, 4) {
+			continue
+		}
+		// `RETURNING … INTO :out` is Oracle DML syntax, not a Pro*C
+		// SELECT-list host clause: keep the whole clause.
+		if containsWord(sql[:i], "RETURNING") {
 			continue
 		}
 		j := i + 4
@@ -133,6 +144,50 @@ func ExecutableBinds(sql string) []string {
 		i = j - 1
 	}
 	return out
+}
+
+// containsWord reports whether the word appears outside string literals. It
+// is a keyword-presence check, not a parser: callers use it to decide whether
+// an INTO clause belongs to a RETURNING clause rather than a SELECT list.
+func containsWord(sql, word string) bool {
+	lower := strings.ToLower(sql)
+	needle := strings.ToLower(word)
+	for i := 0; i+len(needle) <= len(lower); i++ {
+		if sql[i] == '\'' {
+			i = skipLit(sql, i)
+			continue
+		}
+		if lower[i:i+len(needle)] == needle && wordBoundary(sql, i, len(needle)) {
+			return true
+		}
+	}
+	return false
+}
+
+// ReturningInto returns the OUT bind names of a DML `RETURNING … INTO`
+// clause, in textual order. Empty when the statement has no such clause.
+// The clause is executable Oracle SQL, so its bind must stay in the emitted
+// constant and be supplied as a driver OUT variable; it is not an input bind
+// and must not appear on the repository method's signature.
+func ReturningInto(sql string) []string {
+	lower := strings.ToLower(sql)
+	seenReturning := false
+	for i := 0; i < len(sql); i++ {
+		if sql[i] == '\'' {
+			i = skipLit(sql, i)
+			continue
+		}
+		if !seenReturning {
+			if i+9 <= len(lower) && lower[i:i+9] == "returning" && wordBoundary(sql, i, 9) {
+				seenReturning = true
+			}
+			continue
+		}
+		if i+4 <= len(lower) && lower[i:i+4] == "into" && wordBoundary(sql, i, 4) {
+			return ExecutableBinds(sql[i+4:])
+		}
+	}
+	return nil
 }
 
 func wordBoundary(sql string, i, n int) bool {

@@ -29,6 +29,12 @@ type builder struct {
 	// sqlByLine maps a region's start line to its query reference, so a
 	// SQLRef statement can name the IR unit it became.
 	sqlByLine map[int]QueryRef
+	// sqlStart/sqlSpans are the scanner's EXEC SQL regions. They are what
+	// keeps the statement walk from re-parsing multi-line SQL as C: a region
+	// start becomes one SQLRef spanning the whole region, and the lines
+	// inside it are claimed once.
+	sqlStart map[int]scanner.ExecSQLStatement
+	sqlSpans []scanner.ExecSQLStatement
 
 	// reason records, per line, why it was accounted for. The keys are the
 	// Coverage reasons; a line that gets none is uncovered.
@@ -67,7 +73,16 @@ func newBuilder(in Input) *builder {
 		facts:     in.Facts,
 		limit:     limit,
 		sqlByLine: map[int]QueryRef{},
+		sqlStart:  map[int]scanner.ExecSQLStatement{},
 		reason:    map[int]string{},
+	}
+	if in.Facts != nil {
+		b.sqlSpans = append(b.sqlSpans, in.Facts.AllSQL...)
+		for _, s := range in.Facts.AllSQL {
+			if _, seen := b.sqlStart[s.StartLine]; !seen {
+				b.sqlStart[s.StartLine] = s
+			}
+		}
 	}
 	for _, q := range in.SQL {
 		if _, seen := b.sqlByLine[q.StartLine]; !seen {
@@ -213,15 +228,18 @@ func (b *builder) function(fn *scanner.FunctionDef) Func {
 	return f
 }
 
-// params collects the function's parameters from the scanner's Param records,
-// keeping only the ones whose signature line is this function's.
+// params collects the function's parameters from the scanner's Param records.
+// A signature may wrap: fn_upd_fol.pc:44-45 puts five parameters on the first
+// line and four more on the next. Filtering on StartLine alone silently
+// dropped the continuation, and the emitted service then read parameters it
+// never declared. The body's opening brace is the upper bound.
 func (b *builder) params(fn *scanner.FunctionDef) []Param {
 	var out []Param
 	for _, p := range b.facts.Params {
 		if p.Func != "" && p.Func != fn.Name {
 			continue
 		}
-		if p.Line != fn.StartLine {
+		if p.Line < fn.StartLine || p.Line > fn.BodyStartLine {
 			continue
 		}
 		out = append(out, Param{
@@ -322,10 +340,17 @@ func innermostHost(r *region, hosts []*region) *region {
 	return found
 }
 
-// nest re-parents a flat list of regions so each sits under the smallest
+// nest re-parents a flat list of regions so each sits under the *smallest*
 // region that contains it. Regions that overlap without containment cannot
 // happen for well-formed C; when they do (an unbalanced file), the earlier one
 // wins and the later one stays at the parent level rather than being dropped.
+//
+// The host is chosen from a stack of open regions, not from the root list.
+// Looking only at roots nests every grandchild directly under the outermost
+// ancestor: `if` inside `if` inside `for` became a sibling of its own parent,
+// and the parent's fill then re-parsed the child's header line as an ordinary
+// statement. That is where the duplicated statements and the bogus
+// `if(…) { x = …` assignments came from.
 func (b *builder) nest(all []*region) []*region {
 	sort.SliceStable(all, func(i, j int) bool {
 		if all[i].bodyStart != all[j].bodyStart {
@@ -334,19 +359,23 @@ func (b *builder) nest(all []*region) []*region {
 		return all[i].bodyEnd > all[j].bodyEnd
 	})
 	var roots []*region
+	var open []*region
 	for _, r := range all {
-		var host *region
-		for _, c := range roots {
-			if contains(c.bodyStart, c.bodyEnd, r.bodyStart, r.bodyEnd) {
-				host = c
+		for len(open) > 0 {
+			top := open[len(open)-1]
+			if contains(top.bodyStart, top.bodyEnd, r.bodyStart, r.bodyEnd) {
+				break
 			}
+			open = open[:len(open)-1]
 		}
-		if host == nil {
+		if len(open) == 0 {
 			roots = append(roots, r)
-			continue
+		} else {
+			host := open[len(open)-1]
+			host.kids = append(host.kids, r)
+			r.parent = host
 		}
-		host.kids = append(host.kids, r)
-		r.parent = host
+		open = append(open, r)
 	}
 	return roots
 }
@@ -798,6 +827,13 @@ func (b *builder) fill(r *region) []Stmt {
 		st, ok := b.statementAt(l, r)
 		if ok {
 			out = append(out, st)
+			// A statement may span several lines (a multi-line EXEC SQL
+			// region, a brace-initialised declaration). Its continuation
+			// lines are not new statements; skipping the extent keeps the
+			// SQL text from being re-parsed as assignments/expressions.
+			if st.Span.EndLine > l {
+				l = st.Span.EndLine
+			}
 		}
 	}
 	b.stitchChain(&out)
@@ -874,6 +910,45 @@ func (b *builder) stitchChain(out *[]Stmt) {
 	*out = kept
 }
 
+// sqlStatement turns one EXEC SQL region into the single SQLRef the walk
+// expects. The region's own start/end lines are the span; the QueryID comes
+// from the caller's QueryRef at the same start line.
+func (b *builder) sqlStatement(s scanner.ExecSQLStatement) Stmt {
+	startCol := s.StartCol
+	if startCol <= 0 {
+		startCol = 1
+	}
+	endCol := len(b.src.line(s.EndLine)) + 1
+	if endCol <= 0 {
+		endCol = 1
+	}
+	st := Stmt{
+		Kind:    SQLRef,
+		Span:    b.span(s.StartLine, startCol, s.EndLine, endCol),
+		Text:    collapse("EXEC SQL " + s.Normalized),
+		SQLKind: s.Kind.String(),
+	}
+	if q, ok := b.sqlByLine[s.StartLine]; ok {
+		st.QueryID = q.ID
+		st.SQLKind = q.Kind
+	}
+	b.reason[s.StartLine] = "stmt"
+	b.noteRange(s.StartLine, s.EndLine)
+	b.claims = append(b.claims, claim{s.StartLine, startCol, s.EndLine, endCol})
+	return st
+}
+
+// inSQLRegion reports whether a line falls inside any EXEC SQL region. Region
+// starts are handled by sqlStatement, so this is the continuation-line guard.
+func (b *builder) inSQLRegion(line int) bool {
+	for i := range b.sqlSpans {
+		if line > b.sqlSpans[i].StartLine && line <= b.sqlSpans[i].EndLine {
+			return true
+		}
+	}
+	return false
+}
+
 // statementAt classifies the statement starting on a line, or reports false
 // when the line carries no statement (blank, comment, a brace delimiter, a
 // preprocessor line, or the tail of a construct already claimed).
@@ -889,6 +964,18 @@ func (b *builder) stitchChain(out *[]Stmt) {
 //	expression                 everything else
 func (b *builder) statementAt(line int, r *region) (Stmt, bool) {
 	if line < 1 || line > b.limit {
+		return Stmt{}, false
+	}
+	if s, ok := b.sqlStart[line]; ok {
+		return b.sqlStatement(s), true
+	}
+	if b.inSQLRegion(line) {
+		// A continuation line of a multi-line EXEC SQL region. The region's
+		// start already returned one SQLRef spanning every line; parsing
+		// these bytes as C is what turned SQL text into assignments.
+		if _, seen := b.reason[line]; !seen {
+			b.reason[line] = "stmt"
+		}
 		return Stmt{}, false
 	}
 	text := b.src.codeOnly(line)
@@ -946,10 +1033,13 @@ func (b *builder) statementAt(line int, r *region) (Stmt, bool) {
 	case isWord(head, "continue"):
 		s.Kind = Continue
 		s.Name = "continue"
+	case returnHasValue(head):
+		rest, _ := returnValue(head)
+		s.Kind = Return
+		s.CondText = rest
+		s.RHS = exprOf(rest)
 	case isWord(head, "return"):
 		s.Kind = Return
-		s.CondText = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(head, "return"), ";"))
-		s.RHS = exprOf(s.CondText)
 	case gotoLabel(head):
 		// Not in the vocabulary, but not dropped: a KindExpr keeps the text so
 		// a later phase can see the transfer rather than infer it from silence.
@@ -1150,6 +1240,17 @@ func (b *builder) isDeclLine(line int, head, full string) bool {
 		return false
 	}
 	if !declHeads[strings.ToLower(word)] {
+		// A typedef the scanner does not enumerate is still a declaration
+		// when the shape is unambiguously `TYPE *name…`: an all-caps type
+		// word followed by a pointer star. FBFR32 (the Tuxedo FML buffer) is
+		// the corpus case; `a * b;` is not, because `a` is not all-caps.
+		tail := strings.TrimLeft(head[len(word):], " \t")
+		if isAllCapsWord(word) && strings.HasPrefix(tail, "*") {
+			rest := strings.TrimLeft(tail, "* \t")
+			if rest != "" && isIdentByte(rest[0]) {
+				return true
+			}
+		}
 		return false
 	}
 	// A type word must be followed by something that can be a declarator:
@@ -1160,6 +1261,22 @@ func (b *builder) isDeclLine(line int, head, full string) bool {
 	}
 	c := tail[0]
 	return isIdentByte(c) || c == '*' || c == '['
+}
+
+// isAllCapsWord reports an all-uppercase type word (TPINIT, FBFR32). The
+// pointer-declaration fallback uses it to keep `a * b;` an expression.
+func isAllCapsWord(word string) bool {
+	has := false
+	for _, r := range word {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			has = true
+		case r == '_' || (r >= '0' && r <= '9'):
+		default:
+			return false
+		}
+	}
+	return has
 }
 
 // declHeads are the type words this corpus declares with. It is an
@@ -1311,25 +1428,38 @@ func splitCall(text string) (name, args string, ok bool) {
 	for i < len(t) && isIdentByte(t[i]) {
 		i++
 	}
-	if i == 0 || !strings.HasPrefix(t[i:], "(") {
+	if i == 0 || (t[0] >= '0' && t[0] <= '9') {
 		return "", "", false
 	}
 	name = t[:i]
+	// A control keyword is not a call, even with C's legal space before the
+	// paren. Without this, `if (x)` would classify as a call named `if`.
+	switch name {
+	case "if", "while", "for", "switch", "else", "do", "return":
+		return "", "", false
+	}
+	j := i
+	for j < len(t) && (t[j] == ' ' || t[j] == '\t') {
+		j++
+	}
+	if j == len(t) || t[j] != '(' {
+		return "", "", false
+	}
 	depth := 0
-	for j := i; j < len(t); j++ {
-		switch t[j] {
+	for k := j; k < len(t); k++ {
+		switch t[k] {
 		case '"', '\'':
-			j = scanLiteral(t, j, t[j]) - 1
+			k = scanLiteral(t, k, t[k]) - 1
 		case '(':
 			depth++
 		case ')':
 			depth--
 			if depth == 0 {
-				return name, t[i+1 : j], true
+				return name, t[j+1 : k], true
 			}
 		}
 	}
-	return name, t[i+1:], true
+	return name, t[j+1:], true
 }
 
 // isWord reports a statement that is *only* the keyword — `break;`, `continue;`.
@@ -1341,6 +1471,22 @@ func isWord(text, kw string) bool {
 	}
 	rest = strings.TrimLeft(rest, " \t")
 	return rest == "" || rest == ";"
+}
+
+// returnValue returns the payload of `return <expr>;` (without the
+// semicolon), or false for a bare `return;`.
+func returnValue(text string) (string, bool) {
+	rest, ok := cutKeyword(text, "return")
+	if !ok {
+		return "", false
+	}
+	rest = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), ";"))
+	return rest, rest != ""
+}
+
+func returnHasValue(text string) bool {
+	_, ok := returnValue(text)
+	return ok
 }
 
 // gotoLabel reports a `goto <label>;`. It is deliberately not isWord: `goto`

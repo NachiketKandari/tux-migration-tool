@@ -54,6 +54,8 @@ func (GoNamer) Method(q contract.QueryUnit) string {
 		return "Delete" + common.CamelGo(table)
 	case contract.QueryMerge:
 		return "Merge" + common.CamelGo(table)
+	case contract.QueryTruncate:
+		return "Truncate" + common.CamelGo(table)
 	default:
 		return "Get" + common.CamelGo(table)
 	}
@@ -165,6 +167,8 @@ func (CsNamer) Method(q contract.QueryUnit) string {
 		verb = "Delete"
 	case contract.QueryMerge:
 		verb = "Merge"
+	case contract.QueryTruncate:
+		verb = "Truncate"
 	}
 	return verb + common.Pascal(firstTable(q.Tables)) + "Query"
 }

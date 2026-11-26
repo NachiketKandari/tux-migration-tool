@@ -20,10 +20,10 @@ export const CONVERT_TARGETS: {
   },
   {
     id: "py",
-    from: "Batch .pc",
+    from: "Batch .pc / .spz",
     to: "Python",
     title: "Tux → Python",
-    blurb: "Batch programs → process_daily_batch modules with repo/DAL split.",
+    blurb: "Batch programs (.pc/.pcf/.spz) → process_daily_batch modules with repo/DAL split.",
     command: "convertbatchpy",
     output: "<module>/{repo,service}.py + SQL constants",
   },

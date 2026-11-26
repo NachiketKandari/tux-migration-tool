@@ -92,7 +92,11 @@ func retentionOf(p *pyplan.Plan, content, serviceBody string, fidelity []sqlchk.
 				continue
 			}
 			r.StubTotal++
-			if strings.Contains(serviceBody, call) {
+			// Count a call, not a mention. The placeholder's deterministic
+			// call-order checklist names every method in a docstring; matching
+			// the bare name would score an unexecuted stub as fully retained.
+			// A real call is `self.repo.<name>(` (or a local `repo.<name>(`).
+			if strings.Contains(serviceBody, "."+call+"(") {
 				r.StubRepresented++
 			}
 		}

@@ -38,7 +38,7 @@ export async function POST(req: Request) {
   const legacy = form.get("file");
   if (legacy instanceof File) incoming.push(legacy);
   if (incoming.length === 0) {
-    return NextResponse.json({ error: "field 'files' is required (.pc/.pcf, multi-select or folder ok; .zip ok)" }, { status: 400 });
+    return NextResponse.json({ error: "field 'files' is required (.pc/.pcf/.spz/.spc, multi-select or folder ok; .zip ok)" }, { status: 400 });
   }
   if (incoming.length > MAX_FILES) {
     return NextResponse.json({ error: `too many files (${incoming.length}) — max ${MAX_FILES} per job; split into smaller batches` }, { status: 400 });
@@ -51,7 +51,7 @@ export async function POST(req: Request) {
   const saved: string[] = [];
   let total = 0;
   try {
-    // .zip batch: one archive carrying many .pc/.pcf files.
+    // .zip batch: one archive carrying many Pro*C sources.
     if (incoming.length === 1 && /\.zip$/i.test(incoming[0].name || "")) {
       const zf = incoming[0];
       if (zf.size > MAX_TOTAL) {
@@ -72,16 +72,16 @@ export async function POST(req: Request) {
         const p = join(inputDir, n);
         try {
           const st = await fs.stat(p);
-          if (!st.isFile() || !/\.(pc|pcf)$/i.test(n)) await fs.rm(p, { force: true, recursive: true });
+          if (!st.isFile() || !/\.(pc|pcf|spz|spc)$/i.test(n)) await fs.rm(p, { force: true, recursive: true });
         } catch {
           continue;
         }
       }
       for (const n of await fs.readdir(inputDir)) {
-        if (/\.(pc|pcf)$/i.test(n)) saved.push(n);
+        if (/\.(pc|pcf|spz|spc)$/i.test(n)) saved.push(n);
       }
       if (saved.length === 0) {
-        return NextResponse.json({ error: "zip held no .pc/.pcf files" }, { status: 400 });
+        return NextResponse.json({ error: "zip held no Pro*C (.pc/.pcf/.spz/.spc) files" }, { status: 400 });
       }
       if (saved.length > MAX_FILES) {
         return NextResponse.json({ error: `zip held ${saved.length} sources — max ${MAX_FILES} per job` }, { status: 400 });
@@ -90,8 +90,8 @@ export async function POST(req: Request) {
       const seen = new Set<string>();
       for (const f of incoming) {
         const raw = f.name || "upload.pc";
-        if (!/\.(pc|pcf)$/i.test(raw)) {
-          return NextResponse.json({ error: `“${raw}” is not a .pc/.pcf file — Pro*C sources only (.zip ok for batches).` }, { status: 400 });
+        if (!/\.(pc|pcf|spz|spc)$/i.test(raw)) {
+          return NextResponse.json({ error: `“${raw}” is not a .pc/.pcf/.spz/.spc file — Pro*C sources only (.zip ok for batches).` }, { status: 400 });
         }
         if (f.size > MAX_PER_FILE) {
           return NextResponse.json({ error: `“${raw}” exceeds the 5MB per-file limit.` }, { status: 400 });

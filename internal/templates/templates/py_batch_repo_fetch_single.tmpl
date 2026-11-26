@@ -1,7 +1,7 @@
     def {{.Name}}(self{{range .Binds}}, {{.}}: Any{{end}}) -> Optional[Tuple]:
         """{{.Doc}}{{if .ErrPolicyName}}
         Error policy ({{.ErrPolicyName}}): taken from the legacy SQLCODE guard.{{end}}"""
-        with self.db_router.get_connection(mode={{.ReadMode}}) as conn:
+        with self._read_connection() as conn:
             with conn.cursor() as cur:
 {{- if .HasBinds}}
                 cur.execute({{.Const}}, {{.BindKwargs}})

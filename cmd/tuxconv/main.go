@@ -196,7 +196,7 @@ Available Commands:
                under conversion_logs/audit/<run-id>/
   plan         Generate the deterministic decomposition plan from the IR + the
                user's endpoint mapping (plan.json/plan.md in the ledger dir)
-  convertgo    Convert a .pc/.pcf file or directory into the target Go service.
+  convertgo    Convert a Pro*C (.pc/.pcf/.spz) file or directory into the target Go service.
                Without a mapping it first scans the target and writes editable
                mapping drafts to mappings/ and stops — review, then re-run
   convertbatchpy
@@ -209,7 +209,7 @@ Available Commands:
                negatives; stdlib-only, no database). The exit code is the gate:
                a suite with findings fails. -no-run writes without executing;
                -strict also fails on not-asserted claims.
-  convertcs    Convert a .pc/.pcf file into the .NET Core (C#) component tree
+  convertcs    Convert a Pro*C (.pc/.pcf/.spz) file into the .NET Core (C#) component tree
                (Controller / DTO / NamedQueries / Repository / Service;
                 without a mapping it first scans the target and writes
                 editable <stem>.cs.mapping.yaml drafts to mappings/ and

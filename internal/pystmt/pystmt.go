@@ -141,8 +141,8 @@ var kinds = []Kind{
 type Chain string
 
 const (
-	ChainHead Chain = ""      // a plain `if`
-	ChainElse Chain = "else"  // `else`
+	ChainHead   Chain = ""       // a plain `if`
+	ChainElse   Chain = "else"   // `else`
 	ChainElseIf Chain = "elseif" // `else if`
 )
 
@@ -249,8 +249,8 @@ type Func struct {
 	Name       string `json:"name"`
 	ReturnType string `json:"return_type,omitempty"`
 	// Header is the signature line's span; Body is the braced block's.
-	Header Span   `json:"header"`
-	Body   Span   `json:"body"`
+	Header Span    `json:"header"`
+	Body   Span    `json:"body"`
 	Params []Param `json:"params,omitempty"`
 	Stmts  []Stmt  `json:"stmts"`
 	// Counts is this function's statement histogram.

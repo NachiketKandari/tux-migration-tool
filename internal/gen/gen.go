@@ -684,7 +684,7 @@ func (s *Service) DBMethod(u plan.Unit) (body, signature string, needsSQL bool, 
 			row := s.RowName(u.QueryIDs[0], u.Name)
 			d.RowType, d.VarName = "models."+row, common.LowerFirst(row)
 		}
-	case ir.QueryInsert, ir.QueryUpdate, ir.QueryDelete, ir.QueryMerge:
+	case ir.QueryInsert, ir.QueryUpdate, ir.QueryDelete, ir.QueryMerge, ir.QueryTruncate:
 		// DML contract (severity F2): INSERT/UPDATE/DELETE render through
 		// the tx-variant templates when the owning scenarios prove a live
 		// begin→commit span (G-SCEN6, the scenario tx vote on u.Tx), and

@@ -56,6 +56,11 @@ const (
 	// as a *support file* next to the modules, from the same plan — the fake
 	// twin pygentest drives must carry the surface this template defines.
 	PyDBRouterFile ID = "py_db_router_file"
+	// PyExternalsFile emits the `core/externals.py` runtime the generated
+	// service uses for batch/SVC/script seams. It is the generated twin of
+	// services/_standard/externals.py; the generated service imports
+	// Externals/NO_INPUTS from it, so the file must be written with the module.
+	PyExternalsFile ID = "py_externals_file"
 	// PyDBHarnessFile emits the stdlib-only exec harness (pygentest plan §4
 	// Phase 2b): fake router/cursor, import-by-path with fakes injected, and
 	// the (txn_id, sql, binds) recorder. It renders from the *same*
@@ -128,6 +133,7 @@ var AllIDs = []ID{
 	PyBatchRepoDML,
 	PyBatchRepoRebuild,
 	PyDBRouterFile,
+	PyExternalsFile,
 	PyDBHarnessFile,
 	PySQLRulesFile,
 	PyTestSuiteFile,

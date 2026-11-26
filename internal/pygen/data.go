@@ -1,6 +1,7 @@
 package pygen
 
 import (
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -18,7 +19,13 @@ type headerData struct {
 	ChunkSize                              int
 }
 
-type constData struct{ Name, SQL string }
+type constData struct {
+	Name, SQL string
+	// SourceRef is the `file:start-end` provenance comment rendered above the
+	// constant. The reference conversion carries one on every statement; it
+	// makes the emitted SQL reviewable against the .pc without a diff.
+	SourceRef string
+}
 
 type dalFetchData struct{ Name, Const, Source string }
 
@@ -52,6 +59,13 @@ type repoData struct {
 	ReadMode, WriteMode string
 	Binds               []string
 	HasBinds            bool
+	// OutBinds are DML RETURNING targets. The template declares each as a
+	// driver variable before execute and returns the single value; BindAll is
+	// the kwargs map including those variables. The method signature keeps
+	// only Binds — the legacy batch is not asked to supply an OUT target.
+	OutBinds    []string
+	HasOutBinds bool
+	BindAll     string
 	// NoRowsIsError mirrors the legacy SQLCODE guard's polarity: does an
 	// empty result count as a failure? The templates use it to decide whether
 	// a single-row fetch that came back empty raises or returns None.
@@ -71,6 +85,7 @@ type repoData struct {
 type serviceShellData struct {
 	RepoName, ClassName, ServiceName string
 	SourcePath, RouterClass          string
+	WriteMode, ReadMode              string
 	RepoBlocks, Body                 string
 }
 
@@ -84,11 +99,13 @@ func renderHeader(prov templates.Provider, p *pyplan.Plan, sourcePath string) st
 }
 
 // renderRepoMethod renders one repository method by its kind.
-func renderRepoMethod(prov templates.Provider, p *pyplan.Plan, m pyplan.RepoMethod) string {
+func renderRepoMethod(prov templates.Provider, p *pyplan.Plan, m pyplan.RepoMethod, sourcePath string) string {
 	d := repoData{
-		Name: m.Name, Doc: repoDoc(m),
+		Name: m.Name, Doc: repoDoc(m, sourcePath),
 		ReadMode: p.Wrapper.ReadMode, WriteMode: p.Wrapper.WriteMode,
 		Binds: m.Binds, HasBinds: len(m.Binds) > 0, BindKwargs: kwargs(m.Binds),
+		OutBinds: m.OutBinds, HasOutBinds: len(m.OutBinds) > 0,
+		BindAll: kwargs(append(append([]string{}, m.Binds...), m.OutBinds...)),
 		// The legacy guard decides whether an empty result is a failure. Only
 		// an explicit strict verdict raises; tolerant and unset keep the
 		// pre-existing return-None behaviour, because "the source said
@@ -116,15 +133,36 @@ func renderRepoMethod(prov templates.Provider, p *pyplan.Plan, m pyplan.RepoMeth
 	}
 }
 
-func repoDoc(m pyplan.RepoMethod) string {
+func repoDoc(m pyplan.RepoMethod, sourcePath string) string {
+	var doc string
 	switch m.Kind {
 	case "rebuild":
-		return "Rebuilds the staging table (truncate + insert)."
+		doc = "Rebuilds the staging table (truncate + insert)."
 	case "fetch":
-		return "Fetches rows (READ mode)."
+		doc = "Fetches rows (READ mode)."
 	default:
-		return "Executes the DML (WRITE mode)."
+		doc = "Executes the DML (WRITE mode)."
 	}
+	if ref := sourceRef(sourcePath, m.SrcLine, m.SrcEnd); ref != "" {
+		doc += " Source: " + ref + "."
+	}
+	if len(m.OutBinds) > 0 {
+		doc += " Returns the RETURNING OUT bind (" + strings.Join(m.OutBinds, ", ") + ")."
+	}
+	return doc
+}
+
+// sourceRef renders the provenance comment both the constants and the
+// method docstrings carry: `<source>.pc:168-189`.
+func sourceRef(path string, start, end int) string {
+	if path == "" || start <= 0 {
+		return ""
+	}
+	base := filepath.Base(path)
+	if end > start {
+		return base + ":" + strconv.Itoa(start) + "-" + strconv.Itoa(end)
+	}
+	return base + ":" + strconv.Itoa(start)
 }
 
 // kwargs renders the oracledb named-bind kwargs: {"a": a, "b": b}.

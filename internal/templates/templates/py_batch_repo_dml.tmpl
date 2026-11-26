@@ -1,10 +1,19 @@
-    def {{.Name}}(self{{range .Binds}}, {{.}}: Any{{end}}) -> int:
+    def {{.Name}}(self{{range .Binds}}, {{.}}: Any{{end}}) -> {{if .HasOutBinds}}Any{{else}}int{{end}}:
         """{{.Doc}}"""
-        with self.db_router.get_connection(mode={{.WriteMode}}) as conn:
+        with self._write_connection() as conn:
             with conn.cursor() as cur:
-{{- if .HasBinds}}
-                cur.execute({{.Const}}, {{.BindKwargs}})
+{{- if .HasOutBinds}}
+{{- range .OutBinds}}
+                {{.}} = cur.var(oracledb.STRING)
+{{- end}}
+{{- end}}
+{{- if .BindAll}}
+                cur.execute({{.Const}}, {{.BindAll}})
 {{- else}}
                 cur.execute({{.Const}})
 {{- end}}
+{{- if .HasOutBinds}}
+                return {{range $i, $b := .OutBinds}}{{if $i}}, {{end}}{{$b}}.getvalue(){{end}}
+{{- else}}
                 return cur.rowcount
+{{- end}}

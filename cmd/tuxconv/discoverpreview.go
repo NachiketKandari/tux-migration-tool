@@ -69,7 +69,7 @@ func discoverPreview(target string, cfg *config.Config, listAxes bool, filterExp
 		return err
 	}
 	if len(irFiles) == 0 {
-		return fmt.Errorf("no .pc or .pcf files found in %s", target)
+		return fmt.Errorf("no Pro*C files found in %s", target)
 	}
 	var filter *flow.ScenarioFilter
 	if filterExpr != "" {

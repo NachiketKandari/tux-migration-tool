@@ -36,7 +36,7 @@ func discoverCsCore(ctx context.Context, target, out string, stdout bool, cfg *c
 		return 0, err
 	}
 	if len(irFiles) == 0 {
-		return 0, fmt.Errorf("no .pc or .pcf files found in %s", target)
+		return 0, fmt.Errorf("no Pro*C files found in %s", target)
 	}
 
 	written, existing := 0, 0

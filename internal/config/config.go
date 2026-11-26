@@ -220,6 +220,10 @@ type Batchpy struct {
 	// Applies only when the target is a directory; an explicitly passed file
 	// always converts.
 	FileFilter string `yaml:"fileFilter"`
+	// Helpers selects sibling-helper discovery for a single-file target:
+	// "auto" (default) converts a sibling fn_*.pc that defines a function
+	// the target calls; "none" converts only the target.
+	Helpers string `yaml:"helpers"`
 }
 
 // DefaultBatchpy returns the reference-codebase conventions (the
@@ -236,6 +240,7 @@ func DefaultBatchpy() Batchpy {
 		DMLLoop:       "batch",
 		ChunkSize:     1000,
 		OutDir:        "python_out",
+		Helpers:       "auto",
 	}
 }
 

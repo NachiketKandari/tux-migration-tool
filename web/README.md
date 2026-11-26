@@ -1,6 +1,6 @@
 # tux-migration-tool viewer — shadcn UI over the tuxconv CLI
 
-Drag & drop `.pc` / `.pcf` files (multi-select, folder, or `.zip` — up to 50 files, 5MB each / 30MB
+Drag & drop `.pc` / `.pcf` / `.spz` / `.spc` files (multi-select, folder, or `.zip` — up to 50 files, 5MB each / 30MB
 total) or pick a bundled sample and watch the batch break down:
 
 Upload batch → Overview dashboard + Analyze triage (LOW/MEDIUM/HIGH effort) → IR tables → flow
@@ -239,7 +239,7 @@ web/
                           # progress, tooltip, table, card, badge, alert…
     site-header.tsx       # branding + job status
     pipeline-steps.tsx    # Upload → Overview → Scenarios → Mapping → Convert → Tests
-    dropzone.tsx          # validated drag & drop (.pc/.pcf, 5MB)
+    dropzone.tsx          # validated drag & drop (.pc/.pcf/.spz/.spc, 5MB)
     samples-panel.tsx     # one-click fixtures
     overview-dashboard.tsx# KPI cards + SVG donut/bars + coverage
     ir-explorer.tsx       # searchable condition/query/function/FML tables

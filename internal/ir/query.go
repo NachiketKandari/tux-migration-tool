@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 
+	"tux-migration-tool/internal/sqltext"
 	"tux-migration-tool/internal/tsscan"
 )
 
@@ -28,14 +29,13 @@ func buildQueries(facts *tsscan.SourceFacts, ops []FmlOp) []*Query {
 		case tsscan.SQLSelect:
 			used[fmt.Sprintf("q%d", counter)] = true
 			out = append(out, selectUnit(s, counter))
-		case tsscan.SQLInsert, tsscan.SQLUpdate, tsscan.SQLDelete, tsscan.SQLMerge:
+		case tsscan.SQLInsert, tsscan.SQLUpdate, tsscan.SQLDelete, tsscan.SQLMerge, tsscan.SQLTruncate:
 			used[fmt.Sprintf("q%d", counter)] = true
 			out = append(out, dmlUnit(s, counter))
 		default:
 			counter-- // non-query kinds never consumed a number
 		}
 	}
-	linkDuplicates(out)
 	return out
 }
 
@@ -340,6 +340,8 @@ func dmlUnit(s tsscan.ExecSQLStatement, counter int) *Query {
 		qtype = QueryDelete
 	case tsscan.SQLMerge:
 		qtype = QueryMerge
+	case tsscan.SQLTruncate:
+		qtype = QueryTruncate
 	}
 	q := &Query{
 		ID:             fmt.Sprintf("q%d", counter),
@@ -353,6 +355,7 @@ func dmlUnit(s tsscan.ExecSQLStatement, counter int) *Query {
 	}
 	q.Tables, q.Aliases = parseTables(s.Normalized, s.Kind)
 	q.Binds, q.BindCount = collectBinds(scanHostRefs(s.Normalized, 0, len(s.Normalized)))
+	q.ReturningInto = sqltext.ReturningInto(s.Normalized)
 	q.DedupKey = s.Normalized
 	return q
 }
@@ -702,6 +705,18 @@ func parseTables(norm string, kind tsscan.SQLKind) ([]string, []string) {
 			return nil, nil
 		}
 		from = "INTO"
+	case tsscan.SQLTruncate:
+		if idx := strings.Index(up, "TRUNCATE TABLE"); idx >= 0 {
+			if rest := strings.Fields(norm[idx+len("TRUNCATE TABLE"):]); len(rest) > 0 {
+				return []string{rest[0]}, nil
+			}
+		}
+		if idx := strings.Index(up, "TRUNCATE"); idx >= 0 {
+			if rest := strings.Fields(norm[idx+len("TRUNCATE"):]); len(rest) > 0 {
+				return []string{rest[0]}, nil
+			}
+		}
+		return nil, nil
 	}
 	idx := topKeywordIndex(norm, from)
 	if idx < 0 {
@@ -753,9 +768,21 @@ func tableList(s string) ([]string, []string) {
 		if len(fields) == 0 {
 			return
 		}
-		tables = append(tables, fields[0])
+		// `INSERT INTO T[a]BLE(...)`/`TRUNCATE TABLE T[a]BLE(...)` glue the
+		// opening parenthesis to the identifier. The table is the identifier,
+		// not the punctuation: leaving the `(` in the name produced
+		// `INSERT_TMP_MF_FOL_CONV__QUERY` / `insert_tmp_mf_fol_conv_`.
+		table := strings.TrimRight(fields[0], ",")
+		if open := strings.IndexByte(table, '('); open >= 0 {
+			table = table[:open]
+		}
+		table = strings.TrimRight(table, "(")
+		if table == "" {
+			return
+		}
+		tables = append(tables, table)
 		if len(fields) >= 2 && !clauseKeyword(fields[1]) && fields[1][0] != '(' {
-			all = append(all, fields[1])
+			all = append(all, strings.TrimRight(fields[1], ","))
 		}
 	}
 	ret := func() ([]string, []string) {

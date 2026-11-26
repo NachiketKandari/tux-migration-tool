@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"tux-migration-tool/internal/common"
 	"tux-migration-tool/internal/tsscan"
 )
 
@@ -129,8 +130,7 @@ func ExtractDirOpts(dir string, opts Options) ([]*File, error) {
 		if d.IsDir() {
 			return nil
 		}
-		switch strings.ToLower(filepath.Ext(p)) {
-		case ".pc", ".pcf":
+		if common.IsProcSource(p) {
 			paths = append(paths, p)
 		}
 		return nil
@@ -307,7 +307,8 @@ func build(rawFacts *tsscan.SourceFacts, opts Options, lines []string) *File {
 	}
 
 	ops := allFmlOps(facts, f, opts)
-	f.Queries = buildQueries(facts, ops)
+	f.Queries = mergeDynamicQueries(buildQueries(facts, ops), facts)
+	linkDuplicates(f.Queries)
 	f.Conditions = buildConditions(facts, f, ops)
 	f.Defines = buildDefines(facts)
 	f.FmlOps = preambleOps(facts, f, ops)

@@ -22,6 +22,7 @@ const (
 	QueryUpdate       QueryType = "UPDATE"
 	QueryDelete       QueryType = "DELETE"
 	QueryMerge        QueryType = "MERGE"
+	QueryTruncate     QueryType = "TRUNCATE"
 )
 
 // Template identifiers mirrored as plain strings.
@@ -57,6 +58,8 @@ func (q QueryType) TemplateID() string {
 		return TemplateDeleteTx
 	case QueryMerge:
 		return TemplateMerge
+	case QueryTruncate:
+		return TemplateDeleteTx
 	}
 	return ""
 }
@@ -64,7 +67,7 @@ func (q QueryType) TemplateID() string {
 // IsDML reports whether the type is a mutating statement.
 func (q QueryType) IsDML() bool {
 	switch q {
-	case QueryInsert, QueryUpdate, QueryDelete, QueryMerge:
+	case QueryInsert, QueryUpdate, QueryDelete, QueryMerge, QueryTruncate:
 		return true
 	}
 	return false
@@ -379,6 +382,11 @@ type Query struct {
 	Binds           []string  `json:"binds"`
 	BindCount       int       `json:"bind_count"`
 	RowShape        []string  `json:"row_shape,omitempty"`
+	// ReturningInto is the OUT-bind set of a DML `RETURNING … INTO :v`
+	// clause, in textual order. Oracle executes the clause; the emitter must
+	// keep it in the SQL and supply the binds as driver OUT variables, not as
+	// method parameters (the legacy `v_row_id` OUT bind is the common case).
+	ReturningInto []string `json:"returning_into,omitempty"`
 	// FetchSites is every FETCH that could have fed this unit's row shape,
 	// in source order, each with the host-variable list it scanned into.
 	// Empty for non-cursor units. RowShape remains the unit's resolved
@@ -398,6 +406,10 @@ type Query struct {
 	DedupKey          string `json:"dedup_key"`
 	DuplicateOf       string `json:"duplicate_of,omitempty"`
 	DefinedBy         string `json:"defined_by,omitempty"`
+	// Dynamic marks a statement recovered from a sprintf+PREPARE/EXECUTE
+	// pair. The SQL text is the runtime text, and the source span starts at
+	// the sprintf rather than at an EXEC SQL keyword.
+	Dynamic bool `json:"dynamic,omitempty"`
 }
 
 // Condition is one member of the entry function's top-level dispatch chain.
