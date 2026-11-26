@@ -23,16 +23,16 @@ class TAccountService(BaseService):
         super().__init__(repo or TAccountRepository(DatabaseRouter()),
                          externals or Externals())
 
-    def process_daily_batch(self, workers=1, process_date=None, match_acc=None):
-        self.log_step("account.read", match_acc=match_acc)
-        account = self.repo.fetch_account(match_acc=match_acc)
+    def process_daily_batch(self, workers=1, process_date=None, account_key=None):
+        self.log_step("account.read", account_key=account_key)
+        account = self.repo.fetch_account(account_key=account_key)
 
         if account is None:
-            self.log_skip("account.missing", match_acc=match_acc)
+            self.log_skip("account.missing", account_key=account_key)
             return self._result("SKIPPED", skipped=1)
 
         if account.status != "ACTIVE":
-            self.log_skip("account.inactive", match_acc=match_acc,
+            self.log_skip("account.inactive", account_key=account_key,
                           status=account.status)
             return self._result("SKIPPED", skipped=1)
 
@@ -43,7 +43,7 @@ class TAccountService(BaseService):
             rowid = self.repo.insert_ledger(acc_id=account.acc_id,
                                             amount=account.balance)
 
-        self.log_step("account.done", match_acc=match_acc, rowid=rowid)
+        self.log_step("account.done", account_key=account_key, rowid=rowid)
         # The post-commit hand-off must not fail the batch: the row is already
         # committed. This is the legacy `nohup ... &` shape.
         self.externals.call_batch("bat_t_account_followup", inputs=NO_INPUTS,

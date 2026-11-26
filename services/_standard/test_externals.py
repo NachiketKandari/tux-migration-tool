@@ -77,12 +77,12 @@ class TestServiceCalls(unittest.TestCase):
     def test_async_notran_payload(self):
         ext, transport = T.fake_externals()
         transport.on(SERVICE, "SVC_X", status="ACCEPTED")
-        result = ext.call_service("SVC_X", payload={"match_acc": "A1"},
+        result = ext.call_service("SVC_X", payload={"account_key": "A1"},
                                   async_=True, no_tran=True, required=False)
         self.assertEqual("ACCEPTED", result.status)
         request = transport.requests_of(SERVICE, "SVC_X")[0]
         self.assertEqual(ASYNC, request.mode)
-        self.assertEqual({"match_acc": "A1"}, dict(request.inputs))
+        self.assertEqual({"account_key": "A1"}, dict(request.inputs))
         self.assertTrue(request.options["no_tran"])
 
     def test_failure_raises_only_when_required(self):

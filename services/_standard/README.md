@@ -80,9 +80,9 @@ One class, one public method per statement, no cursors in the signature.
 
 ```python
 class TAccountRepository(BaseRepository):
-    def fetch_account(self, match_acc):
+    def fetch_account(self, account_key):
         return self.fetch_one("FETCH_ACCOUNT_QUERY", FETCH_ACCOUNT_QUERY,
-                              {"sql_match_acc": match_acc})
+                              {"sql_account_key": account_key})
 
     def update_status(self, acc_id, status) -> int:
         return self.execute("UPDATE_ACCOUNT_STATUS_QUERY",
@@ -168,12 +168,12 @@ class TAccountService(BaseService):
     def __init__(self, repo=None, externals=None):
         super().__init__(repo or TAccountRepository(DatabaseRouter()), externals)
 
-    def process_daily_batch(self, workers=1, process_date=None, match_acc=None):
-        self.log_step("account.read", match_acc=match_acc)
-        account = self.repo.fetch_account(match_acc=match_acc)
+    def process_daily_batch(self, workers=1, process_date=None, account_key=None):
+        self.log_step("account.read", account_key=account_key)
+        account = self.repo.fetch_account(account_key=account_key)
 
         if account is None:
-            self.log_skip("account.missing", match_acc=match_acc)
+            self.log_skip("account.missing", account_key=account_key)
             return self._result("SKIPPED", skipped=1)
 
         if account.status != "ACTIVE":
@@ -362,7 +362,7 @@ Example failure:
 ERROR [bat_t_account-20261119-12345] app.services.bat_t_account:104 batch.failed
 Traceback (most recent call last): ...
   last 2 statement(s):
-    #1 FETCH_ACCOUNT_QUERY READ binds=['sql_match_acc'] rowcount=1
+    #1 FETCH_ACCOUNT_QUERY READ binds=['sql_account_key'] rowcount=1
     #2 UPDATE_ACCOUNT_STATUS_QUERY WRITE binds=['sql_acc_id', 'sql_status'] rowcount=0
 ```
 
@@ -384,7 +384,7 @@ CASES = (
              expect_error=RepositoryError),                  # raises
     RepoCase("fetch: one row", "fetch_account", "select_one",
              const="FETCH_ACCOUNT_QUERY",
-             binds={"sql_match_acc": "A1"}, kwargs={"match_acc": "A1"},
+             binds={"sql_account_key": "A1"}, kwargs={"account_key": "A1"},
              rows=(("A1", "ACTIVE", 10.0),), mode="read"),
 )
 
@@ -405,11 +405,11 @@ scope. A row can set `rows`, `rowcount`, `rowid`, `error`, `expect_error`,
 CASES = (
     ServiceCase(
         "active account writes",
-        kwargs={"match_acc": "A1"},
+        kwargs={"account_key": "A1"},
         results={"fetch_account": [AccountRow("A1", "ACTIVE", 10.0)],
                  "update_status": [1], "insert_ledger": ["ROW-1"]},
         expect_calls=(
-            Call("fetch_account", kwargs={"match_acc": "A1"}),
+            Call("fetch_account", kwargs={"account_key": "A1"}),
             Call("update_status", kwargs={"acc_id": "A1", "status": "DONE"}),
             Call("insert_ledger", kwargs={"acc_id": "A1", "amount": 10.0}),
         ),
@@ -417,7 +417,7 @@ CASES = (
         expect_transactions=1,
         expect_status="SUCCESS"),
     ServiceCase("missing account skips", results={"fetch_account": [None]},
-                expect_calls=(Call("fetch_account", kwargs={"match_acc": "A1"}),),
+                expect_calls=(Call("fetch_account", kwargs={"account_key": "A1"}),),
                 forbid_calls=("update_status", "insert_ledger"),
                 expect_transactions=0, expect_status="SKIPPED"),
 )

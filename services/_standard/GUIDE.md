@@ -148,9 +148,9 @@ One class per batch. One method per executable statement.
 
 ```python
 class TAccountRepository(BaseRepository):
-    def fetch_account(self, match_acc):
+    def fetch_account(self, account_key):
         return self.fetch_one("FETCH_ACCOUNT_QUERY", FETCH_ACCOUNT_QUERY,
-                              {"sql_match_acc": match_acc})
+                              {"sql_account_key": account_key})
 
     def update_status(self, acc_id, status) -> int:
         return self.execute("UPDATE_ACCOUNT_STATUS_QUERY",
@@ -197,12 +197,12 @@ class TAccountService(BaseService):
         super().__init__(repo or TAccountRepository(DatabaseRouter()),
                          externals or Externals())
 
-    def process_daily_batch(self, workers=1, process_date=None, match_acc=None):
-        self.log_step("account.read", match_acc=match_acc)
-        account = self.repo.fetch_account(match_acc=match_acc)
+    def process_daily_batch(self, workers=1, process_date=None, account_key=None):
+        self.log_step("account.read", account_key=account_key)
+        account = self.repo.fetch_account(account_key=account_key)
 
         if account is None:
-            self.log_skip("account.missing", match_acc=match_acc)
+            self.log_skip("account.missing", account_key=account_key)
             return self._result("SKIPPED", skipped=1)
 
         if account.status != "ACTIVE":
@@ -308,8 +308,8 @@ CASES = (
     RepoCase("update: driver error", ..., error=DatabaseError("constraint"),
              expect_error=RepositoryError),
     RepoCase("fetch: one row", "fetch_account", "select_one",
-             const="FETCH_ACCOUNT_QUERY", binds={"sql_match_acc": "A1"},
-             kwargs={"match_acc": "A1"}, rows=(("A1", "ACTIVE", 10.0),),
+             const="FETCH_ACCOUNT_QUERY", binds={"sql_account_key": "A1"},
+             kwargs={"account_key": "A1"}, rows=(("A1", "ACTIVE", 10.0),),
              mode="read"),
 )
 
@@ -327,11 +327,11 @@ and commit/rollback scope.
 ```python
 ServiceCase(
     "active account writes",
-    kwargs={"match_acc": "A1"},
+    kwargs={"account_key": "A1"},
     results={"fetch_account": [AccountRow("A1", "ACTIVE", 10.0)],
              "update_status": [1], "insert_ledger": ["ROW-1"]},
     expect_calls=(
-        Call("fetch_account", kwargs={"match_acc": "A1"}),
+        Call("fetch_account", kwargs={"account_key": "A1"}),
         Call("update_status", kwargs={"acc_id": "A1", "status": "DONE"}),
         Call("insert_ledger", kwargs={"acc_id": "A1", "amount": 10.0}),
     ),

@@ -16,14 +16,14 @@ INACTIVE = AccountRow("A1", "CLOSED", 5.0)
 
 ACTIVE_FLOW = T.ServiceCase(
     "active account: update + insert share one transaction",
-    kwargs={"match_acc": "A1"},
+    kwargs={"account_key": "A1"},
     results={
         "fetch_account": [ACTIVE],
         "update_status": [1],
         "insert_ledger": ["ROW-1"],
     },
     expect_calls=(
-        T.Call("fetch_account", kwargs={"match_acc": "A1"}),
+        T.Call("fetch_account", kwargs={"account_key": "A1"}),
         T.Call("update_status", kwargs={"acc_id": "A1", "status": "DONE"}),
         T.Call("insert_ledger", kwargs={"acc_id": "A1", "amount": 10.0}),
     ),
@@ -36,9 +36,9 @@ ACTIVE_FLOW = T.ServiceCase(
 
 MISSING_FLOW = T.ServiceCase(
     "missing account: skip before any write",
-    kwargs={"match_acc": "MISSING"},
+    kwargs={"account_key": "MISSING"},
     results={"fetch_account": [None]},
-    expect_calls=(T.Call("fetch_account", kwargs={"match_acc": "MISSING"}),),
+    expect_calls=(T.Call("fetch_account", kwargs={"account_key": "MISSING"}),),
     forbid_calls=("update_status", "insert_ledger", "delete_ledger"),
     expect_transactions=0,
     expect_status="SKIPPED",
@@ -47,9 +47,9 @@ MISSING_FLOW = T.ServiceCase(
 
 INACTIVE_FLOW = T.ServiceCase(
     "inactive account: skip before any write",
-    kwargs={"match_acc": "A1"},
+    kwargs={"account_key": "A1"},
     results={"fetch_account": [INACTIVE]},
-    expect_calls=(T.Call("fetch_account", kwargs={"match_acc": "A1"}),),
+    expect_calls=(T.Call("fetch_account", kwargs={"account_key": "A1"}),),
     forbid_calls=("update_status", "insert_ledger", "delete_ledger"),
     expect_transactions=0,
     expect_status="SKIPPED",
@@ -58,10 +58,10 @@ INACTIVE_FLOW = T.ServiceCase(
 
 ZERO_UPDATE_FLOW = T.ServiceCase(
     "update affects zero rows: roll back and raise",
-    kwargs={"match_acc": "A1"},
+    kwargs={"account_key": "A1"},
     results={"fetch_account": [ACTIVE], "update_status": [0]},
     expect_calls=(
-        T.Call("fetch_account", kwargs={"match_acc": "A1"}),
+        T.Call("fetch_account", kwargs={"account_key": "A1"}),
         T.Call("update_status", kwargs={"acc_id": "A1", "status": "DONE"}),
     ),
     forbid_calls=("insert_ledger",),
@@ -72,9 +72,9 @@ ZERO_UPDATE_FLOW = T.ServiceCase(
 
 FETCH_FAILURE_FLOW = T.ServiceCase(
     "repository failure propagates from the read",
-    kwargs={"match_acc": "A1"},
+    kwargs={"account_key": "A1"},
     errors={"fetch_account": RepositoryError("FETCH_ACCOUNT_QUERY", "boom")},
-    expect_calls=(T.Call("fetch_account", kwargs={"match_acc": "A1"}),),
+    expect_calls=(T.Call("fetch_account", kwargs={"account_key": "A1"}),),
     forbid_calls=("update_status", "insert_ledger"),
     expect_transactions=0,
     expect_raises=RepositoryError,
@@ -84,7 +84,7 @@ FETCH_FAILURE_FLOW = T.ServiceCase(
 RUN_BOUNDARY_FAILURE = T.ServiceCase(
     "run(): the process boundary returns FAILED instead of raising",
     entrypoint="run",
-    kwargs={"match_acc": "A1"},
+    kwargs={"account_key": "A1"},
     errors={"fetch_account": RepositoryError("FETCH_ACCOUNT_QUERY", "boom")},
     expect_status="FAILED",
     expect_processed=0,

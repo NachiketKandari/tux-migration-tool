@@ -326,7 +326,7 @@ func (e *svcEmitter) guardAt(s *pystmt.Stmt) bool {
 		return true
 	}
 	// The guard census is query-oriented and misses a FETCH guard inside a
-	// cursor's span (fn_upd_fol.pc:138). The statement itself is still an
+	// cursor's span (fn_helper.pc:138). The statement itself is still an
 	// unambiguous SQLCODE test, so pair it by polarity rather than leaving
 	// the cursor's break arm dead under `if False`.
 	return pystmt.ClassifySQLCode(s.CondText) != pystmt.NotSQLCode

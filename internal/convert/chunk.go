@@ -145,7 +145,7 @@ FIELDS verbatim; sql.NullString via row.X.String. LITERALS Go-only: "Y", 0 for \
 
 // sliceScanner tracks brace/string/comment state across the flattened view's
 // lines so statement boundaries land only at true depth-0 statement ends —
-// braces inside string literals ("Folio # is {%s}") and comment text never
+// braces inside string literals ("Reference # is {%s}") and comment text never
 // shift the depth.
 type sliceScanner struct {
 	depth    int

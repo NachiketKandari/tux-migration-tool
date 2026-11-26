@@ -567,7 +567,7 @@ func cleanSQL(sql string) string {
 func propNameOf(bind string) string { return common.UpperSnake(bind) }
 
 // pascalOf derives a parameter name from a host var when the mapping
-// leaves it unset (sql_cst_pan_no → CstPanNo).
+// leaves it unset (sql_customer_no → CustomerNo).
 // It delegates to common.Pascal (uniform-ir plan §3.3/Phase 4: one shared
 // rule promoted from here, so the plan and CsNamer cannot drift).
 func pascalOf(bind string) string { return common.Pascal(bind) }

@@ -39,12 +39,12 @@ class TestRecordingRepository(unittest.TestCase):
             errors={"update_status": T.DatabaseError("boom")})
         with self.assertRaises(T.DatabaseError):
             with repo.transaction():
-                self.assertEqual(repo.fetch_account(match_acc="A1"),
+                self.assertEqual(repo.fetch_account(account_key="A1"),
                                  [("A1", "ACTIVE")])
                 repo.update_status(acc_id="A1", status="DONE")
         self.assertEqual([c.method for c in repo.calls],
                          ["fetch_account", "update_status"])
-        self.assertTrue(T.Call("fetch_account", kwargs={"match_acc": "A1"})
+        self.assertTrue(T.Call("fetch_account", kwargs={"account_key": "A1"})
                         .matches(repo.calls[0]))
         self.assertEqual(repo.events,
                          ["transaction.begin", "transaction.rollback"])

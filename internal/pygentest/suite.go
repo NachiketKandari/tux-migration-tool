@@ -10,8 +10,8 @@ import (
 	"tux-migration-tool/internal/templates"
 )
 
-// SuiteFile is the generated suite's name for one module: bat_px_mkr_chkr.py
-// → bat_px_mkr_chkr_test.py. The `_test` infix keeps it recognisable next to
+// SuiteFile is the generated suite's name for one module: bat_t_account.py
+// → bat_t_account_test.py. The `_test` infix keeps it recognisable next to
 // the artifact under test and out of the module namespace it loads.
 func SuiteFile(module string) string { return module + "_test.py" }
 

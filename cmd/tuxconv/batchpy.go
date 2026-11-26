@@ -480,7 +480,7 @@ func unresolvedHelperNotes(src string, facts *scanner.SourceFacts) []string {
 
 // discoverHelperTargets appends sibling helper sources for a single-file
 // target. The reference conversions keep a called helper in its own file
-// (`fn_upd_fol.pc` → `fnupdfolio.py`), and a directory target already
+// (`fn_helper.pc` → `fnhelper.py`), and a directory target already
 // converts every .pc in the directory; this gives the file target the same
 // reach without converting unrelated batch mains.
 //

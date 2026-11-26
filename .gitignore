@@ -103,9 +103,8 @@ examples/
 # The reference test tree is local-only too (it carries production names).
 /tests/
 /log/
-/faithfulmbm.txt
-/mbm.log
-/mbmrt_reference.txt
+/*.txt
+/*.log
 /scripts/extract_refs_bundle.py
 
 # Go test sources — local only. The suite is the tool's own regression net and

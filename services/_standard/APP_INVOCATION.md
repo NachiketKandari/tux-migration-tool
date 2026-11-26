@@ -49,7 +49,7 @@ job sets (`main.py:31-34`, applied at `66-78`):
 | Jobs | Extra kwargs |
 |---|---|
 | one date-driven job | `target_year` |
-| one folio job | `account_key`, `company_code`, `scheme_code`, `source_ref`, `target_ref` |
+| one party job | `account_key`, `company_code`, `scheme_code`, `source_ref`, `target_ref` |
 | one transfer job | `from_pipe`, `to_pipe`, `product_name`, `panic_flag`, `txn_id`, `txn_code` |
 | one upload job | `run_mode` |
 | everything else | only `workers` |
@@ -152,11 +152,11 @@ JobSpec(
     name="<job-a>",
     service="services.<job_a_module>:<JobAService>",
     fields=(
-        Field("account_key", required=True, group="folio"),
-        Field("company_code", required=True, group="folio"),
-        Field("scheme_code", group="folio"),
-        Field("source_ref", required=True, group="folio"),
-        Field("target_ref", required=True, group="folio"),
+        Field("account_key", required=True, group="party"),
+        Field("company_code", required=True, group="party"),
+        Field("scheme_code", group="party"),
+        Field("source_ref", required=True, group="party"),
+        Field("target_ref", required=True, group="party"),
     ),
     singleton=True,
 )
@@ -170,7 +170,7 @@ registries" classes of bug.
 ### 4.4 Inputs
 
 - Encode values as named inputs, never positional argv assembled by hand.
-- Dates are `YYYY-MM-DD`; folio/account/company codes stay **strings**
+- Dates are `YYYY-MM-DD`; party/account/company codes stay **strings**
   (leading zeros matter). The current API's `int` typing is a bug.
 - Unknown keys are a `ConfigError`, not silently ignored.
 - A child batch invoked from another batch uses

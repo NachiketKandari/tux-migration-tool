@@ -52,7 +52,7 @@ type Mapping struct {
 	Endpoints []Endpoint `yaml:"endpoints"`
 
 	// RequestFields maps a bind host var to the request property that
-	// supplies it (sql_cst_pan_no: MobileNo → request.MobileNo).
+	// supplies it (sql_customer_no: MobileNo → request.MobileNo).
 	RequestFields map[string]string `yaml:"requestFields"`
 	// ParamNames maps a bind host var to the named Oracle parameter
 	// (defaults to the request property, else a deterministic name).

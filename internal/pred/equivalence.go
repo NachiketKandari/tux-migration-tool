@@ -188,7 +188,7 @@ func argTokens(s string) []string {
 			i = j + 1
 		case isIdentChar(c):
 			// Consume a dotted chain but keep the FIRST segment: host-var
-			// array idioms (`ls_match_acc.arr`) and legacy struct member
+			// array idioms (`ls_account_key.arr`) and legacy struct member
 			// reads both name the same variable the Go side spells as one
 			// identifier (`lsMatchAcc`).
 			j := i

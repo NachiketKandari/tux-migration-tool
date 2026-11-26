@@ -14,7 +14,7 @@ from services._standard.repository import BaseRepository
 FETCH_ACCOUNT_QUERY = """
 SELECT ACC_ID, ACC_STATUS, NVL(ACC_BALANCE, 0)
 FROM   T_ACCOUNT
-WHERE  ACC_MATCH_ACC = :sql_match_acc
+WHERE  ACC_ACCOUNT_KEY = :sql_account_key
 """
 
 UPDATE_ACCOUNT_STATUS_QUERY = """
@@ -49,17 +49,17 @@ class AccountRow(NamedTuple):
 class TAccountRepository(BaseRepository):
     """The only object that knows the SQL above."""
 
-    def fetch_account(self, match_acc) -> Optional[AccountRow]:
+    def fetch_account(self, account_key) -> Optional[AccountRow]:
         row = self.fetch_one(
             "FETCH_ACCOUNT_QUERY", FETCH_ACCOUNT_QUERY,
-            {"sql_match_acc": match_acc})
+            {"sql_account_key": account_key})
         return AccountRow.from_row(row) if row is not None else None
 
-    def get_account(self, match_acc) -> AccountRow:
+    def get_account(self, account_key) -> AccountRow:
         """Same statement, but a missing account is a failure."""
         row = self.fetch_one(
             "FETCH_ACCOUNT_QUERY", FETCH_ACCOUNT_QUERY,
-            {"sql_match_acc": match_acc}, required=True)
+            {"sql_account_key": account_key}, required=True)
         return AccountRow.from_row(row)
 
     def update_status(self, acc_id, status) -> int:

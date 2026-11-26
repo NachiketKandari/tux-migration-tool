@@ -29,10 +29,10 @@ type FixtureSource interface {
 	// RowValues returns one mock row for the db-tag columns, in order.
 	RowValues(cols []string) []string
 	// ColExpr renders the expected-struct field literal for a db column of
-	// the given Go type, e.g. sql.NullString{String: "comp_cd", Valid: true}.
+	// the given Go type, e.g. sql.NullString{String: "account_cd", Valid: true}.
 	ColExpr(col, typ string) string
 	// ArgValue renders a store-call bind literal for a param of the given
-	// type, e.g. "comp_cd" / time.Now() / 0.
+	// type, e.g. "account_cd" / time.Now() / 0.
 	ArgValue(name, typ string) string
 	// FieldValues returns the json-tagged fields of a models struct as
 	// (field name, assumed value) pairs, in declaration order.

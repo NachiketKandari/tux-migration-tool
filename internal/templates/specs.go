@@ -19,9 +19,9 @@ import (
 type FieldSpec struct {
 	Name      string // Go field name, e.g. CompCode
 	Type      string // string, sql.NullString, sql.NullTime, int64, ...
-	JSONTag   string // raw FML name, e.g. FML_COMP_CD (request/response fields)
+	JSONTag   string // raw FML name, e.g. FML_ACCOUNT_CD (request/response fields)
 	OmitEmpty bool   // response fields carry ,omitempty
-	DBTag     string // SELECT alias, e.g. COMP_CD (row-struct fields)
+	DBTag     string // SELECT alias, e.g. ACCOUNT_CD (row-struct fields)
 	Binding   string // gin validator list, e.g. "required,matchaccount"
 	ErrMsg    string // custom validator message rendered as error:"..."
 }

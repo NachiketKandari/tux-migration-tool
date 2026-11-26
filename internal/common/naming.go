@@ -82,7 +82,7 @@ func CamelGo(s string) string {
 }
 
 // FieldFromFML derives the host field name for an FML field name —
-// FML_COMP_CD → CompCd. The single naming policy every target path (Go
+// FML_ACCOUNT_CD → CompCd. The single naming policy every target path (Go
 // request structs, CS request DTOs) reads; readers that must recognize a
 // translated FML read use it instead of re-spelling the convention.
 func FieldFromFML(fml string) string {
@@ -90,7 +90,7 @@ func FieldFromFML(fml string) string {
 }
 
 // CamelLowerGo renders a snake_case identifier with the first segment kept
-// verbatim and later segments capitalized ("comp_cd" → "compCd"). The Go
+// verbatim and later segments capitalized ("account_cd" → "compCd"). The Go
 // field-name policy (gen.camelLower) — the inverse of Export∘CamelGo.
 func CamelLowerGo(s string) string {
 	parts := strings.Split(s, "_")
@@ -144,7 +144,7 @@ func PyIdent(s string) string {
 // Pascal renders a delimited identifier as PascalCase, stripping the corpus
 // Hungarian/type prefixes (sql_, vc_, v_, c_, l_, d_, i_, f_) first
 // (uniform-ir plan §3.3: promoted from csplan.pascalOf so every backend
-// shares one rule). "sql_cst_pan_no" → "CstPanNo".
+// shares one rule). "sql_customer_no" → "CustomerNo".
 func Pascal(s string) string {
 	name := StripHungarianPrefix(strings.TrimPrefix(s, ":"))
 	parts := strings.Split(name, "_")

@@ -229,7 +229,7 @@ func (b *builder) function(fn *scanner.FunctionDef) Func {
 }
 
 // params collects the function's parameters from the scanner's Param records.
-// A signature may wrap: fn_upd_fol.pc:44-45 puts five parameters on the first
+// A signature may wrap: fn_helper.pc:44-45 puts five parameters on the first
 // line and four more on the next. Filtering on StartLine alone silently
 // dropped the continuation, and the emitted service then read parameters it
 // never declared. The body's opening brace is the upper bound.

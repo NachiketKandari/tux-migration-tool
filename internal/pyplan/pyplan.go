@@ -520,8 +520,8 @@ func firstTable(q *ir.Query) string {
 }
 
 // cleanPyName keeps generated identifiers from ending or doubling on the
-// underscore the sanitizer uses for punctuation. `TMP_MF_FOL_CONV(` used to
-// become `tmp_mf_fol_conv_`, and the constant `..._CONV__QUERY`.
+// underscore the sanitizer uses for punctuation. A table name followed by `(`
+// used to become `table_`, and the constant `...__QUERY`.
 func cleanPyName(s string) string {
 	s = strings.Trim(s, "_")
 	for strings.Contains(s, "__") {

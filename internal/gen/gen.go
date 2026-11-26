@@ -252,7 +252,7 @@ func (s *Service) Pin(queryID string) (plan.MethodPin, bool) {
 
 // lowerFirst renders itemController/itemHandler-style receiver type names.
 // fieldFromFML derives a Go field name from an FML field name:
-// FML_COMP_CD → CompCd (deterministic; reference prettiness is a §4.8.5 note).
+// FML_ACCOUNT_CD → CompCd (deterministic; reference prettiness is a §4.8.5 note).
 func fieldFromFML(fml string) string {
 	return common.FieldFromFML(fml)
 }
@@ -337,7 +337,7 @@ func (s *Service) FnRowContracts(p *plan.Plan, queryIDs []string) string {
 // The db tag is the sanctioned computed-column alias when the select item at
 // the same position is computed (columnAliases — what Oracle returns for the
 // aliased column); otherwise the Pro*C table-header convention names host
-// vars after their columns (`sql_demo_comp_cd` → DEMO_COMP_CD), which is
+// vars after their columns (`sql_demo_account_cd` → DEMO_ACCOUNT_CD), which is
 // exactly what Oracle returns for unaliased bare-column selects — so the tag
 // is the uppercased, sql_-stripped host var. Go field Names stay
 // host-var-derived in both cases, so staged controllers (row.StrDesc.String)

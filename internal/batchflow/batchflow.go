@@ -220,7 +220,7 @@ func Build(f *ir.File, facts *scanner.SourceFacts, src string) *Flow {
 	// an INSERT of the same table (≤15 source lines, no statement between).
 	// A truncate outside that window is a standalone statement and keeps its
 	// own repository method — the reference reg conversion keeps
-	// TRUNCATE_TMP_MF_FOL_CONV separate from the insert even though the two
+	// standalone TRUNCATE separate from the insert even though the two
 	// sit in the same C-mode block.
 	truncByQuery := map[*ir.Query]*ir.Query{}
 	claimedTrunc := map[int]bool{}

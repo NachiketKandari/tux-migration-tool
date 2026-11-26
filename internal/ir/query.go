@@ -771,7 +771,7 @@ func tableList(s string) ([]string, []string) {
 		// `INSERT INTO T[a]BLE(...)`/`TRUNCATE TABLE T[a]BLE(...)` glue the
 		// opening parenthesis to the identifier. The table is the identifier,
 		// not the punctuation: leaving the `(` in the name produced
-		// `INSERT_TMP_MF_FOL_CONV__QUERY` / `insert_tmp_mf_fol_conv_`.
+		// a double-underscore constant / trailing-underscore method.
 		table := strings.TrimRight(fields[0], ",")
 		if open := strings.IndexByte(table, '('); open >= 0 {
 			table = table[:open]

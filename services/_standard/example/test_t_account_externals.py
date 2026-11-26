@@ -25,7 +25,7 @@ class TestTAccountExternals(unittest.TestCase):
             "insert_ledger": ["ROW-1"],
         })
         service = TAccountService(repo=repo, externals=externals)
-        result = service.process_daily_batch(match_acc="A1")
+        result = service.process_daily_batch(account_key="A1")
 
         self.assertEqual("SUCCESS", result.status)
         requests = transport.requests_of(BATCH, "bat_t_account_followup")
@@ -37,7 +37,7 @@ class TestTAccountExternals(unittest.TestCase):
         externals, transport = T.fake_externals()
         repo = T.RecordingRepository(results={"fetch_account": [None]})
         service = TAccountService(repo=repo, externals=externals)
-        result = service.process_daily_batch(match_acc="MISSING")
+        result = service.process_daily_batch(account_key="MISSING")
 
         self.assertEqual("SKIPPED", result.status)
         self.assertEqual([], transport.requests)
@@ -52,7 +52,7 @@ class TestTAccountExternals(unittest.TestCase):
             "insert_ledger": ["ROW-1"],
         })
         service = TAccountService(repo=repo, externals=externals)
-        result = service.process_daily_batch(match_acc="A1")
+        result = service.process_daily_batch(account_key="A1")
 
         # Legacy `nohup ... &`: the parent has already committed and cannot be
         # failed by a detached child's later failure.

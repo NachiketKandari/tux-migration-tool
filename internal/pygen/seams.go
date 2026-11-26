@@ -247,7 +247,7 @@ func (e *svcEmitter) seamCondition(s *pystmt.Stmt) (string, bool) {
 var batchNameRE = regexp.MustCompile(`\bbat_[A-Za-z0-9_]+`)
 
 // batchFromCommand recognizes the legacy detached hand-off
-// (`nohup bat_mf_x <date> &`) in a sprintf format string.
+// (`nohup bat_x <date> &`) in a sprintf format string.
 func batchFromCommand(format string) (string, bool) {
 	lower := strings.ToLower(format)
 	if !strings.Contains(lower, "nohup") || !strings.Contains(lower, "bat_") {

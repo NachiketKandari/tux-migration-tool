@@ -397,7 +397,7 @@ func RenderExpr(e *Expr) Rendered {
 		var out Rendered
 		out.add(base)
 		// Pro*C varchar/array fields are scalar strings in Python. Dropping
-		// `.arr` is what makes `sql_mf_unb_folio.arr` the same local the row
+		// `.arr` is what makes `sql_account_key.arr` the same local the row
 		// unpack assigned, instead of an attribute on a string.
 		switch strings.ToLower(e.Name) {
 		case "arr":
