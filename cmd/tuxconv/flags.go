@@ -18,6 +18,7 @@ var commandFlags = map[string][]string{
 	"convertgo":      {"mapping", "config", "base", "templates"},
 	"discover":       {"out", "config", "target", "filter", "filter-json"},
 	"convertbatchpy": {"out", "config", "shape", "dml-loop", "templates"},
+	"convertsvcpy":   {"out", "config"},
 	"pygentest":      {"module-dir", "out", "python", "config", "shape", "dml-loop", "templates"},
 	"convertcs":      {"out", "mapping", "config", "templates"},
 	"analyze":        {"csv", "weights", "pattern"},

@@ -326,6 +326,7 @@ func selectUnit(s tsscan.ExecSQLStatement, counter int) *Query {
 	q.Binds, q.BindCount = collectBinds(binds)
 	q.OrderBy = parseOrderBy(s.Normalized)
 	q.RowShape = into
+	q.SelectColumns, q.SelectArityError = pairSelectColumns(s.Normalized, into)
 	q.DedupKey = s.Normalized
 	return q
 }
@@ -443,7 +444,7 @@ func linkDuplicates(qs []*Query) {
 
 // parseIntoList extracts the INTO target list (`:a, :b`) of a SELECT or
 // FETCH — the row shape; INTO outputs are never binds. Array-occurrence
-// targets keep their subscript ("px_jthldr[0]").
+// targets keep their subscript ("host_arr[0]").
 func parseIntoList(norm string) []string {
 	idx := topKeywordIndex(norm, "INTO")
 	if idx < 0 {
@@ -587,7 +588,7 @@ func splitSelectRefs(norm string) (binds, into []string) {
 //
 // String literals are skipped. A literal is data, never Pro*C syntax, and the
 // Oracle time mask is exactly the shape an unquoted scan harvests phantom host
-// variables from: `TO_CHAR(A_DATE,'HH24:MI:SS')` yields :MI and :SS, which
+// variables from: `TO_CHAR(COL_A,'HH24:MI:SS')` yields :MI and :SS, which
 // land in Binds and inflate BindCount — and with it the generated parameter
 // list, since internal/gen builds ParamSpecs straight from Query.Binds.
 // sqltext.ExecutableBinds already scans literals correctly; this brings the
@@ -920,4 +921,140 @@ func clauseKeyword(w string) bool {
 		return true
 	}
 	return false
+}
+
+// pairSelectColumns pairs the outermost select list with the INTO targets.
+// A mismatch is reported, never repaired: zipping an unbalanced list would
+// assign every column after the defect to the wrong host variable, which is
+// worse than refusing.
+func pairSelectColumns(norm string, into []string) ([]string, string) {
+	if len(into) == 0 {
+		return nil, ""
+	}
+	cols, err := selectList(norm)
+	if err != "" {
+		return nil, err
+	}
+	if len(cols) != len(into) {
+		return nil, fmt.Sprintf("select list has %d expressions, INTO has %d targets",
+			len(cols), len(into))
+	}
+	return cols, ""
+}
+
+// selectList splits the outermost select list on top-level commas.
+func selectList(norm string) ([]string, string) {
+	upper := strings.ToUpper(norm)
+	start := 0
+	for start < len(norm) && (norm[start] == ' ' || norm[start] == '\t' ||
+		norm[start] == '\n' || norm[start] == '\r') {
+		start++
+	}
+	if !strings.HasPrefix(upper[start:], "SELECT") {
+		return nil, "statement does not open with SELECT"
+	}
+	listStart := start + len("SELECT")
+	end := topLevelKeyword(upper, listStart, "INTO", "FROM")
+	if end < 0 {
+		return nil, "select list has no INTO or FROM clause"
+	}
+	cols, err := splitTopLevel(norm[listStart:end])
+	if err != "" {
+		return nil, err
+	}
+	return cols, ""
+}
+
+// topLevelKeyword finds the first of words at parenthesis depth 0, outside a
+// string literal, at or after from. Returns -1 when none is present.
+func topLevelKeyword(upper string, from int, words ...string) int {
+	depth := 0
+	inQuote := false
+	for i := from; i < len(upper); i++ {
+		ch := upper[i]
+		if inQuote {
+			if ch == '\'' {
+				inQuote = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inQuote = true
+			continue
+		case '(':
+			depth++
+			continue
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth != 0 {
+			continue
+		}
+		for _, w := range words {
+			if !strings.HasPrefix(upper[i:], w) {
+				continue
+			}
+			before := i == 0 || !isWordByte(upper[i-1])
+			after := i+len(w) >= len(upper) || !isWordByte(upper[i+len(w)])
+			if before && after {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// splitTopLevel splits on commas at depth 0. A closing parenthesis at depth 0
+// means the text is malformed, and that is reported rather than swallowed:
+// the corpus has exactly such a statement, and a splitter that tolerated it
+// would silently merge everything after the defect into one expression.
+func splitTopLevel(s string) ([]string, string) {
+	var out []string
+	depth := 0
+	inQuote := false
+	fieldStart := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inQuote {
+			if ch == '\'' {
+				inQuote = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inQuote = true
+		case '(':
+			depth++
+		case ')':
+			if depth == 0 {
+				return nil, "unbalanced parentheses in select list"
+			}
+			depth--
+		case ',':
+			if depth == 0 {
+				expr := strings.TrimSpace(s[fieldStart:i])
+				if expr == "" {
+					return nil, "empty select-list expression"
+				}
+				out = append(out, expr)
+				fieldStart = i + 1
+			}
+		}
+	}
+	if depth != 0 {
+		return nil, "unbalanced parentheses in select list"
+	}
+	if expr := strings.TrimSpace(s[fieldStart:]); expr != "" {
+		out = append(out, expr)
+	}
+	return out, ""
+}
+
+func isWordByte(b byte) bool {
+	return b == '_' || b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z'
 }

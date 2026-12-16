@@ -67,6 +67,7 @@ func main() {
 		"discover":       runDiscover,
 		"ainames":        runAINames,
 		"convertbatchpy": runBatchpy,
+		"convertsvcpy":   runServicepy,
 		"pygentest":      runPygentest,
 		"analyze":        runAnalyze,
 		"gentest":        runGentest,
@@ -203,6 +204,10 @@ Available Commands:
                Convert Pro*C batch programs into Python service modules
                (SQL constants + repository/DAL + service with process_daily_batch;
                pychk syntax gate + SQL fidelity + retention report)
+  convertsvcpy Convert one Tuxedo service .pc file into a Python service package
+               directory under <out>/<package>/ with service, repository,
+               externals, docs and tests (default -out "services"; -config;
+               -no-llm accepted)
   pygentest    Generate AND RUN the assertion suite for batch Python modules
                already written by convertbatchpy (Tier 1 SQL well-formedness,
                Tier 2 repository contract, Tier 3 service lifecycle, Tier 4

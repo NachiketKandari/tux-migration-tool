@@ -16,8 +16,8 @@ func allFmlOps(facts *tsscan.SourceFacts, f *File, opts Options) []FmlOp {
 	out := make([]FmlOp, 0, 8)
 	for i := range facts.Calls {
 		c := &facts.Calls[i]
-		if c.Name != "Fget32" && c.Name != "Fadd32" && !isFdelCallName(c.Name) &&
-			!isFoccurCallName(c.Name) {
+		if c.Name != "Fget32" && c.Name != "Fadd32" && c.Name != "Fchg32" &&
+			!isFdelCallName(c.Name) && !isFoccurCallName(c.Name) {
 			continue
 		}
 		if op, ok := FmlOpOf(c, facts); ok {
@@ -44,6 +44,25 @@ func isFoccurCallName(name string) bool {
 	return strings.EqualFold(name, "Foccur32") || strings.EqualFold(name, "Foccur")
 }
 
+// isDroppedField reports whether a field is plumbing the conversion omits:
+// error-carrier fields by the shared naming rule, plus identity/session
+// fields whose last token is ID and that carry a scope token.
+func isDroppedField(field string) bool {
+	if IsErrField(field) {
+		return true
+	}
+	parts := strings.Split(strings.ToUpper(field), "_")
+	if len(parts) < 2 || parts[len(parts)-1] != "ID" {
+		return false
+	}
+	for _, part := range parts[:len(parts)-1] {
+		if part == "SESSION" || part == "USER" {
+			return true
+		}
+	}
+	return false
+}
+
 // FmlOpOf is the exported FML classifier (flow consumes it for per-node
 // annotation): Fget32 reads the request in, Fadd32 writes the response out,
 // Foccur32/Foccur counts a field's occurrences (presence — a Get-kind read
@@ -62,6 +81,8 @@ func FmlOpOf(call *tsscan.FunctionCall, facts *tsscan.SourceFacts) (FmlOp, bool)
 		kind = FmlGet
 	case call.Name == "Fadd32":
 		kind = FmlAdd
+	case call.Name == "Fchg32":
+		kind = FmlChg
 	case isFdelCallName(call.Name):
 		// Fdel32(buf, field) has no value operand; it is classified by
 		// its own shape (2 args, no target).
@@ -94,7 +115,7 @@ func FmlOpOf(call *tsscan.FunctionCall, facts *tsscan.SourceFacts) (FmlOp, bool)
 	if kind == FmlGet {
 		op.Optional = fnotpresGuarded(facts, call)
 	}
-	op.Dropped = op.Field == "FML_USER_ID" || op.Field == "FML_SESSION_ID" || IsErrField(op.Field)
+	op.Dropped = isDroppedField(op.Field)
 	if kind == FmlAdd {
 		op.Code = harvestCode(facts, call, op.Target)
 	}
@@ -138,7 +159,7 @@ func fdelOpOf(call *tsscan.FunctionCall) (FmlOp, bool) {
 		Buffer: baseIdent(args[0]),
 		Line:   call.Line,
 	}
-	op.Dropped = op.Field == "FML_USER_ID" || op.Field == "FML_SESSION_ID" || IsErrField(op.Field)
+	op.Dropped = isDroppedField(op.Field)
 	return op, true
 }
 
@@ -165,7 +186,7 @@ func foccurOpOf(call *tsscan.FunctionCall) (FmlOp, bool) {
 		Buffer: baseIdent(args[0]),
 		Line:   call.Line,
 	}
-	op.Dropped = op.Field == "FML_USER_ID" || op.Field == "FML_SESSION_ID" || IsErrField(op.Field)
+	op.Dropped = isDroppedField(op.Field)
 	return op, true
 }
 

@@ -52,11 +52,12 @@ func buildTPCalls(facts *tsscan.SourceFacts, f *File, ops []FmlOp, opts Options,
 		for _, op := range ops {
 			switch {
 			case op.Line < c.Line && op.Line >= lo && op.Buffer != "" && op.Buffer == tc.SendBuffer:
-				// Adds AND deletes are send-side facts. Recording only
-				// the adds would make the log disagree with the source
-				// exactly where it matters — a field the caller removed
-				// before calling.
-				if op.Kind == FmlAdd || op.Kind == FmlDel {
+				// Adds, deletes and changes in place are all send-side
+				// facts — a change is still a field the caller puts on
+				// the wire, not something to drop. The append happens in
+				// source order, and that order must be preserved so the
+				// log stays the audit trail of what crossed the call.
+				if op.Kind == FmlAdd || op.Kind == FmlDel || op.Kind == FmlChg {
 					tc.SendFML = append(tc.SendFML, op)
 				}
 			// Sync only: async recv correlates from the tpgetrply line

@@ -359,7 +359,54 @@ func condText(src []byte, n wasitter.Node) string {
 	if n.IsNull() || n.ChildCount() < 2 {
 		return ""
 	}
-	return collapseWS(string(src[n.StartByte()+1 : n.EndByte()-1]))
+	return collapseWSPreserveLiterals(string(src[n.StartByte()+1 : n.EndByte()-1]))
+}
+
+// collapseWSPreserveLiterals collapses whitespace runs outside quoted
+// literals while preserving literal contents verbatim, so a string test such
+// as comparing against a two-blank value is not silently narrowed to one.
+func collapseWSPreserveLiterals(s string) string {
+	var b strings.Builder
+	pendingSpace := false
+	quote := byte(0)
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			b.WriteByte(c)
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			if pendingSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			pendingSpace = false
+			quote = c
+			b.WriteByte(c)
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v' {
+			pendingSpace = true
+			continue
+		}
+		if pendingSpace && b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		pendingSpace = false
+		b.WriteByte(c)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // walkIf records an if/else-if arm and flattens its else-if/else chain so

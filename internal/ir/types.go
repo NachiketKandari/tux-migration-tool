@@ -80,8 +80,8 @@ func IsErrField(field string) bool {
 }
 
 // IsErrValue is the value side of the error rule: the host variable an
-// Fadd32 writes is the service's error-message carrier (c_errmsg and
-// friends). Error-ness is decided by the field and the value written —
+// Fadd32 writes is the service's error-message carrier (a status-message
+// host variable and friends). Error-ness is decided by the field and the value written —
 // never the buffer: the reply is frequently the request buffer reused
 // in place, so the buffer a message lands in says nothing. An add that
 // is not an error emission is a response write — something is returned
@@ -119,6 +119,13 @@ const (
 	FmlGet FmlOpKind = "get"
 	FmlAdd FmlOpKind = "add"
 	FmlDel FmlOpKind = "del"
+	// FmlChg is a change in place. It is a distinct kind rather than a
+	// variant of FmlAdd because the runtime contracts differ: an add
+	// appends and always succeeds, while a change requires the field to
+	// already be present and fails with FNOTPRESENT otherwise. A service
+	// that rebuilds its request in place is made entirely of these, so
+	// folding them into adds would report a payload the callee never sees.
+	FmlChg FmlOpKind = "chg"
 )
 
 // FmlOp is one FML field access. Target is the host variable written (add)
@@ -294,8 +301,8 @@ const (
 // TPBinding is one FML field both sides touch, joined on the FIELD NAME.
 //
 // The field name is the only exact key available. The host variable is a
-// lossy projection of the source expression — `(char*)sql_item_date.arr`
-// becomes `sql_item_date`, a varchar whose payload lives in `.arr` — so
+// lossy projection of the source expression — `(char*)sql_host_value.arr`
+// becomes `sql_host_value`, a varchar whose payload lives in `.arr` — so
 // joining on it would bind unrelated values whenever the two sides happened
 // to reuse a name, or miss every binding whenever they did not. The field
 // name is identical on both sides or it is not a binding at all.
@@ -382,10 +389,21 @@ type Query struct {
 	Binds           []string  `json:"binds"`
 	BindCount       int       `json:"bind_count"`
 	RowShape        []string  `json:"row_shape,omitempty"`
+	// SelectColumns is the select-list expression for each row column, in
+	// source order and parallel to RowShape. It stays empty when the list
+	// cannot be split with confidence; SelectArityError then says why.
+	// Callers must check the error rather than zip the two blindly: the
+	// legacy corpus contains lists that do not balance, and a positional
+	// zip would shift every column after the defect without complaint.
+	// Both are derived, in-process facts and are deliberately kept out of
+	// the pinned IR schema: they are a convenience for emitters, and
+	// serialising them would churn every golden for no reader.
+	SelectColumns    []string `json:"-"`
+	SelectArityError string   `json:"-"`
 	// ReturningInto is the OUT-bind set of a DML `RETURNING … INTO :v`
 	// clause, in textual order. Oracle executes the clause; the emitter must
 	// keep it in the SQL and supply the binds as driver OUT variables, not as
-	// method parameters (the legacy `v_row_id` OUT bind is the common case).
+	// method parameters (a legacy `v_out_id` OUT bind is the common case).
 	ReturningInto []string `json:"returning_into,omitempty"`
 	// FetchSites is every FETCH that could have fed this unit's row shape,
 	// in source order, each with the host-variable list it scanned into.

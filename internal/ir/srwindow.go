@@ -28,7 +28,7 @@ import (
 type fieldDir int
 
 const (
-	dirSend fieldDir = iota // a send buffer is built by adds, emptied by deletes
+	dirSend fieldDir = iota // a send buffer is built by adds/changes, emptied by deletes
 	dirRecv                 // a recv buffer is read by gets; there is nothing to add or delete
 )
 
@@ -51,8 +51,9 @@ func recvFields(facts *tsscan.SourceFacts, ops []FmlOp, buf string, callLine, hi
 
 // replayFields applies every participating op on buf inside [lo,hi] in
 // source order and returns the field set that survives. A del removes the
-// field outright; a later add of the same field brings it back with the
-// later line and target, which is exactly FML's last-write-wins behaviour.
+// field outright; a later add or in-place change of the same field counts
+// as present with the later line and target, which is exactly FML's
+// last-write-wins behaviour.
 //
 // The returned slice is ordered by Field so the JSON is stable regardless of
 // the order the writes arrived in.
@@ -70,7 +71,9 @@ func replayFields(facts *tsscan.SourceFacts, ops []FmlOp, buf string, lo, hi int
 		switch dir {
 		case dirSend:
 			switch op.Kind {
-			case FmlAdd:
+			case FmlAdd, FmlChg:
+				// A change in place is still a send-side presence fact;
+				// for the folded state it counts the same as an add.
 				live[op.Field] = TPField{
 					Field:     op.Field,
 					Target:    op.Target,
