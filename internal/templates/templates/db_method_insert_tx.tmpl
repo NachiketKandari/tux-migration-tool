@@ -1,22 +1,22 @@
-func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context, tx *sqlx.Tx{{range .Params}}, {{.Name}} {{.Type}}{{end}}) error {
+func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context, tx *sqlx.Tx{{range .Params}}, {{.Name}} {{.Type}}{{end}}) {{if .Returning}}({{.OutputDecls}}){{else}}error{{end}} {
 
 	logger.Log({{.CtxName}}).Debug("{{.Name}}")
 
 	query := `{{.Query}}`
 
-	result, err := tx.ExecContext({{.CtxName}}, query, {{.ArgList}})
+	result, err := tx.ExecContext({{.CtxName}}, query{{if .CallArgs}}, {{.CallArgs}}{{end}})
 	if err != nil {
 		logger.Log({{.CtxName}}).Error("Error executing query", zap.Error(err))
-		return err
+		return {{if .Returning}}{{.ZeroReturn}}{{else}}err{{end}}
 	}
 
 	count, _ := result.RowsAffected()
 
 	if count == 0 {
 		logger.Log({{.CtxName}}).Error(sql.ErrNoRows.Error())
-		return sql.ErrNoRows
+		return {{if .Returning}}{{.ZeroReturn}}{{else}}sql.ErrNoRows{{end}}
 	}
 
 	logger.Log({{.CtxName}}).Debug("{{.SuccessMsg}}")
-	return nil
+	return {{if .Returning}}{{.SuccessReturn}}{{else}}nil{{end}}
 }

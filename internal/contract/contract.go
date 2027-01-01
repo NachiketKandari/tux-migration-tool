@@ -75,6 +75,7 @@ const (
 	FieldRow      FieldKind = "row"
 	FieldParam    FieldKind = "param"
 	FieldError    FieldKind = "error"
+	FieldOutput   FieldKind = "output"
 )
 
 // Field is one language-neutral contract field: the raw FML identity, the
@@ -89,20 +90,27 @@ type Field struct {
 	Kind     FieldKind `json:"kind"`
 	IsErr    bool      `json:"is_err,omitempty"`
 	Code     string    `json:"code,omitempty"`
+	// Repeated marks an FML field projected as a repeated value (Occurrence
+	// metadata from Foccur32/Foccur counts or indexed loop access): emitters
+	// project it as a slice rather than a scalar.
+	Repeated bool `json:"repeated,omitempty"`
 }
 
 // QueryUnit is one database unit's language-neutral shape.
 type QueryUnit struct {
-	ID         string    `json:"id"`
-	Kind       QueryKind `json:"kind"`
-	SQL        string    `json:"sql"`
-	Tables     []string  `json:"tables"`
-	Binds      []string  `json:"binds"`
-	RowFields  []Field   `json:"row_fields,omitempty"`
-	Params     []Field   `json:"params,omitempty"`
-	CursorName string    `json:"cursor_name,omitempty"`
-	Line       [2]int    `json:"line"`
-	Tx         bool      `json:"tx,omitempty"`
+	ID        string    `json:"id"`
+	Kind      QueryKind `json:"kind"`
+	SQL       string    `json:"sql"`
+	Tables    []string  `json:"tables"`
+	Binds     []string  `json:"binds"`
+	RowFields []Field   `json:"row_fields,omitempty"`
+	Params    []Field   `json:"params,omitempty"`
+	// ReturningInto lists the DML RETURNING ... INTO OUT bind targets.
+	// They are driver-filled outputs, never input params.
+	ReturningInto []Field `json:"returning_into,omitempty"`
+	CursorName    string  `json:"cursor_name,omitempty"`
+	Line          [2]int  `json:"line"`
+	Tx            bool    `json:"tx,omitempty"`
 }
 
 // Request is an endpoint's input contract.
@@ -195,6 +203,7 @@ func Build(opts BuildOptions) *Service {
 			hostByName[strings.ToLower(hv.Name)] = hv
 		}
 	}
+	occ := ir.InferOccurrences(opts.Main, opts.Source)
 	for _, in := range opts.Endpoints {
 		ep := Endpoint{Name: in.Name, Scenario: in.Scenario, LineSpan: in.LineSpan, Residue: in.Residue}
 		if in.Condition != nil {
@@ -202,13 +211,13 @@ func Build(opts BuildOptions) *Service {
 			if ep.LineSpan == ([2]int{}) {
 				ep.LineSpan = [2]int{in.Condition.StartLine, in.Condition.EndLine}
 			}
-			ep.Request, ep.Response = contractFromOps(in.Condition.FmlOps)
+			ep.Request, ep.Response = contractFromOpsOcc(in.Condition.FmlOps, occ)
 		}
 		for _, qi := range in.Queries {
 			if qi.Query == nil {
 				continue
 			}
-			ep.Queries = append(ep.Queries, QueryUnitFor(qi.Query, hostByName, qi.Tx))
+			ep.Queries = append(ep.Queries, QueryUnitForOcc(qi.Query, hostByName, qi.Tx, occ))
 		}
 		for _, tp := range in.TPCalls {
 			if tp == nil {
@@ -227,6 +236,11 @@ func Build(opts BuildOptions) *Service {
 
 // QueryUnitFor projects one IR query to its language-neutral unit.
 func QueryUnitFor(q *ir.Query, hosts map[string]ir.HostVar, tx bool) QueryUnit {
+	return QueryUnitForOcc(q, hosts, tx, nil)
+}
+
+// QueryUnitForOcc projects one IR query with optional occurrence metadata.
+func QueryUnitForOcc(q *ir.Query, hosts map[string]ir.HostVar, tx bool, occ map[string]ir.Occurrence) QueryUnit {
 	u := QueryUnit{
 		ID:         q.ID,
 		Kind:       QueryKindOf(q.Type),
@@ -236,17 +250,23 @@ func QueryUnitFor(q *ir.Query, hosts map[string]ir.HostVar, tx bool) QueryUnit {
 		Line:       [2]int{q.StartLine, q.EndLine},
 		Tx:         tx,
 	}
-	u.Binds = sqltext.ExecutableBinds(u.SQL)
+	u.Binds = sqltext.InputBinds(u.SQL)
 	// Fall back to the IR's bind order when canonicalization yields none
-	// but the extractor recorded binds (defensive: keeps params loud).
+	// but the extractor recorded binds (defensive: keeps params loud),
+	// still excluding RETURNING OUT targets.
+	outSet := map[string]bool{}
+	for _, b := range returningOutNamesContract(q, u.SQL) {
+		outSet[strings.ToLower(strings.TrimPrefix(strings.TrimSpace(b), ":"))] = true
+	}
 	if len(u.Binds) == 0 && len(q.Binds) > 0 {
 		seen := map[string]bool{}
 		for _, b := range q.Binds {
-			key := strings.ToLower(b)
-			if !seen[key] {
-				seen[key] = true
-				u.Binds = append(u.Binds, b)
+			key := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(b), ":"))
+			if seen[key] || outSet[key] {
+				continue
 			}
+			seen[key] = true
+			u.Binds = append(u.Binds, strings.TrimPrefix(strings.TrimSpace(b), ":"))
 		}
 	}
 	for _, b := range u.Binds {
@@ -256,6 +276,19 @@ func QueryUnitFor(q *ir.Query, hosts map[string]ir.HostVar, tx bool) QueryUnit {
 		}
 		u.Params = append(u.Params, Field{
 			HostVar: b, CType: hv.CType, Nullable: hv.Nullable, Array: hv.Array, Kind: FieldParam,
+		})
+	}
+	for _, out := range returningOutNamesContract(q, u.SQL) {
+		name := strings.TrimPrefix(strings.TrimSpace(out), ":")
+		if name == "" {
+			continue
+		}
+		hv := hosts[name]
+		if hv.Name == "" {
+			hv = hosts[strings.ToLower(name)]
+		}
+		u.ReturningInto = append(u.ReturningInto, Field{
+			HostVar: name, CType: hv.CType, Nullable: hv.Nullable, Array: hv.Array, Kind: FieldOutput,
 		})
 	}
 	for _, rs := range q.RowShape {
@@ -272,6 +305,15 @@ func QueryUnitFor(q *ir.Query, hosts map[string]ir.HostVar, tx bool) QueryUnit {
 		})
 	}
 	return u
+}
+
+// returningOutNamesContract returns a query's RETURNING ... INTO OUT names,
+// preferring the IR list and falling back to the canonical SQL clause.
+func returningOutNamesContract(q *ir.Query, canonicalSQL string) []string {
+	if len(q.ReturningInto) > 0 {
+		return q.ReturningInto
+	}
+	return sqltext.ReturningInto(canonicalSQL)
 }
 
 // TPDependencyFor projects one IR tpcall to its language-neutral contract.
@@ -291,6 +333,10 @@ func TPDependencyFor(tp *ir.TPCall) TPDependency {
 }
 
 func contractFromOps(ops []ir.FmlOp) (Request, Response) {
+	return contractFromOpsOcc(ops, nil)
+}
+
+func contractFromOpsOcc(ops []ir.FmlOp, occ map[string]ir.Occurrence) (Request, Response) {
 	var req Request
 	var resp Response
 	seenReq := map[string]bool{}
@@ -303,10 +349,21 @@ func contractFromOps(ops []ir.FmlOp) (Request, Response) {
 		switch op.Kind {
 		case ir.FmlGet:
 			if seenReq[op.Field] {
+				if o, ok := occ[op.Field]; ok && o.Repeated {
+					for i := range req.Fields {
+						if req.Fields[i].FMLName == op.Field {
+							req.Fields[i].Repeated = true
+						}
+					}
+				}
 				continue
 			}
 			seenReq[op.Field] = true
-			req.Fields = append(req.Fields, fieldFromFmlOp(op, FieldRequest))
+			f := fieldFromFmlOp(op, FieldRequest)
+			if o, ok := occ[op.Field]; ok && o.Repeated {
+				f.Repeated = true
+			}
+			req.Fields = append(req.Fields, f)
 		case ir.FmlAdd:
 			f := fieldFromFmlOp(op, FieldResponse)
 			if f.IsErr {
@@ -319,9 +376,19 @@ func contractFromOps(ops []ir.FmlOp) (Request, Response) {
 				continue
 			}
 			if seenResp[op.Field] {
+				if o, ok := occ[op.Field]; ok && o.Repeated {
+					for i := range resp.Fields {
+						if resp.Fields[i].FMLName == op.Field {
+							resp.Fields[i].Repeated = true
+						}
+					}
+				}
 				continue
 			}
 			seenResp[op.Field] = true
+			if o, ok := occ[op.Field]; ok && o.Repeated {
+				f.Repeated = true
+			}
 			resp.Fields = append(resp.Fields, f)
 		}
 	}

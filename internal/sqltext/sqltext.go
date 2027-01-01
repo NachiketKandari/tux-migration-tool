@@ -164,6 +164,30 @@ func containsWord(sql, word string) bool {
 	return false
 }
 
+// InputBinds returns the executable SQL's input bind names in textual order,
+// excluding DML RETURNING … INTO OUT targets. Those targets are executable
+// Oracle binds, but the driver fills them, so they are never caller inputs
+// (and must never become plain input arguments on a store method). It is the
+// Go counterpart of pyplan.bindsOf.
+func InputBinds(sql string) []string {
+	binds := ExecutableBinds(sql)
+	out := ReturningInto(sql)
+	if len(out) == 0 {
+		return binds
+	}
+	skip := make(map[string]bool, len(out))
+	for _, b := range out {
+		skip[strings.ToLower(strings.TrimPrefix(strings.TrimSpace(b), ":"))] = true
+	}
+	kept := make([]string, 0, len(binds))
+	for _, b := range binds {
+		if !skip[strings.ToLower(b)] {
+			kept = append(kept, b)
+		}
+	}
+	return kept
+}
+
 // ReturningInto returns the OUT bind names of a DML `RETURNING … INTO`
 // clause, in textual order. Empty when the statement has no such clause.
 // The clause is executable Oracle SQL, so its bind must stay in the emitted

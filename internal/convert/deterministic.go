@@ -226,14 +226,23 @@ func detPartitionErrs(res *gen.DeterministicRender, calls map[string]budget.DBCa
 // actually emitted.
 func detEmittedCallsMap(calls map[string]budget.DBCall, emitted []gen.DetCallRef) map[string]budget.DBCall {
 	out := map[string]budget.DBCall{}
+	put := func(qid string, c budget.DBCall, r gen.DetCallRef) {
+		// The deterministic renderer resolves tx-span membership for reads
+		// too; carry that proof onto the gate's call view so the transaction
+		// contract gates see every tx-variant call, not only DML plan votes.
+		if r.Tx != "" {
+			c.Tx = r.Tx
+		}
+		out[qid] = c
+	}
 	for _, r := range emitted {
 		if c, ok := calls[r.QueryID]; ok {
-			out[r.QueryID] = c
+			put(r.QueryID, c, r)
 			continue
 		}
 		for qid, c := range calls {
 			if c.Name == r.Name {
-				out[qid] = c
+				put(qid, c, r)
 				break
 			}
 		}

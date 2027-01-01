@@ -25,6 +25,10 @@ type detShapeCtx struct {
 
 	assignBuilt bool
 	assigns     map[string][]detAssign
+	// reqFields indexes the endpoint's request contract by FML field name so
+	// repeated response fields can iterate the matching request slice.
+	reqFields  map[string]templates.FieldSpec
+	derivedRes *detDerivedCtx
 }
 
 type detAssign struct {
@@ -70,7 +74,7 @@ func detDirectPairs(adds []ir.FmlOp, respFields []templates.FieldSpec, owned map
 		if !ok || expr == "" {
 			continue
 		}
-		out = append(out, detFieldMap{Resp: rf.Name, Expr: expr})
+		out = append(out, detFieldMap{Resp: rf.Name, Expr: expr, Repeated: rf.Repeated || strings.HasPrefix(rf.Type, "[]")})
 	}
 	return out
 }
@@ -151,8 +155,10 @@ func (c *detShapeCtx) resolveValue(raw string, line, depth int, visited map[stri
 		}
 	}
 	if c.producers != nil {
-		if prd, ok := c.producers[host]; ok && prd.capture != "" && prd.field != "" {
-			return prd.capture + "." + prd.field + ".String", true
+		if prd, ok := c.producers[host]; ok {
+			if expr := detProducerExpr(prd); expr != "" {
+				return expr, true
+			}
 		}
 	}
 	if c.main != nil && c.fn != "" {
@@ -170,9 +176,38 @@ func (c *detShapeCtx) resolveValue(raw string, line, depth int, visited map[stri
 			if expr, ok := c.resolveValue(a.rhs, a.line, depth+1, visited); ok {
 				return expr, true
 			}
+			if d := c.derivedResolver(); d != nil {
+				if expr, _, ok := d.resolveExpr(a.rhs, a.line, 1, map[string]bool{host: true}); ok {
+					return expr, true
+				}
+			}
+		}
+	}
+	if d := c.derivedResolver(); d != nil {
+		if expr, _, ok := d.resolveExpr(raw, line, 1, map[string]bool{}); ok {
+			return expr, true
+		}
+		if expr, _, ok := d.resolveBind(root, line); ok {
+			return expr, true
 		}
 	}
 	return "", false
+}
+
+// derivedResolver lazily builds the derived-local resolver for response
+// shaping.
+func (c *detShapeCtx) derivedResolver() *detDerivedCtx {
+	if c == nil || c.source == "" {
+		return nil
+	}
+	if c.derivedRes == nil {
+		d := newDetDerivedCtx(nil, c.reqMap, nil, c.producers)
+		d.lines = strings.Split(c.source, "\n")
+		d.locals = c.locals
+		d.s = &Service{source: c.source, Main: c.main}
+		c.derivedRes = d
+	}
+	return c.derivedRes
 }
 
 func (c *detShapeCtx) assignmentFor(host string, beforeLine int) (detAssign, bool) {

@@ -24,6 +24,10 @@ type FieldSpec struct {
 	DBTag     string // SELECT alias, e.g. ITEM_CD (row-struct fields)
 	Binding   string // gin validator list, e.g. "required,numeric"
 	ErrMsg    string // custom validator message rendered as error:"..."
+	// Repeated marks a DTO field projected from a repeated FML occurrence
+	// (Type is then []string). Additive emit metadata; tag rendering is
+	// unchanged.
+	Repeated bool
 }
 
 // Tag renders the struct tag for the field.
@@ -98,6 +102,22 @@ type DBMethodData struct {
 	Multi      bool   // SelectContext into []*T
 	TxParam    bool   // takes tx *sqlx.Tx as second parameter (DML / tx-variant read)
 	SuccessMsg string // insert/update debug log after a successful exec
+	// Returning marks a DML `RETURNING … INTO` method: the method declares
+	// named output results (one per OUT bind) followed by error, keeps the
+	// RETURNING clause in Query, and binds each output as
+	// `sql.Out{Dest: &out}` rather than passing it as an input argument.
+	Returning bool
+	// Outputs are the RETURNING OUT destinations, in clause order. Names are
+	// method-result names; input params remain in Params.
+	Outputs []ParamSpec
+	// ScanType/Extract/Zero/Return are the legacy DBSelectTxData projection
+	// fields. They stay empty on DBMethodData so db_method_select_single_tx
+	// takes its DBMethodData branch; a legacy DBSelectTxData renderer sets
+	// ScanType and takes the reference scalar-scan branch unchanged.
+	ScanType string
+	Extract  string
+	Zero     string
+	Return   string
 	// ErrPolicy is the failure contract the legacy SQLCODE guard declared for
 	// this query: does an empty result count as an error? Empty means the
 	// source said nothing, which is NOT the same as "strict" — templates must
@@ -138,6 +158,83 @@ func (d DBMethodData) ArgList() string {
 		names[i] = p.Name
 	}
 	return strings.Join(names, ", ")
+}
+
+// CallArgs renders the full Exec/Get argument list: the input bind names
+// followed, for a RETURNING DML method, by one database/sql OUT binding
+// (`sql.Out{Dest: &out}`) per output in RETURNING-clause order. For every
+// non-RETURNING method it is identical to ArgList.
+func (d DBMethodData) CallArgs() string {
+	parts := make([]string, 0, len(d.Params)+len(d.Outputs))
+	for _, p := range d.Params {
+		parts = append(parts, p.Name)
+	}
+	for _, o := range d.Outputs {
+		parts = append(parts, "sql.Out{Dest: &"+o.Name+"}")
+	}
+	return strings.Join(parts, ", ")
+}
+
+// OutputDecls renders the named Go result list for a RETURNING method:
+// `out1 string, out2 string, err error`. Empty for non-RETURNING methods.
+func (d DBMethodData) OutputDecls() string {
+	if len(d.Outputs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(d.Outputs)+1)
+	for _, o := range d.Outputs {
+		typ := strings.TrimSpace(o.Type)
+		if typ == "" {
+			typ = "string"
+		}
+		parts = append(parts, o.Name+" "+typ)
+	}
+	parts = append(parts, "err error")
+	return strings.Join(parts, ", ")
+}
+
+// zeroLiteral renders the zero value for a scalar output type.
+func returningZero(typ string) string {
+	switch strings.TrimSpace(typ) {
+	case "", "string":
+		return `""`
+	case "bool":
+		return "false"
+	case "int", "int8", "int16", "int32", "int64",
+		"uint", "uint8", "uint16", "uint32", "uint64",
+		"float32", "float64":
+		return "0"
+	default:
+		return `""`
+	}
+}
+
+// ZeroReturn renders the failure-path return list for a RETURNING method:
+// one zero value per output followed by err (`"", err`).
+func (d DBMethodData) ZeroReturn() string {
+	if len(d.Outputs) == 0 {
+		return "err"
+	}
+	parts := make([]string, 0, len(d.Outputs)+1)
+	for _, o := range d.Outputs {
+		parts = append(parts, returningZero(o.Type))
+	}
+	parts = append(parts, "err")
+	return strings.Join(parts, ", ")
+}
+
+// SuccessReturn renders the success-path return list for a RETURNING method:
+// the output names followed by nil (`outID, nil`).
+func (d DBMethodData) SuccessReturn() string {
+	if len(d.Outputs) == 0 {
+		return "nil"
+	}
+	parts := make([]string, 0, len(d.Outputs)+1)
+	for _, o := range d.Outputs {
+		parts = append(parts, o.Name)
+	}
+	parts = append(parts, "nil")
+	return strings.Join(parts, ", ")
 }
 
 // ReturnType renders the Go return type pair.
@@ -339,6 +436,7 @@ type HandlerMethodData struct {
 // runs on tx, takes `tx *sqlx.Tx` as its second parameter (PRD §4.2.3 variant
 // rule) and propagates every error — including sql.ErrNoRows — to the flow.
 type DBSelectTxData struct {
+	Doc       string // optional doc comment
 	Receiver  string // g
 	StoreType string // store
 	Name      string // GetItem
@@ -386,6 +484,10 @@ type ControllerTxMethodData struct {
 	PreFlow      string // code before the tx opens (errors → return nil, err)
 	TxBody       string // crux sequence; ends with `return nil`
 	PostFlow     string // code after the wrapper; ends with the return statement
+	// Body is the complete statements form used when the caller already owns
+	// the ExecTransaction wrapper (deterministic and accepted LLM bodies):
+	// the template only supplies the response-slice method header and logger.
+	Body string
 }
 
 // RouteSpec is one router entry.

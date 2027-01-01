@@ -857,7 +857,27 @@ func writeIndented(sb *strings.Builder, text, indent string) {
 // call sits inside a branch/loop, its capture is predeclared at method scope
 // so response shaping emitted after the flow tree still sees it.
 func detEmitControllerStoreCall(sb *strings.Builder, dc *detCall, capturePredeclared bool) {
+	for _, pre := range dc.pre {
+		sb.WriteString(pre + "\n")
+	}
 	call := detCallLine(dc)
+	if dc.shape == "returning" {
+		names := make([]string, 0, len(dc.outputs))
+		for _, o := range dc.outputs {
+			names = append(names, o.Name)
+		}
+		lhs := strings.Join(names, ", ")
+		if lhs != "" {
+			lhs += ", "
+		}
+		if capturePredeclared {
+			sb.WriteString(lhs + "err = " + call + "\n")
+		} else {
+			sb.WriteString(lhs + "err := " + call + "\n")
+		}
+		sb.WriteString("if err != nil {\n\treturn nil, err\n}\n")
+		return
+	}
 	if dc.shape == "error" {
 		sb.WriteString("err = " + call + "\n")
 		sb.WriteString("if err != nil {\n\treturn nil, err\n}\n")

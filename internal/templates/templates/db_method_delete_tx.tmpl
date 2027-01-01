@@ -1,12 +1,22 @@
-func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context, tx *sqlx.Tx{{range .Params}}, {{.Name}} {{.Type}}{{end}}) error {
+func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context, tx *sqlx.Tx{{range .Params}}, {{.Name}} {{.Type}}{{end}}) {{if .Returning}}({{.OutputDecls}}){{else}}error{{end}} {
 
 	query := `{{.Query}}`
 
-	_, err := tx.ExecContext({{.CtxName}}, query, {{.ArgList}})
+	{{if .Returning}}result, err := tx.ExecContext({{.CtxName}}, query{{if .CallArgs}}, {{.CallArgs}}{{end}})
+	if err != nil {
+		logger.Log({{.CtxName}}).Error("unable to delete")
+		return {{.ZeroReturn}}
+	}
+	count, _ := result.RowsAffected()
+	if count == 0 {
+		logger.Log({{.CtxName}}).Error(sql.ErrNoRows.Error())
+		return {{.ZeroReturn}}
+	}
+	return {{.SuccessReturn}}{{else}}_, err := tx.ExecContext({{.CtxName}}, query{{if .CallArgs}}, {{.CallArgs}}{{end}})
 	if err != nil {
 		logger.Log({{.CtxName}}).Error("unable to delete")
 		return err
 	}
 
-	return nil
+	return nil{{end}}
 }

@@ -1,4 +1,7 @@
-func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context, tx *sqlx.Tx{{range .Params}}, {{.Name}} {{.Type}}{{end}}) ({{.Return}}, error) {
+{{- if .Doc}}{{.Doc}}
+{{- end}}
+func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context, tx *sqlx.Tx{{range .Params}}, {{.Name}} {{.Type}}{{end}}) {{if .ScanType}}({{.Return}}, error){{else}}({{.ReturnType}}, error){{end}} {
+{{- if .ScanType}}
 
 	var {{.VarName}} {{.ScanType}}
 
@@ -16,4 +19,33 @@ func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context, tx 
 
 	logger.Log({{.CtxName}}).Debug("Result:", zap.Any("result:", {{.Extract}}))
 	return {{.Extract}}, nil
+{{- else}}
+
+	logger.Log({{.CtxName}}).Debug("DATABASE-START")
+	defer logger.Log({{.CtxName}}).Debug("DATABASE-END")
+
+	var {{.VarName}} {{if .RowType}}{{.RowType}}{{else}}{{.Scalar}}{{end}}
+
+	query := `{{.Query}}`
+
+	err := tx.GetContext({{.CtxName}}, &{{.VarName}}, query{{if .ArgList}}, {{.ArgList}}{{end}})
+	{{if .TolerantNoRowsDefault true -}}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	{{- else -}}
+	if err != nil {
+	{{- end}}
+		logger.Log({{.CtxName}}).Error("Error: ", zap.Any("err: ", err))
+	{{- if .RowType}}
+		return nil, err
+	{{- else}}
+		return {{if eq .Scalar "int64"}}0{{else}}""{{end}}, err
+	{{- end}}
+	}
+
+{{- if .RowType}}
+	return &{{.VarName}}, nil
+{{- else}}
+	return {{.VarName}}, nil
+{{- end}}
+{{- end}}
 }

@@ -129,6 +129,91 @@ func isAliasIdentByte(b byte) bool {
 	return isAliasIdentStart(b) || (b >= '0' && b <= '9')
 }
 
+// resultLabels derives the driver-visible result-column label for each row
+// field of q, parallel to q.RowShape, when the select list and INTO list
+// arity match. Priority: injected computed-column alias, explicit alias
+// (quoted aliases stripped of quotes, unquoted aliases Oracle-folded to
+// upper case), bare column label, else host-derived fallback. nil when the
+// query is not a positional SELECT or the arity does not match.
+func (s *Service) resultLabels(queryKey string, q *ir.Query) []string {
+	if q.Type != ir.QuerySelectSingle && q.Type != ir.QuerySelectMulti {
+		return nil
+	}
+	if len(q.RowShape) == 0 {
+		return nil
+	}
+	items := sqltext.SelectItems(sqltext.CanonicalSQL(q.SQL))
+	if len(items) != len(q.RowShape) {
+		return nil
+	}
+	aliases, _ := s.columnAliases(queryKey, q)
+	labels := make([]string, len(q.RowShape))
+	for i := range q.RowShape {
+		if alias, ok := aliases[i]; ok && alias != "" {
+			labels[i] = alias
+			continue
+		}
+		if label, ok := sqltext.SelectItemLabel(items[i]); ok && label != "" {
+			labels[i] = label
+			continue
+		}
+		labels[i] = hostTagOf(q.RowShape[i])
+	}
+	return labels
+}
+
+// ResultTagMismatch records one model db-tag vs SQL-result-label mismatch on
+// a positional SELECT: HostTag is the legacy host-var-derived tag, SQLLabel
+// the label the driver actually receives and the tag rowFields aligns to.
+type ResultTagMismatch struct {
+	QueryID  string `json:"query_id,omitempty"`
+	Position int    `json:"position"`
+	HostTag  string `json:"host_tag"`
+	SQLLabel string `json:"sql_label"`
+}
+
+// ResultTagReport audits every db-unit row shape for result-tag mismatches
+// against the actual SQL select-list labels (positional when arity matches).
+// Warnings are actionable audit strings; the aligned tags themselves are
+// emitted by rowFields, so generated models scan by the driver label.
+func (s *Service) ResultTagReport(p *plan.Plan) (mismatches []ResultTagMismatch, warnings []string) {
+	if p == nil {
+		return nil, nil
+	}
+	for _, u := range p.Units {
+		if u.Kind != plan.KindDBMethod || len(u.QueryIDs) == 0 {
+			continue
+		}
+		q := s.Query(u.QueryIDs[0])
+		if q == nil {
+			continue
+		}
+		if q.Type != ir.QuerySelectSingle && q.Type != ir.QuerySelectMulti {
+			continue
+		}
+		if isCountQuery(q) || len(q.RowShape) == 0 {
+			continue
+		}
+		labels := s.resultLabels(u.QueryIDs[0], q)
+		if len(labels) != len(q.RowShape) {
+			continue
+		}
+		for i, label := range labels {
+			host := hostTagOf(q.RowShape[i])
+			if host == label {
+				continue
+			}
+			mismatches = append(mismatches, ResultTagMismatch{
+				QueryID: u.QueryIDs[0], Position: i + 1, HostTag: host, SQLLabel: label,
+			})
+			warnings = append(warnings, fmt.Sprintf(
+				"gen: query %s result tag mismatch at column %d: model db tag %q vs SQL label %q — aligned to %q",
+				u.QueryIDs[0], i+1, host, label, label))
+		}
+	}
+	return mismatches, warnings
+}
+
 // hostTagOf derives the bare-column db tag for one INTO host var — the same
 // uppercased sql_-stripped derivation rowFields uses.
 func hostTagOf(hvName string) string {
@@ -172,6 +257,9 @@ func isBareMatch(bare, hvName string) bool {
 // item → alias trail for the sql-aliases.json audit record.
 func (s *Service) AliasReport(p *plan.Plan) (count int, warnings []string, trail map[string]map[string]string) {
 	trail = map[string]map[string]string{}
+	if _, rw := s.ResultTagReport(p); len(rw) > 0 {
+		warnings = append(warnings, rw...)
+	}
 	for _, u := range p.Units {
 		if u.Kind != plan.KindDBMethod || len(u.QueryIDs) == 0 {
 			continue

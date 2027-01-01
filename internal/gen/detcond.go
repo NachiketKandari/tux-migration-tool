@@ -90,8 +90,10 @@ func (ctx detCondCtx) identValue(name string) (detVal, bool) {
 			}
 			return detVal{expr: loc.goName, kind: kind}, true
 		}
-		if prd, ok := ctx.producers[host]; ok && prd.capture != "" && prd.field != "" {
-			return detVal{expr: prd.capture + "." + prd.field + ".String", kind: detValString}, true
+		if prd, ok := ctx.producers[host]; ok {
+			if expr := detProducerExpr(prd); expr != "" {
+				return detVal{expr: expr, kind: detValString}, true
+			}
 		}
 	}
 	if f := ctx.byName[strings.ToLower(name)]; f != "" {

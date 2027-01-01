@@ -246,15 +246,77 @@ func stripDistinctPrefix(t string) string {
 }
 
 // hasTrailingAlias reports whether item ends with an explicit column alias:
-// `expr AS x` or bare `expr x` at depth 0 outside literals/parens. A single
-// bare identifier is the column itself, never an alias.
+// `expr AS x`, `expr AS "X Y"`, bare `expr x` or bare `expr "X Y"` at depth 0
+// outside literals/parens. A single bare identifier is the column itself,
+// never an alias.
 func hasTrailingAlias(item string) bool {
+	_, _, _, ok := splitTrailingAlias(item)
+	return ok
+}
+
+// SelectItemAlias returns the explicit column alias of one select-list item,
+// with surrounding double quotes removed (doubled quotes unescaped). ok is
+// false when the item carries no explicit alias. It recognizes both `AS`
+// and bare-alias spellings, including quoted aliases with spaces or
+// punctuation such as `NULL "BP Id"` and `COUNT(*) AS "Row Count"`.
+func SelectItemAlias(item string) (alias string, quoted, ok bool) {
+	_, raw, quoted, ok := splitTrailingAlias(item)
+	if !ok {
+		return "", false, false
+	}
+	return aliasDisplayName(raw, quoted), quoted, true
+}
+
+// SelectItemLabel derives the result-column label Oracle returns for one
+// select-list item: the explicit alias (quotes stripped and unescaped), the
+// last identifier segment of a bare column reference (unquoted identifiers
+// upper-cased, quoted identifiers preserved), or the single quoted column
+// name. Computed expressions without an alias return ("", false) — Oracle
+// would label them by the expression text, so callers inject a sanctioned
+// alias first.
+func SelectItemLabel(item string) (string, bool) {
+	t := strings.TrimSpace(stripDistinctPrefix(strings.TrimSpace(item)))
+	if t == "" {
+		return "", false
+	}
+	if _, raw, quoted, ok := splitTrailingAlias(item); ok {
+		return aliasDisplayName(raw, quoted), true
+	}
+	if inner, ok := unquoteQuotedIdent(t); ok {
+		return inner, true
+	}
+	if isBareIdentList(t) {
+		last := t
+		depthQuote := -1
+		for i := 0; i < len(t); i++ {
+			switch t[i] {
+			case '"':
+				i = skipDqIn(t, i)
+			case '.':
+				depthQuote = i
+			}
+		}
+		if depthQuote >= 0 {
+			last = strings.TrimSpace(t[depthQuote+1:])
+		}
+		if inner, ok := unquoteQuotedIdent(last); ok {
+			return inner, true
+		}
+		return strings.ToUpper(last), true
+	}
+	return "", false
+}
+
+// splitTrailingAlias parses an explicit alias off a select-list item. raw is
+// the alias token as written (still quoted when quoted); alias name rendering
+// is left to aliasDisplayName.
+func splitTrailingAlias(item string) (expr, raw string, quoted, ok bool) {
 	t := strings.TrimSpace(item)
 	if t == "" {
-		return false
+		return "", "", false, false
 	}
 	// `AS <alias>` at depth 0: scan for the last top-level AS whose suffix
-	// is a lone identifier.
+	// is a lone alias token (bare or double-quoted).
 	depth := 0
 	lastAS := -1
 	for i := 0; i < len(t); i++ {
@@ -282,12 +344,15 @@ func hasTrailingAlias(item string) bool {
 		suffix := strings.TrimSpace(t[lastAS+2:])
 		prefix := strings.TrimSpace(t[:lastAS])
 		if prefix != "" && isAliasName(suffix) {
-			return true
+			_, q := unquoteQuotedIdent(suffix)
+			return prefix, suffix, q, true
 		}
 	}
-	// Bare `expr alias`: the last top-level space-separated word is a lone
-	// identifier following an expression end — never a lone word (the
-	// column itself) and never a clause keyword.
+	// Bare `expr alias`: the last top-level space-separated token is a lone
+	// alias identifier following an expression end — never a lone word (the
+	// column itself) and never a clause keyword. Quoted aliases may contain
+	// spaces; skipDqIn jumps the whole quoted run so only the whitespace
+	// before it is recorded as the separator.
 	depth = 0
 	lastSpace := -1
 	for i := 0; i < len(t); i++ {
@@ -309,29 +374,52 @@ func hasTrailingAlias(item string) bool {
 		}
 	}
 	if lastSpace < 0 {
-		return false
+		return "", "", false, false
 	}
 	last := strings.TrimSpace(t[lastSpace+1:])
 	prev := strings.TrimSpace(t[:lastSpace])
 	if prev == "" || !isAliasName(last) || isClauseWord(last) {
-		return false
+		return "", "", false, false
 	}
 	// The word before the alias must end an expression (identifier, number,
-	// quoted ident or closing paren) — an operator or dot means the last
-	// word is still part of the expression (`a || b`, `t.col`).
+	// quoted ident, string literal or closing paren) — an operator or dot
+	// means the last word is still part of the expression (`a || b`, `t.col`).
 	pe := lastNonSpaceByte(prev)
-	return pe == ')' || pe == '"' || isIdentByte(pe) || (pe >= '0' && pe <= '9')
+	if !(pe == ')' || pe == '"' || pe == '\'' || isIdentByte(pe) || (pe >= '0' && pe <= '9')) {
+		return "", "", false, false
+	}
+	_, q := unquoteQuotedIdent(last)
+	return prev, last, q, true
 }
 
-// isAliasName reports whether s is a lone alias identifier (bare or
-// double-quoted).
+// aliasDisplayName renders the Oracle-visible result label for an alias or
+// bare identifier token: quoted tokens preserve their exact case (surrounding
+// double quotes stripped, `""` unescaped); unquoted identifiers fold to
+// upper case exactly as Oracle reports them.
+func aliasDisplayName(raw string, quoted bool) string {
+	raw = strings.TrimSpace(raw)
+	if quoted || isQuotedIdent(raw) {
+		if inner, ok := unquoteQuotedIdent(raw); ok {
+			return inner
+		}
+	}
+	return strings.ToUpper(raw)
+}
+
+// isAliasName reports whether s is a lone alias identifier: one unquoted
+// identifier (no whitespace/punctuation) or one double-quoted identifier
+// (which may contain spaces and punctuation, with `""` escapes).
 func isAliasName(s string) bool {
 	s = strings.TrimSpace(s)
-	if s == "" || strings.ContainsAny(s, " \t\n\r(),;") {
+	if s == "" {
 		return false
 	}
-	if isQuotedIdent(s) {
-		return true
+	if strings.HasPrefix(s, `"`) {
+		_, ok := unquoteQuotedIdent(s)
+		return ok
+	}
+	if strings.ContainsAny(s, " \t\n\r(),;") {
+		return false
 	}
 	if !isIdentStart(s[0]) {
 		return false
@@ -357,15 +445,32 @@ func isClauseWord(s string) bool {
 }
 
 // isBareIdentList reports whether t is one dotted identifier path
-// (`col`, `t.col`, `s.t.col`) with no operators, spaces or parens.
+// (`col`, `t.col`, `s.t.col`, optionally with double-quoted segments such as
+// `t."Mixed Name"`) with no operators or parens outside quotes.
 func isBareIdentList(t string) bool {
-	if t == "" {
+	if t == "" || strings.ContainsAny(t, "(),;+*/%<>=!?") {
 		return false
 	}
-	parts := strings.Split(t, ".")
+	var parts []string
+	start := 0
+	for i := 0; i < len(t); i++ {
+		switch t[i] {
+		case '"':
+			i = skipDqIn(t, i)
+		case '.':
+			parts = append(parts, strings.TrimSpace(t[start:i]))
+			start = i + 1
+		}
+	}
+	parts = append(parts, strings.TrimSpace(t[start:]))
 	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" || !isIdentStart(p[0]) {
+		if p == "" {
+			return false
+		}
+		if _, ok := unquoteQuotedIdent(p); ok {
+			continue
+		}
+		if !isIdentStart(p[0]) {
 			return false
 		}
 		for i := 1; i < len(p); i++ {
@@ -381,7 +486,35 @@ func isQualifiedIdent(t string) bool { return isBareIdentList(t) }
 
 func isQuotedIdent(t string) bool {
 	t = strings.TrimSpace(t)
-	return len(t) >= 2 && t[0] == '"' && t[len(t)-1] == '"'
+	if len(t) < 2 || t[0] != '"' || t[len(t)-1] != '"' {
+		return false
+	}
+	_, ok := unquoteQuotedIdent(t)
+	return ok
+}
+
+// unquoteQuotedIdent validates that s is exactly one double-quoted Oracle
+// identifier (interior quotes must be doubled) and returns its unescaped
+// inner text.
+func unquoteQuotedIdent(s string) (string, bool) {
+	t := strings.TrimSpace(s)
+	if len(t) < 2 || t[0] != '"' || t[len(t)-1] != '"' {
+		return "", false
+	}
+	var sb strings.Builder
+	for i := 1; i < len(t)-1; i++ {
+		if t[i] != '"' {
+			sb.WriteByte(t[i])
+			continue
+		}
+		if i+1 < len(t)-1 && t[i+1] == '"' {
+			sb.WriteByte('"')
+			i++
+			continue
+		}
+		return "", false
+	}
+	return sb.String(), true
 }
 
 func isIdentStart(b byte) bool {

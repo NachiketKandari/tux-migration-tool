@@ -70,6 +70,8 @@ type Service struct {
 	// hundreds of megabytes of garbage per service for text that never
 	// changes. Same lazy-memo discipline as scanFacts above.
 	srcLines []string
+	// occ memoizes the per-field occurrence metadata derived from source.
+	occ map[string]ir.Occurrence
 }
 
 // sourceLines returns the entry source split on newlines, computed once.
@@ -344,7 +346,7 @@ func (s *Service) FnRowContracts(p *plan.Plan, queryIDs []string) string {
 // and testgen's field inventory stay byte-stable; only the db tag changes.
 // Field formats are uniformly sql.NullString.
 func (s *Service) rowFields(queryKey string, q *ir.Query) ([]templates.FieldSpec, error) {
-	aliases, _ := s.columnAliases(queryKey, q)
+	labels := s.resultLabels(queryKey, q)
 	fields := make([]templates.FieldSpec, 0, len(q.RowShape))
 	for i, hvName := range q.RowShape {
 		// Pro*C host vars arrive qualified and indicator-annotated
@@ -357,8 +359,8 @@ func (s *Service) rowFields(queryKey string, q *ir.Query) ([]templates.FieldSpec
 			hvName = hvName[:j]
 		}
 		spec := templates.FieldSpec{}
-		if alias, ok := aliases[i]; ok {
-			spec.DBTag = alias
+		if i < len(labels) && labels[i] != "" {
+			spec.DBTag = labels[i]
 		} else {
 			spec.DBTag = strings.ToUpper(strings.TrimPrefix(hvName, "sql_"))
 		}
@@ -386,6 +388,13 @@ func (s *Service) rowFields(queryKey string, q *ir.Query) ([]templates.FieldSpec
 // (PRD-2026-09-10 discovery) are error emissions — "fadd err = returning
 // error" — never contract fields.
 func contractFields(ops []ir.FmlOp, kind ir.FmlOpKind) []templates.FieldSpec {
+	return contractFieldsOcc(ops, kind, nil)
+}
+
+// contractFieldsOcc is contractFields with occurrence metadata: a repeated
+// FML field projects as []string instead of string so repeated DTO payloads
+// keep all occurrences.
+func contractFieldsOcc(ops []ir.FmlOp, kind ir.FmlOpKind, occ map[string]ir.Occurrence) []templates.FieldSpec {
 	fields := make([]templates.FieldSpec, 0, len(ops))
 	seen := map[string]bool{}
 	for _, op := range ops {
@@ -393,10 +402,17 @@ func contractFields(ops []ir.FmlOp, kind ir.FmlOpKind) []templates.FieldSpec {
 			continue
 		}
 		seen[op.Field] = true
+		typ := "string"
+		repeated := false
+		if o, ok := occ[op.Field]; ok && o.Repeated {
+			typ = "[]string"
+			repeated = true
+		}
 		spec := templates.FieldSpec{
-			Name:    fieldFromFML(op.Field),
-			Type:    "string",
-			JSONTag: op.Field,
+			Name:     fieldFromFML(op.Field),
+			Type:     typ,
+			JSONTag:  op.Field,
+			Repeated: repeated,
 		}
 		if kind == ir.FmlGet {
 			if !op.Optional {
@@ -408,6 +424,28 @@ func contractFields(ops []ir.FmlOp, kind ir.FmlOpKind) []templates.FieldSpec {
 		fields = append(fields, spec)
 	}
 	return fields
+}
+
+// occurrences returns the memoized per-field occurrence metadata for the
+// source. Nil-safe and deterministic.
+func (s *Service) occurrences() map[string]ir.Occurrence {
+	if s.occ == nil {
+		s.occ = ir.InferOccurrences(s.Main, s.source)
+		if s.occ == nil {
+			s.occ = map[string]ir.Occurrence{}
+		}
+	}
+	return s.occ
+}
+
+// contractFieldsFor projects one endpoint's FML ops with occurrence metadata
+// (repeated fields become []string).
+func (s *Service) contractFieldsFor(ops []ir.FmlOp, kind ir.FmlOpKind) []templates.FieldSpec {
+	var occ map[string]ir.Occurrence
+	if s.source != "" {
+		occ = s.occurrences()
+	}
+	return contractFieldsOcc(ops, kind, occ)
 }
 
 // ModelFile derives the models.go content: per-endpoint request/response
@@ -429,7 +467,7 @@ func (s *Service) ModelFile(p *plan.Plan) (string, error) {
 		})
 		data.Structs = append(data.Structs, templates.StructSpec{
 			Name:   s.responseType(e.Name),
-			Fields: contractFields(c.FmlOps, ir.FmlAdd),
+			Fields: s.contractFieldsFor(c.FmlOps, ir.FmlAdd),
 		})
 	}
 	// One struct per row name: identical shapes dedup; a name pinned for two
@@ -535,7 +573,7 @@ func (s *Service) FMLRequestMap(endpoint string, c *ir.Condition) map[string]str
 // unused preamble reads (item's FML_MODE_FLG against flag-dispatched
 // branches) stay out, so golden structs are unchanged.
 func (s *Service) requestFields(e plan.Endpoint, c *ir.Condition) []templates.FieldSpec {
-	fields := contractFields(c.FmlOps, ir.FmlGet)
+	fields := s.contractFieldsFor(c.FmlOps, ir.FmlGet)
 	have := map[string]bool{}
 	for _, f := range fields {
 		have[f.JSONTag] = true
@@ -567,7 +605,7 @@ func (s *Service) requestFields(e plan.Endpoint, c *ir.Condition) []templates.Fi
 	if len(preamble) == 0 {
 		return fields
 	}
-	return append(fields, contractFields(preamble, ir.FmlGet)...)
+	return append(fields, s.contractFieldsFor(preamble, ir.FmlGet)...)
 }
 
 func (s *Service) conditionOf(e plan.Endpoint) *ir.Condition {
@@ -632,6 +670,13 @@ func (s *Service) DBMethod(u plan.Unit) (body, signature string, needsSQL bool, 
 	if err != nil {
 		return "", "", false, err
 	}
+	usedNames := map[string]bool{common.GoCtx: true, common.GoStoreRecv: true, common.GoTx: true}
+	for _, pp := range params {
+		usedNames[pp.Name] = true
+	}
+	outputs := s.dbOutputs(q, usedNames)
+	returning := len(outputs) > 0
+	tx := s.queryTx(u.QueryIDs[0], q, u.Tx)
 	// BP-8 at the render site: the host-var INTO list is Pro*C, not SQL —
 	// the IR keeps it in q.SQL (goldens pin the IR), the row struct scans
 	// by column name, so the emitted query string drops the clause.
@@ -673,11 +718,13 @@ func (s *Service) DBMethod(u plan.Unit) (body, signature string, needsSQL bool, 
 	case ir.QuerySelectMulti:
 		row := s.RowName(u.QueryIDs[0], u.Name)
 		d.Multi, d.RowType = true, "models."+row
+		d.TxParam = tx
 		d.VarName = common.LowerFirst(row)
 		if !strings.HasSuffix(d.VarName, "s") {
 			d.VarName += "s"
 		}
 	case ir.QuerySelectSingle:
+		d.TxParam = tx
 		if isCountQuery(q) {
 			d.Scalar, d.VarName = "int64", "count"
 		} else {
@@ -685,32 +732,39 @@ func (s *Service) DBMethod(u plan.Unit) (body, signature string, needsSQL bool, 
 			d.RowType, d.VarName = "models."+row, common.LowerFirst(row)
 		}
 	case ir.QueryInsert, ir.QueryUpdate, ir.QueryDelete, ir.QueryMerge, ir.QueryTruncate:
-		// DML contract (severity F2): INSERT/UPDATE/DELETE render through
-		// the tx-variant templates when the owning scenarios prove a live
-		// begin→commit span (G-SCEN6, the scenario tx vote on u.Tx), and
-		// through the plain autocommit template when none does — the
-		// standalone-DML downgrade the IR's template table reserves. MERGE
-		// keeps db_method_merge either way. All are error-only: ExecContext
-		// + RowsAffected (the delete variant logs and returns without a
-		// RowsAffected check).
-		errOnly = true
-		d.TxParam = q.Type != ir.QueryMerge && u.Tx
+		// DML contract (severity F2): INSERT/UPDATE/DELETE/MERGE render the
+		// tx variant when the query sits in a live begin→commit span (the
+		// plan vote OR a scenario/source span) and the plain autocommit
+		// template when none does. RETURNING ... INTO methods declare named
+		// output results (Returning/Outputs) and bind outputs with sql.Out;
+		// non-RETURNING DML stays error-only.
+		errOnly = !returning
+		d.TxParam = tx
+		d.Returning = returning
+		d.Outputs = outputs
 		d.SuccessMsg = u.Name + " executed successfully"
+		if returning {
+			needsSQL = true
+		}
 	default:
 		return "", "", false, fmt.Errorf("gen: query %s type %s not supported by the deterministic db generator yet", q.ID, q.Type)
 	}
 
-	// Template resolution honors the IR's per-type choice (q.TemplateID is
-	// passed through the plan as u.TemplateID); when the plan's ID is absent
-	// or disagrees with the query type, the type's canonical template wins —
-	// never a cross-type fallback. Non-tx DML (no owning scenario proves a
-	// live begin→commit span) downgrades to the plain autocommit template;
-	// MERGE keeps its own (severity F2).
-	tmpl := templates.ID(u.TemplateID)
-	if want := templates.ID(q.Type.TemplateID()); want != "" && tmpl != want {
-		tmpl = want
+	// Template resolution is canonical (gen.TemplateFor): tx reads pick
+	// db_method_select_single_tx, tx DML picks the tx templates, and
+	// non-tx DML uses db_method_dml_plain. Multi-row reads and MERGE share
+	// one template that switches on TxParam, so no unregistered template id
+	// is referenced.
+	tmpl := templates.ID(TemplateFor(q.Type, tx))
+	if q.Type == ir.QuerySelectMulti {
+		tmpl = templates.DBMethodSelectMulti
 	}
-	if q.Type.IsDML() && q.Type != ir.QueryMerge && !u.Tx {
+	if tmpl == "" {
+		if want := templates.ID(q.Type.TemplateID()); want != "" {
+			tmpl = want
+		}
+	}
+	if q.Type.IsDML() && q.Type != ir.QueryMerge && !tx {
 		tmpl = templates.DBMethodDMLPlain
 	}
 	if tmpl == "" {
@@ -727,12 +781,49 @@ func (s *Service) DBMethod(u plan.Unit) (body, signature string, needsSQL bool, 
 	for _, p := range params {
 		sig += ", " + p.Name + " " + p.Type
 	}
-	if errOnly {
+	switch {
+	case d.Returning:
+		sig += ") (" + d.OutputDecls() + ")"
+	case errOnly:
 		sig += ") error"
-	} else {
+	default:
 		sig += ") (" + d.ReturnType() + ", error)"
 	}
 	return body, sig, needsSQL, nil
+}
+
+// returningOutNames returns a DML query's RETURNING ... INTO OUT bind names,
+// preferring the IR's captured list and falling back to the SQL clause.
+func returningOutNames(q *ir.Query) []string {
+	if q == nil {
+		return nil
+	}
+	if len(q.ReturningInto) > 0 {
+		return q.ReturningInto
+	}
+	return sqltext.ReturningInto(q.SQL)
+}
+
+// dbOutputs derives the named output results of a RETURNING DML method from
+// its OUT binds. Names are lowerCamel host-derived and collision-suffixed
+// past ctx/tx/receiver/input params, exactly like input binds.
+func (s *Service) dbOutputs(q *ir.Query, used map[string]bool) []templates.ParamSpec {
+	names := returningOutNames(q)
+	if len(names) == 0 || q == nil || !q.Type.IsDML() {
+		return nil
+	}
+	out := make([]templates.ParamSpec, 0, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), ":"))
+		if name == "" {
+			continue
+		}
+		spec := templates.ParamSpec{Name: common.CamelLowerGo(name), Type: "string"}
+		spec.Name = uniqueGoParam(spec.Name, used)
+		used[spec.Name] = true
+		out = append(out, spec)
+	}
+	return out
 }
 
 // dbParams derives the method parameters from the query's binds: pinned
@@ -740,12 +831,24 @@ func (s *Service) DBMethod(u plan.Unit) (body, signature string, needsSQL bool, 
 // string type (FML values arrive as strings; Oracle coerces — the C decl's
 // long/varchar distinction is procedural, not semantic here).
 func (s *Service) dbParams(q *ir.Query, pin plan.MethodPin) ([]templates.ParamSpec, error) {
+	// RETURNING ... INTO binds are driver OUT targets, never caller inputs:
+	// exclude them before parameter derivation (and before applying positional
+	// pin entries so input pin ordinals stay stable).
+	outSet := map[string]bool{}
+	for _, b := range returningOutNames(q) {
+		outSet[strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(b), ":")))] = true
+	}
 	specs := make([]templates.ParamSpec, 0, len(q.Binds))
 	used := map[string]bool{common.GoCtx: true, common.GoStoreRecv: true}
-	for i, bind := range q.Binds {
+	inputIdx := 0
+	for _, bind := range q.Binds {
+		key := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(bind), ":")))
+		if outSet[key] {
+			continue
+		}
 		spec := templates.ParamSpec{Name: common.CamelLowerGo(bind), Type: "string"}
-		if i < len(pin.Params) {
-			name, typ, hasType := strings.Cut(pin.Params[i], ":")
+		if inputIdx < len(pin.Params) {
+			name, typ, hasType := strings.Cut(pin.Params[inputIdx], ":")
 			if name != "" {
 				spec.Name = name
 			}
@@ -753,6 +856,7 @@ func (s *Service) dbParams(q *ir.Query, pin plan.MethodPin) ([]templates.ParamSp
 				spec.Type = typ
 			}
 		}
+		inputIdx++
 		// A bind (or a user pin) can land on the receiver, the context or the
 		// tx handle — a bind literally named "c" is legal Pro*C and derived
 		// straight to a Go "c". Redeclaring any of them is a compile error the
@@ -790,6 +894,26 @@ func hasTimeParam(params []templates.ParamSpec) bool {
 // goast.Emit gate so generated files pass the Tier-A gofmt check
 // byte-for-byte; the router snippet (not Go) passes through untouched.
 func (s *Service) render(id templates.ID, data any) (string, error) {
+	// Wire controller_method_tx: an endpoint whose queries run on a tx handle
+	// renders through the tx template (response-slice compatible). Bodies
+	// that already carry the ExecTransaction wrapper (deterministic renderer
+	// and accepted LLM output) ride ControllerTxMethodData.Body; callers
+	// passing the raw controller data keep their exact body. prompt.go stays
+	// untouched — this hook sits at the single render boundary.
+	if id == templates.ControllerMethod {
+		if d, ok := data.(templates.ControllerMethodData); ok && s.endpointHasTx(d.Name) {
+			data = templates.ControllerTxMethodData{
+				Receiver:     d.Receiver,
+				StructName:   d.StructName,
+				Name:         d.Name,
+				CtxName:      d.CtxName,
+				RequestType:  d.RequestType,
+				ResponseType: d.ResponseType,
+				Body:         d.Body,
+			}
+			id = templates.ControllerMethodTx
+		}
+	}
 	out, err := s.tpl.Render(id, data)
 	if err != nil {
 		return "", err

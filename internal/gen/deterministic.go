@@ -100,6 +100,12 @@ type detCall struct {
 	rowName   string            // models row type (reads only)
 	rowByHost map[string]string // normalized host → row Go field
 	rowFields []templates.FieldSpec
+	// pre holds deterministic local declarations the call references (derived
+	// legacy locals resolved from source), emitted immediately before it.
+	pre []string
+	// outputs / outputByHost carry a RETURNING DML method's OUT results.
+	outputs      []templates.ParamSpec
+	outputByHost map[string]string
 }
 
 // detHelper is one same-file helper call the body needs.
@@ -114,15 +120,18 @@ type detHelper struct {
 
 // detFieldMap is one response-field assignment from a row field.
 type detFieldMap struct {
-	Resp string // response Go field
-	Row  string // row Go field (when sourced from a read)
-	Expr string // direct Go expression (when sourced from a local/argument)
+	Resp     string // response Go field
+	Row      string // row Go field (when sourced from a read)
+	Expr     string // direct Go expression (when sourced from a local/argument)
+	Repeated bool   // response field is a repeated []string DTO field
 }
 
-// detProducer is one earlier read a later call's string arg can reference.
+// detProducer is one earlier read/returning call a later call's string arg or
+// response field can reference.
 type detProducer struct {
 	capture string // getItemHistoryRows
 	field   string // SampleItemCd (sql.NullString — read via .String)
+	expr    string // direct expression (RETURNING OUT local, already string)
 }
 
 // DeterministicControllerBody synthesizes one endpoint's controller body
@@ -150,12 +159,13 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 	if err != nil {
 		return nil, err
 	}
+	s.propagateCallTx(queries, calls, p)
 	ordered, err := s.detOrderedCalls(queries, calls)
 	if err != nil {
 		return nil, err
 	}
 	reqFields := s.requestFields(*e, c)
-	respFields := contractFields(c.FmlOps, ir.FmlAdd)
+	respFields := s.contractFieldsFor(c.FmlOps, ir.FmlAdd)
 	adds := detAdds(c)
 	respType := s.responseType(endpoint)
 	byName := detFieldSet(reqFields)
@@ -209,11 +219,17 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 		fr.setSkipCalls(forceOmit)
 	}
 
+	var prevLocals map[string]detLocal
+	derivedLocalsPassed := false
 	for iter := 0; iter < 6; iter++ {
 		argTODOs = map[string][]string{}
 		producers = map[string]detProducer{}
+		derived := newDetDerivedCtx(s, reqMap, byName, producers)
+		derived.scalarCaps = buildDetScalarCaptures(ordered)
+		derived.locals = prevLocals
 		for _, dc := range ordered {
-			dc.call.Args = detCallArgs(dc, reqMap, byName, producers, argTODOs)
+			dc.pre = nil
+			dc.call.Args = detCallArgs(dc, reqMap, byName, producers, argTODOs, derived)
 			if allowedCalls == nil || allowedCalls[dc] {
 				detRegisterProducer(producers, dc)
 			}
@@ -222,6 +238,7 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 		helperRes.allowedHelpers = allowedHelpers
 		helpers = detHelperCallsFrom(p, branchSrc, c.StartLine, helperRes, argTODOs)
 		filteredLocals = detFilterLocals(helperRes.locals, helperRes.localOwners, allowedHelpers)
+		prevLocals = filteredLocals
 		condCtx = detCondCtx{
 			reqByHost: detFilterReqMap(detCondRequestMap(s, c, reqMap), byName),
 			byName:    byName,
@@ -265,6 +282,12 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 		helpersStable := detSameHelperNameSet(emittedHelpers, wantHelpers)
 		callsStable := detSameCallSet(emitted, ordered, allowedCalls)
 		if callsStable && helpersStable {
+			if !derivedLocalsPassed && len(filteredLocals) > 0 {
+				derivedLocalsPassed = true
+				allowedCalls = emitted
+				allowedHelpers = emittedHelpers
+				continue
+			}
 			break
 		}
 		allowedCalls = emitted
@@ -275,11 +298,27 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 	// placement (nested or otherwise needing outer scope).
 	predecl := map[*detCall]bool{}
 	var captureVars []string
+	declaredVars := map[string]bool{}
 	for _, dc := range ordered {
 		if !flowR.emittedCalls[dc] {
 			continue
 		}
 		if flowR.emittedDepth[dc] <= 0 {
+			continue
+		}
+		if dc.shape == "returning" {
+			predecl[dc] = true
+			for _, o := range dc.outputs {
+				if declaredVars[o.Name] {
+					continue
+				}
+				declaredVars[o.Name] = true
+				typ := o.Type
+				if typ == "" {
+					typ = "string"
+				}
+				captureVars = append(captureVars, "var "+o.Name+" "+typ)
+			}
 			continue
 		}
 		typ := detCaptureType(dc)
@@ -312,6 +351,7 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 		source:        s.source,
 		fn:            s.Main.Entry,
 		main:          s.Main,
+		reqFields:     detFieldByFML(reqFields),
 	}
 	inner := &strings.Builder{}
 	inner.WriteString(flowBody)
@@ -521,6 +561,7 @@ func (s *Service) DeterministicFnHelperRender(goName string, p *plan.Plan) (*Det
 	if err != nil {
 		return nil, err
 	}
+	s.propagateCallTxIDs(ids, calls, p)
 	ordered, err := s.detFnCalls(ids, calls)
 	if err != nil {
 		return nil, err
@@ -568,11 +609,21 @@ func (s *Service) DeterministicFnHelperRender(goName string, p *plan.Plan) (*Det
 		helperPre      []string
 	)
 
+	var prevFnLocals map[string]detLocal
+	derivedLocalsPassed := false
 	for iter := 0; iter < 6; iter++ {
 		argTODOs = map[string][]string{}
 		producers = map[string]detProducer{}
+		fnDerived := newDetDerivedCtx(s, nil, nil, producers)
+		fnDerived.scalarCaps = buildDetScalarCaptures(ordered)
+		fnDerived.declared = map[string]string{}
+		for _, pr := range h.Params {
+			fnDerived.declared[pr.Name] = pr.Type
+		}
+		fnDerived.locals = prevFnLocals
 		for _, dc := range ordered {
-			dc.call.Args = detFnCallArgs(dc, h.Params, producers, argTODOs)
+			dc.pre = nil
+			dc.call.Args = detFnCallArgs(dc, h.Params, producers, argTODOs, fnDerived)
 			if allowedCalls == nil || allowedCalls[dc] {
 				detRegisterProducer(producers, dc)
 			}
@@ -582,6 +633,7 @@ func (s *Service) DeterministicFnHelperRender(goName string, p *plan.Plan) (*Det
 		nestedRes.allowedHelpers = allowedHelpers
 		nested = detNestedHelperCallsFrom(p, fnSrc, h, nestedRes, argTODOs)
 		filteredLocals = detFilterLocals(nestedRes.locals, nestedRes.localOwners, allowedHelpers)
+		prevFnLocals = filteredLocals
 		condCtx = detCondCtx{
 			producers: producers,
 			declared:  h.Params,
@@ -622,6 +674,12 @@ func (s *Service) DeterministicFnHelperRender(goName string, p *plan.Plan) (*Det
 		helpersStable := detSameHelperNameSet(emittedHelpers, wantHelpers)
 		callsStable := detSameCallSet(emitted, ordered, allowedCalls)
 		if callsStable && helpersStable {
+			if !derivedLocalsPassed && len(filteredLocals) > 0 {
+				derivedLocalsPassed = true
+				allowedCalls = emitted
+				allowedHelpers = emittedHelpers
+				continue
+			}
 			break
 		}
 		allowedCalls = emitted
@@ -844,6 +902,24 @@ func (s *Service) detResolveCall(origID string, call budget.DBCall) (*detCall, e
 	switch {
 	case canon.Type.IsDML():
 		dc.shape = "error"
+		if outs := returningOutNames(canon); len(outs) > 0 {
+			dc.shape = "returning"
+			usedOut := map[string]bool{common.GoCtx: true, common.GoStoreRecv: true, common.GoTx: true}
+			for _, pp := range params {
+				usedOut[pp.Name] = true
+			}
+			dc.outputs = s.dbOutputs(canon, usedOut)
+			dc.outputByHost = map[string]string{}
+			for i, raw := range outs {
+				if i >= len(dc.outputs) {
+					break
+				}
+				name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), ":"))
+				if name != "" {
+					dc.outputByHost[normHost(name)] = dc.outputs[i].Name
+				}
+			}
+		}
 	case canon.Type == ir.QuerySelectSingle && isCountQuery(canon):
 		dc.shape = "scalar"
 	case canon.Type == ir.QuerySelectSingle:
@@ -996,6 +1072,17 @@ func (s *Service) branchSource(from, to int) string {
 // detRegisterProducer indexes one read's row fields (normalized host →
 // capture/field) for later string args. First producer wins — deterministic.
 func detRegisterProducer(producers map[string]detProducer, dc *detCall) {
+	if dc.shape == "returning" {
+		for norm, expr := range dc.outputByHost {
+			if norm == "" || expr == "" {
+				continue
+			}
+			if _, ok := producers[norm]; !ok {
+				producers[norm] = detProducer{expr: expr}
+			}
+		}
+		return
+	}
 	if dc.shape != "rows" && dc.shape != "single" {
 		return
 	}
@@ -1009,11 +1096,22 @@ func detRegisterProducer(producers map[string]detProducer, dc *detCall) {
 	}
 }
 
+// detProducerExpr renders one producer reference as a Go expression.
+func detProducerExpr(prd detProducer) string {
+	if prd.expr != "" {
+		return prd.expr
+	}
+	if prd.capture != "" && prd.field != "" {
+		return prd.capture + "." + prd.field + ".String"
+	}
+	return ""
+}
+
 // detCallArgs resolves one store call's argument expressions: request
 // fields by host provenance, then by param-name match, then an earlier
 // read's row field for string params, else the type's zero literal with a
 // TODO trail for the LLM upgrade.
-func detCallArgs(dc *detCall, reqMap, byName map[string]string, producers map[string]detProducer, todos map[string][]string) []string {
+func detCallArgs(dc *detCall, reqMap, byName map[string]string, producers map[string]detProducer, todos map[string][]string, derived *detDerivedCtx) []string {
 	binds := []string{}
 	if dc.query != nil {
 		binds = dc.query.Binds
@@ -1034,10 +1132,20 @@ func detCallArgs(dc *detCall, reqMap, byName map[string]string, producers map[st
 			out = append(out, "request."+f)
 			continue
 		}
+		if bind != "" && derived != nil {
+			if expr, _, ok := derived.resolveBind(bind, dc.line); ok && expr != "" {
+				name := derived.newLocal(bind)
+				dc.pre = append(dc.pre, name+" := "+expr)
+				out = append(out, name)
+				continue
+			}
+		}
 		if pr.Type == "string" && bind != "" {
 			if prd, ok := producers[normHost(bind)]; ok {
-				out = append(out, prd.capture+"."+prd.field+".String")
-				continue
+				if expr := detProducerExpr(prd); expr != "" {
+					out = append(out, expr)
+					continue
+				}
 			}
 		}
 		out = append(out, detZero(pr.Type))
@@ -1051,7 +1159,7 @@ func detCallArgs(dc *detCall, reqMap, byName map[string]string, producers map[st
 // detFnCallArgs resolves one store call's args against a fn helper's own
 // params (bare identifiers — no request struct here), then earlier reads
 // for string params, else zero literals with a TODO trail.
-func detFnCallArgs(dc *detCall, params []plan.FnParam, producers map[string]detProducer, todos map[string][]string) []string {
+func detFnCallArgs(dc *detCall, params []plan.FnParam, producers map[string]detProducer, todos map[string][]string, derived *detDerivedCtx) []string {
 	binds := []string{}
 	if dc.query != nil {
 		binds = dc.query.Binds
@@ -1074,10 +1182,20 @@ func detFnCallArgs(dc *detCall, params []plan.FnParam, producers map[string]detP
 			out = append(out, name)
 			continue
 		}
+		if bind != "" && derived != nil {
+			if expr, _, ok := derived.resolveBind(bind, dc.line); ok && expr != "" {
+				name := derived.newLocal(bind)
+				dc.pre = append(dc.pre, name+" := "+expr)
+				out = append(out, name)
+				continue
+			}
+		}
 		if pr.Type == "string" && bind != "" {
 			if prd, ok := producers[normHost(bind)]; ok {
-				out = append(out, prd.capture+"."+prd.field+".String")
-				continue
+				if expr := detProducerExpr(prd); expr != "" {
+					out = append(out, expr)
+					continue
+				}
 			}
 		}
 		out = append(out, detZero(pr.Type))
@@ -1467,7 +1585,7 @@ func detLocalPairs(adds []ir.FmlOp, respFields []templates.FieldSpec, locals map
 		if loc.typ != "" && loc.typ != "string" {
 			expr = "fmt.Sprintf(\"%v\", " + loc.goName + ")"
 		}
-		out = append(out, detFieldMap{Resp: rf.Name, Expr: expr})
+		out = append(out, detFieldMap{Resp: rf.Name, Expr: expr, Repeated: rf.Repeated || strings.HasPrefix(rf.Type, "[]")})
 	}
 	return out
 }
@@ -1635,6 +1753,9 @@ func detEmitShapingTree(sb *strings.Builder, ordered []*detCall, adds []ir.FmlOp
 	allDirect := detMergePairs(localPairs, directPairs)
 	unsourced := detUnsourcedExcept(owned, localPairs, respFields, directPairs)
 	if len(rows) == 0 && len(singles) == 0 && len(scalars) == 0 {
+		if detEmitRepeatedShaping(sb, respFields, respType, ctx, localPairs, directPairs, unsourced) {
+			return
+		}
 		if len(allDirect) > 0 {
 			sb.WriteString("data = append(data, " + detLiteral(respType, allDirect, "") + ")\n")
 			if len(unsourced) > 0 {
@@ -1884,7 +2005,7 @@ func detRowPairs(dc *detCall, adds []ir.FmlOp, respFields []templates.FieldSpec,
 		if rowField == "" {
 			continue
 		}
-		pairs = append(pairs, detFieldMap{Resp: rf.Name, Row: rowField})
+		pairs = append(pairs, detFieldMap{Resp: rf.Name, Row: rowField, Repeated: rf.Repeated || strings.HasPrefix(rf.Type, "[]")})
 	}
 	return pairs
 }
@@ -1928,11 +2049,14 @@ func detLiteral(respType string, pairs []detFieldMap, recv string) string {
 		if i > 0 {
 			sb.WriteString(", ")
 		}
-		if pr.Expr != "" {
-			sb.WriteString(pr.Resp + ": " + pr.Expr)
-		} else {
-			sb.WriteString(pr.Resp + ": " + recv + "." + pr.Row + ".String")
+		val := pr.Expr
+		if val == "" {
+			val = recv + "." + pr.Row + ".String"
 		}
+		if pr.Repeated {
+			val = "[]string{" + val + "}"
+		}
+		sb.WriteString(pr.Resp + ": " + val)
 	}
 	sb.WriteString("}")
 	return sb.String()
@@ -2017,7 +2141,30 @@ func detEmitFnEvents(sb *strings.Builder, ordered []*detCall, nested []detHelper
 // detEmitFnStoreCall renders one checked store call under the int-status
 // contract (no named err in scope — the first error-only call declares it).
 func detEmitFnStoreCall(sb *strings.Builder, dc *detCall, outs []plan.FnParam, voidRet, inClosure bool, errDecl *bool, capturePredeclared bool) {
+	for _, pre := range dc.pre {
+		sb.WriteString(pre + "\n")
+	}
 	call := detCallLine(dc)
+	if dc.shape == "returning" {
+		names := make([]string, 0, len(dc.outputs))
+		for _, o := range dc.outputs {
+			names = append(names, o.Name)
+		}
+		lhs := strings.Join(names, ", ")
+		if lhs != "" {
+			lhs += ", "
+		}
+		if capturePredeclared {
+			sb.WriteString(lhs + "err = " + call + "\n")
+		} else {
+			sb.WriteString(lhs + "err := " + call + "\n")
+		}
+		*errDecl = true
+		sb.WriteString("if err != nil {\n")
+		sb.WriteString(detZeroOuts(outs, "\t"))
+		sb.WriteString(detFnErrReturn(voidRet, inClosure, "\t") + "\n}")
+		return
+	}
 	if dc.shape == "error" {
 		if *errDecl {
 			sb.WriteString("err = " + call + "\n")
@@ -2206,4 +2353,83 @@ func detFuzzyRowField(fields []templates.FieldSpec, resp string) string {
 		}
 	}
 	return ""
+}
+
+// detFieldByFML indexes DTO fields by their raw FML JSON tag.
+func detFieldByFML(fields []templates.FieldSpec) map[string]templates.FieldSpec {
+	out := map[string]templates.FieldSpec{}
+	for _, f := range fields {
+		if f.JSONTag != "" {
+			out[f.JSONTag] = f
+		}
+	}
+	return out
+}
+
+// detEmitRepeatedShaping emits a deterministic loop-based shaping path for a
+// repeated FML response field: a matching repeated request field is copied in
+// an explicit loop (for _, v := range request.Field), and an unmatched
+// repeated field still gets the occurrence iteration scaffold with a TODO so
+// the upgrade seam sees where values come from.
+func detEmitRepeatedShaping(sb *strings.Builder, respFields []templates.FieldSpec, respType string, ctx *detShapeCtx, localPairs, directPairs []detFieldMap, unsourced []string) bool {
+	var repeated []templates.FieldSpec
+	for _, rf := range respFields {
+		if rf.Repeated || strings.HasPrefix(rf.Type, "[]string") {
+			repeated = append(repeated, rf)
+		}
+	}
+	if len(repeated) == 0 {
+		return false
+	}
+	sb.WriteString("resp := &models." + respType + "{}\n")
+	for _, pr := range detMergePairs(localPairs, directPairs) {
+		if pr.Expr != "" {
+			sb.WriteString("resp." + pr.Resp + " = " + pr.Expr + "\n")
+		}
+	}
+	var anyReqRepeated *templates.FieldSpec
+	if ctx != nil {
+		keys := make([]string, 0, len(ctx.reqFields))
+		for k := range ctx.reqFields {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			rf := ctx.reqFields[k]
+			if rf.Repeated || strings.HasPrefix(rf.Type, "[]string") {
+				c := rf
+				anyReqRepeated = &c
+				break
+			}
+		}
+	}
+	for _, rf := range repeated {
+		var req *templates.FieldSpec
+		if ctx != nil {
+			if r, ok := ctx.reqFields[rf.JSONTag]; ok && (r.Repeated || strings.HasPrefix(r.Type, "[]string")) {
+				req = &r
+			}
+		}
+		if req != nil {
+			sb.WriteString("for _, v := range request." + req.Name + " {\n")
+			sb.WriteString("\tresp." + rf.Name + " = append(resp." + rf.Name + ", v)\n")
+			sb.WriteString("}\n")
+			continue
+		}
+		sb.WriteString("// tuxconv:TODO repeated response field " + rf.JSONTag + ": occurrence loop values unresolved — LLM maps them\n")
+		if anyReqRepeated != nil {
+			sb.WriteString("for _, v := range request." + anyReqRepeated.Name + " {\n")
+			sb.WriteString("\t_ = v\n")
+			sb.WriteString("}\n")
+		} else {
+			sb.WriteString("for i := 0; i < 0; i++ {\n")
+			sb.WriteString("\t_ = i\n")
+			sb.WriteString("}\n")
+		}
+	}
+	sb.WriteString("data = append(data, resp)\n")
+	if len(unsourced) > 0 {
+		sb.WriteString("// tuxconv:TODO response fields without row source (zero values): " + strings.Join(unsourced, ", ") + "\n")
+	}
+	return true
 }
