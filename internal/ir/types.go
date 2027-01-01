@@ -385,10 +385,23 @@ type Query struct {
 	OwningFunction  string    `json:"owning_function"`
 	CursorName      string    `json:"cursor_name,omitempty"`
 	CursorFlattened bool      `json:"cursor_flattened,omitempty"`
-	Tables          []string  `json:"tables"`
-	Binds           []string  `json:"binds"`
-	BindCount       int       `json:"bind_count"`
-	RowShape        []string  `json:"row_shape,omitempty"`
+	// CursorGroup names the cursor family a multi-variant flattened cursor
+	// unit belongs to (the raw cursor name shared by every variant).
+	// CursorVariant is the 1-based source-order index within that family:
+	// embedded/reopened opens of the same cursor name become distinct units
+	// (cur, cur_2, ...) and need a stable variant identity downstream.
+	// CursorWindowStart and CursorWindowEnd bound the source lines the variant
+	// owns (inclusive start, exclusive end) through the next open or declare
+	// of the same cursor. All four stay empty/zero on non-cursor and
+	// single-variant units so existing JSON output is unchanged.
+	CursorGroup       string   `json:"cursor_group,omitempty"`
+	CursorVariant     int      `json:"cursor_variant,omitempty"`
+	CursorWindowStart int      `json:"cursor_window_start,omitempty"`
+	CursorWindowEnd   int      `json:"cursor_window_end,omitempty"`
+	Tables            []string `json:"tables"`
+	Binds             []string `json:"binds"`
+	BindCount         int      `json:"bind_count"`
+	RowShape          []string `json:"row_shape,omitempty"`
 	// SelectColumns is the select-list expression for each row column, in
 	// source order and parallel to RowShape. It stays empty when the list
 	// cannot be split with confidence; SelectArityError then says why.

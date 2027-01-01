@@ -2445,93 +2445,24 @@ func KeptBlockLines(blocks [][2]int) int {
 // The entry function's own bare brace lines never render (entryBraceLines):
 // the chunker owns wrapper-relative brace handling, so the slice stays a
 // fragment by design.
+//
 // It returns the slice text plus, per reachable query, the inclusive
-// [start,end] line range of the query's SQL region within the slice —
-// the replacement coordinates budget.ReplaceQueries consumes. A query's
-// region merges every kept SQL node carrying its id (flattened cursors
-// replace DECLARE..CLOSE as one unit, matching the whole-file path).
-// Standalone abort/rollback call lines (SCEN-D8, the wrapper owns
-// rollback) elide from the text; begin/commit lines stay — the convert
-// view pass replaces them with the utils.ExecTransaction template.
+// [start,end] line range of the query's SQL region within the slice — the
+// replacement coordinates budget.ReplaceQueries consumes. A query's region
+// merges every kept SQL node carrying its id when the merged span contains no
+// foreign/shared SQL; flattened cursor variants share a cursor name and often
+// share a FETCH loop or CLOSE outside their branch opens, so shared cursor
+// plumbing (a SQL node owned by no single variant, or by more than one) is
+// removed from the per-query regions and replaced by one deterministic
+// neutral selector marker line (cursor group + query ids, never raw SQL).
+// Identical/nested/partial overlaps between distinct query regions are
+// resolved the same way: overlap becomes a marker, and each variant's own
+// non-overlapping SQL/open span stays replaceable when representable as a
+// single range. The returned ranges are therefore disjoint.
+//
+// Standalone abort/rollback call lines (SCEN-D8, the wrapper owns rollback)
+// elide from the text; begin/commit lines stay — the convert view pass
+// replaces them with the utils.ExecTransaction template.
 func ScenarioSource(sc *Scenario, tree *Tree, src []byte) (string, map[string][2]int) {
-	kept := keptLineSet(sc, tree)
-	// Abort/rollback tx plumbing call statements elide from the slice —
-	// utils.ExecTransaction owns rollback, and the prompt's TxNotes say so.
-	// Begin/commit call lines stay: the convert pass rewrites them into the
-	// wrapper's open/close template lines (guard-form commits stay too; see
-	// lineIsTxPlumbingCall). SQL regions never anchor on a plumbing line.
-	plumbing := map[int]txSite{}
-	for _, s := range txSites(sc, tree) {
-		plumbing[s.line] = s
-	}
-	var out []int
-	seen := map[int]bool{}
-	braces := entryBraceLines(tree, src)
-	add := func(from, to int) {
-		for l := from; l <= to; l++ {
-			if seen[l] || braces[l] {
-				continue
-			}
-			seen[l] = true
-			out = append(out, l)
-		}
-	}
-	for i := 0; i+1 < len(sc.Preamble); i += 2 {
-		add(sc.Preamble[i], sc.Preamble[i+1])
-	}
-	for _, l := range bodyLines(sc) {
-		add(l, l)
-	}
-	sort.Ints(out)
-
-	lines := bytes.Split(src, []byte("\n"))
-	text := make([]string, 0, len(out))
-	idx := make(map[int]int, len(out))
-	for _, l := range out {
-		if l < 1 || l > len(lines) {
-			continue
-		}
-		if s, ok := plumbing[l]; ok && s.role == "abort" && lineIsTxPlumbingCall(string(lines[l-1]), s.name) {
-			continue
-		}
-		idx[l] = len(text) + 1
-		text = append(text, strings.TrimRight(string(lines[l-1]), "\r"))
-	}
-
-	// SQL regions: walk the original tree over the kept spans, merging every
-	// kept SQL node's span per query id.
-	regions := map[string][2]int{}
-	var visit func(n *Node)
-	visit = func(n *Node) {
-		if !kept[n.Line] {
-			return
-		}
-		if n.Kind == KindSQL {
-			for _, q := range n.QueryIDs {
-				r := regions[q]
-				if r[0] == 0 || n.Line < r[0] {
-					r[0] = n.Line
-				}
-				if n.EndLine > r[1] {
-					r[1] = n.EndLine
-				}
-				regions[q] = r
-			}
-		}
-		for _, child := range n.Children {
-			visit(child)
-		}
-	}
-	for _, n := range tree.Root {
-		visit(n)
-	}
-	slices := make(map[string][2]int, len(regions))
-	for q, r := range regions {
-		s, e := idx[r[0]], idx[r[1]]
-		if s == 0 || e < s {
-			continue // region boundaries outside the kept set — not replaceable
-		}
-		slices[q] = [2]int{s, e}
-	}
-	return strings.Join(text, "\n"), slices
+	return renderScenarioSource(sc, tree, src)
 }

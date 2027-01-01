@@ -588,28 +588,126 @@ func annotate(n *Node, facts *scanner.SourceFacts, fn string, irFile *ir.File) {
 			n.QueryIDs = append(n.QueryIDs, q.ID)
 			continue
 		}
-		// Flattened cursor units start at DECLARE (outside the fetch loop);
-		// attach them to the loop holding their FETCH span via cursor name.
-		if q.CursorFlattened && q.CursorName != "" && fetchesCursor(facts, fn, n, q.CursorName) {
+		// Flattened cursor units start at DECLARE/OPEN (often outside the
+		// fetch loop) and their FETCH/CLOSE may live in a shared loop. Attach
+		// only the sites this variant owns; shared plumbing stays unowned so
+		// ScenarioSource can render one neutral selector marker for it
+		// instead of merging the same span into every variant's region.
+		if q.CursorFlattened && q.CursorName != "" &&
+			flattenedQueryOwnsNode(facts, fn, n, q, irFile.Queries) {
 			n.QueryIDs = append(n.QueryIDs, q.ID)
 		}
 	}
 }
 
-// fetchesCursor reports whether any FETCH SQL span inside n's extent reads
-// the named cursor (case-insensitive: the scanner uppercases cursor names,
-// the IR keeps the DECLARE's raw casing).
-func fetchesCursor(facts *scanner.SourceFacts, fn string, n *Node, cursor string) bool {
-	for i := range facts.AllSQL {
-		s := &facts.AllSQL[i]
-		if s.Func != fn || s.Kind != scanner.SQLFetch || !ir.SameCursor(s.CursorName, cursor) {
-			continue
-		}
-		if s.StartLine >= n.Line && s.StartLine <= n.EndLine {
+// flattenedQueryOwnsNode reports whether node n owns a cursor FETCH/CLOSE/OPEN
+// site belonging to flattened cursor unit q. The query's own open line is
+// handled by the caller (StartLine in n). For a single-variant cursor all
+// choreography of the cursor is local to that unit. For a multi-variant cursor
+// (embedded/reopened opens sharing a name) a site belongs to q only when it
+// sits in the same enclosing branch arm as q's open; a shared FETCH loop or
+// CLOSE outside every variant's arm belongs to none of them.
+func flattenedQueryOwnsNode(facts *scanner.SourceFacts, fn string, n *Node, q *ir.Query, all []*ir.Query) bool {
+	sites := cursorOpSitesInNode(facts, fn, n, q.CursorName)
+	if len(sites) == 0 {
+		return false
+	}
+	variants := flattenedVariantsFor(all, q.CursorName)
+	if len(variants) <= 1 {
+		return true
+	}
+	for _, line := range sites {
+		if cursorSiteOwnedByVariant(facts, fn, line, q) {
 			return true
 		}
 	}
 	return false
+}
+
+// flattenedVariantsFor returns every flattened cursor unit sharing cursor
+// name, in IR source order.
+func flattenedVariantsFor(all []*ir.Query, cursor string) []*ir.Query {
+	var out []*ir.Query
+	for _, q := range all {
+		if q != nil && q.CursorFlattened && q.CursorName != "" && ir.SameCursor(q.CursorName, cursor) {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// cursorOpSitesInNode lists the cursor choreography lines (OPEN/FETCH/CLOSE)
+// of cursor that fall inside node n's extent.
+func cursorOpSitesInNode(facts *scanner.SourceFacts, fn string, n *Node, cursor string) []int {
+	var out []int
+	for i := range facts.AllSQL {
+		s := &facts.AllSQL[i]
+		if s.Func != fn || !ir.SameCursor(s.CursorName, cursor) || s.CursorName == "" {
+			continue
+		}
+		switch s.Kind {
+		case scanner.SQLOpen, scanner.SQLFetch, scanner.SQLClose, scanner.SQLOpenCursorFor:
+		default:
+			continue
+		}
+		if s.StartLine >= n.Line && s.StartLine <= n.EndLine {
+			out = append(out, s.StartLine)
+		}
+	}
+	return out
+}
+
+// cursorSiteOwnedByVariant reports whether a cursor operation at line belongs
+// exclusively to variant q. Inside a branch arm, ownership follows the arm
+// that contains q's open (the innermost enclosing branch of the site must also
+// contain q.StartLine). Outside every branch arm, a multi-variant cursor has
+// no single owner for the line when q itself lives in an arm; branchless
+// cursor units fall back to their recorded window.
+func cursorSiteOwnedByVariant(facts *scanner.SourceFacts, fn string, line int, q *ir.Query) bool {
+	branch, inBranch := enclosingBranch(facts, fn, line)
+	if inBranch {
+		return q.StartLine >= branch.StartLine && q.StartLine <= branchEndLine(branch)
+	}
+	if _, qInBranch := enclosingBranch(facts, fn, q.StartLine); qInBranch {
+		return false // shared plumbing outside every arm
+	}
+	if q.CursorWindowStart > 0 && line < q.CursorWindowStart {
+		return false
+	}
+	if q.CursorWindowEnd > 0 && line >= q.CursorWindowEnd {
+		return false
+	}
+	return true
+}
+
+// enclosingBranch finds the innermost function branch whose span contains
+// line. Braced arms span StartLine..BlockEnd; unbraced arms cover only their
+// header line (the body statement is not bracket-recorded).
+func enclosingBranch(facts *scanner.SourceFacts, fn string, line int) (*scanner.Branch, bool) {
+	var best *scanner.Branch
+	bestSpan := 0
+	for i := range facts.Branches {
+		b := &facts.Branches[i]
+		if b.Function != fn {
+			continue
+		}
+		end := branchEndLine(b)
+		if line < b.StartLine || line > end {
+			continue
+		}
+		span := end - b.StartLine
+		if best == nil || span <= bestSpan {
+			best, bestSpan = b, span
+		}
+	}
+	return best, best != nil
+}
+
+func branchEndLine(b *scanner.Branch) int {
+	if b.BlockEnd >= b.StartLine {
+		return b.BlockEnd
+	}
+	return b.StartLine
 }
 
 // coverage rolls up the metric: live code lines in the body span vs lines

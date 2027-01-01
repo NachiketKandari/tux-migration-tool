@@ -36,7 +36,86 @@ func buildQueries(facts *tsscan.SourceFacts, ops []FmlOp) []*Query {
 			counter-- // non-query kinds never consumed a number
 		}
 	}
+	assignCursorVariants(out)
 	return out
+}
+
+// assignCursorVariants stamps every flattened cursor unit with its cursor
+// family (CursorGroup) and 1-based source-order variant index. The group name
+// is the first variant's raw cursor name so differently-cased spellings of
+// the same cursor share one deterministic label. Callers keep Query IDs
+// unchanged; these fields are additive metadata for selectors/gates.
+func assignCursorVariants(qs []*Query) {
+	type family struct {
+		name  string
+		count int
+	}
+	families := map[string]*family{}
+	for _, q := range qs {
+		if q == nil || !q.CursorFlattened || q.CursorName == "" {
+			continue
+		}
+		key := cursorKey(q.CursorName)
+		f := families[key]
+		if f == nil {
+			f = &family{name: q.CursorName}
+			families[key] = f
+		}
+		f.count++
+	}
+	// Metadata is emitted only for genuine variant families (two or more
+	// units sharing one cursor name): single-cursor JSON stays byte-identical
+	// to the pre-variant schema, while multi-variant families carry stable
+	// group/order/window facts.
+	next := map[string]int{}
+	for _, q := range qs {
+		if q == nil || !q.CursorFlattened || q.CursorName == "" {
+			continue
+		}
+		key := cursorKey(q.CursorName)
+		f := families[key]
+		if f == nil || f.count <= 1 {
+			q.CursorWindowStart = 0
+			q.CursorWindowEnd = 0
+			continue
+		}
+		next[key]++
+		q.CursorGroup = f.name
+		q.CursorVariant = next[key]
+	}
+}
+
+// maxFactLine returns the last source line any scanner fact reaches. It caps
+// an open-ended cursor window (math.MaxInt) to a finite, deterministic value
+// so the window can be serialized and compared without sentinel arithmetic.
+func maxFactLine(facts *tsscan.SourceFacts) int {
+	max := 0
+	if facts == nil {
+		return 1
+	}
+	if facts.NumLines > max {
+		max = facts.NumLines
+	}
+	for _, s := range facts.AllSQL {
+		if s.EndLine > max {
+			max = s.EndLine
+		}
+	}
+	for _, fn := range facts.Functions {
+		if fn.BodyEndLine > max {
+			max = fn.BodyEndLine
+		}
+	}
+	return max
+}
+
+// finiteWindowEnd clamps an open-ended cursor window to one past the last
+// scanner fact line, keeping the exclusive-end convention.
+func finiteWindowEnd(facts *tsscan.SourceFacts, end int) int {
+	if end != math.MaxInt {
+		return end
+	}
+	return maxFactLine(facts) + 1
 }
 
 // cursorUnit flattens one cursor's choreography into a SELECT_MULTI unit
@@ -61,6 +140,8 @@ func cursorUnit(facts *tsscan.SourceFacts, s tsscan.ExecSQLStatement, fetchInto 
 	}
 	q.RowShape = fetchInto[cursorKey(rawName)]
 	q.FetchSites = fetchSitesInWindow(facts, rawName, s.StartLine, math.MaxInt)
+	q.CursorWindowStart = s.StartLine
+	q.CursorWindowEnd = finiteWindowEnd(facts, cursorWindowEnd(facts, rawName, s.StartLine))
 	return q
 }
 
@@ -97,6 +178,8 @@ func embeddedCursorUnit(facts *tsscan.SourceFacts, s tsscan.ExecSQLStatement, fe
 		q.FetchSitesWidened = true
 	}
 	q.EndLine = embeddedSpanEnd(facts, rawName, s.StartLine, window, q.EndLine)
+	q.CursorWindowStart = s.StartLine
+	q.CursorWindowEnd = finiteWindowEnd(facts, window)
 	return q
 }
 
