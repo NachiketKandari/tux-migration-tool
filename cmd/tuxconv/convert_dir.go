@@ -111,12 +111,17 @@ func runConvertFanout(ctx context.Context, w *convertWiring, target string, main
 		ok++
 	}
 	if w.summaryPath != "" && len(summaries) > 0 {
+		var serr error
 		if len(summaries) == 1 {
-			if werr := writeConvertSummary(nil, summaries[0], w.summaryPath); werr != nil {
-				log.Warn("convert summary write failed", "error", werr)
+			serr = writeConvertSummary(nil, summaries[0], w.summaryPath)
+		} else {
+			serr = writeFanoutSummaries(w.summaryPath, summaries)
+		}
+		if serr != nil {
+			log.Error("convert summary write failed", "error", serr)
+			if firstErr == nil {
+				firstErr = serr
 			}
-		} else if werr := writeFanoutSummaries(w.summaryPath, summaries); werr != nil {
-			log.Warn("convert summary write failed", "error", werr)
 		}
 	}
 	fmt.Printf("convert: %d service(s) from %s — %d ok, %d failed\n", len(mains), target, ok, failed)

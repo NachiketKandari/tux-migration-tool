@@ -51,8 +51,9 @@ func (e *detNoStoreError) Error() string {
 }
 
 // deterministicController renders and gates one endpoint's deterministic
-// body. Any error degrades to the legacy skip — a deterministic gap must
-// never fail a --no-llm run.
+// body. Any error yields a deterministic placeholder gap; the pipeline
+// accounts it (ledger placeholder status + GateFailures) and fails closed
+// unless the operator opted into --allow-incomplete.
 func deterministicController(ctx context.Context, opts Options, svc *gen.Service, unitName string) (string, error) {
 	res, err := svc.DeterministicControllerRender(unitName, opts.Plan)
 	if err != nil {
@@ -67,7 +68,7 @@ func deterministicController(ctx context.Context, opts Options, svc *gen.Service
 		return "", err
 	}
 	if errs := detControllerGates(opts, res, c, calls); len(errs) > 0 {
-		telemetry.Log(ctx).Warn("deterministic controller failed its gates — leaving skipped",
+		telemetry.Log(ctx).Warn("deterministic controller failed its gates — emitting placeholder",
 			"unit", unitName, "errors", strings.Join(errs, "; "))
 		return "", &detBodyError{Unit: unitName, Errors: errs}
 	}
@@ -333,7 +334,7 @@ func deterministicFnHelper(ctx context.Context, opts Options, svc *gen.Service, 
 	}
 	structName := common.LowerFirst(svc.Mapping.Service) + "Controller"
 	if errs := detFnHelperGate(res, h, structName, calls, receiverOf(opts), stubNames(opts)); len(errs) > 0 {
-		telemetry.Log(ctx).Warn("deterministic fn helper failed its gates — leaving skipped",
+		telemetry.Log(ctx).Warn("deterministic fn helper failed its gates — emitting placeholder",
 			"unit", goName, "errors", strings.Join(errs, "; "))
 		return "", &detBodyError{Unit: goName, Helper: true, Errors: errs}
 	}

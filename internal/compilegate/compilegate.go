@@ -286,6 +286,13 @@ func runCheck(ctx context.Context, base string, opts Options, modulePath, module
 		candidateRel = path.Join(inject.RelDir, inject.FileName)
 	}
 
+	// The gate must never accept an empty/stub-only tree: internal support
+	// stubs under pkg/* are always written below, so a tree with zero
+	// generated non-stub packages would otherwise "build" green. Fail setup.
+	if !hasGeneratedPackages(tmp) {
+		return Result{}, fmt.Errorf("compilegate: no generated Go packages found under %s", base)
+	}
+
 	// Stub support packages under the target module path (pkg/logger etc.).
 	if err := writeInternalStubs(tmp, opts.Mapping, opts.WithGorm); err != nil {
 		return Result{}, err
@@ -309,10 +316,14 @@ func runCheck(ctx context.Context, base string, opts Options, modulePath, module
 		if candPkg == "./." {
 			pkgs = []string{"."}
 		}
+	} else if len(opts.Packages) > 0 {
+		pkgs = selectPackages(pkgs, opts.Packages)
+		if len(pkgs) == 0 {
+			return Result{}, fmt.Errorf("compilegate: packages %v match no generated package under %s", opts.Packages, base)
+		}
 	}
 	if len(pkgs) == 0 {
-		res.OK = true
-		return res, nil
+		return Result{}, fmt.Errorf("compilegate: no packages to build under %s", base)
 	}
 
 	var output strings.Builder
@@ -462,6 +473,57 @@ func hasServiceDir(base string) bool {
 	return false
 }
 
+// hasGeneratedPackages reports whether tmp holds at least one non-test .go
+// file outside the gate's own support-stub directories (top-level pkg/ and
+// stubs/). A tree with only those writes would build green without checking
+// a single generated package.
+func hasGeneratedPackages(tmp string) bool {
+	found := false
+	_ = filepath.WalkDir(tmp, func(p string, d os.DirEntry, err error) error {
+		if err != nil || found {
+			return nil
+		}
+		if d.IsDir() {
+			if p == tmp {
+				return nil
+			}
+			if filepath.Dir(p) == tmp && (d.Name() == "pkg" || d.Name() == "stubs" || strings.HasPrefix(d.Name(), ".")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".go") && !strings.HasSuffix(d.Name(), "_test.go") {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+// selectPackages narrows the generated package list to the requested
+// slash-separated dirs relative to the module root. Entries are compared
+// after cleaning leading "./" and trailing "/" so both "svc/controller" and
+// "./svc/controller" work.
+func selectPackages(pkgs, want []string) []string {
+	set := map[string]bool{}
+	for _, w := range want {
+		w = strings.TrimSpace(filepath.ToSlash(w))
+		w = strings.TrimPrefix(w, "./")
+		w = strings.Trim(w, "/")
+		if w != "" && w != "." {
+			set["./"+w] = true
+		}
+	}
+	var out []string
+	for _, p := range pkgs {
+		if set[p] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func generatedPackages(tmp string) ([]string, error) {
 	seen := map[string]bool{}
 	var pkgs []string
@@ -524,26 +586,10 @@ func stripMethod(src, name string) (string, bool) {
 }
 
 func writeInternalStubs(tmp string, m *plan.Mapping, withGorm bool) error {
-	modulePath := ""
-	moduleRel := ""
-	if m != nil {
-		mod := strings.Trim(strings.TrimSpace(m.Module), "/")
-		if mod == "" {
-			mod = strings.TrimSpace(m.Service)
-		}
-		if mod != "" {
-			parts := strings.SplitN(mod, "/", 2)
-			modulePath = parts[0]
-			if len(parts) == 2 {
-				moduleRel = parts[1]
-			}
-		}
-	}
 	// Default pkg/ stub roots supported by generated templates. Internal
 	// imports are <modulePath>/pkg/<name>; they live at tmp/pkg/<name>.
-	_ = moduleRel
-	_ = modulePath
-	_ = withGorm
+	// withGorm is accepted for signature stability; the gorm stub module is
+	// always present in go.mod and harmless when unused.
 	readDBs := []string{"PRIMARY"}
 	if m != nil && len(m.ReadDBs) > 0 {
 		readDBs = m.ReadDBs

@@ -93,8 +93,7 @@ func missingPlannedUnits(opts Options, svc *gen.Service, ctrlFilePath, fnFilePat
 	add := func(s string) { set[s] = true }
 
 	ctrlDir := filepath.Dir(ctrlFilePath)
-	dbDir := filepath.Join(opts.BaseDir, "..") // overridden below using real paths
-	_ = dbDir
+	var dbDir string
 	handlerDir := ""
 	if svc != nil && svc.Mapping != nil {
 		if p, err := opts.absPath(opts.BaseDir, svc.Mapping.ImportPath("handler")); err == nil {
@@ -191,9 +190,12 @@ func isTerminalStatus(s ledger.UnitStatus) bool {
 	return false
 }
 
-// packageMethods parses every non-test .go file in dir and returns the names
-// of declared methods (receiver functions). Unparseable/missing dirs yield
-// an empty set (callers report the resulting missing units).
+// packageMethods parses every non-test, non-mock .go file in dir and returns
+// the names of declared methods (receiver functions). Generated mocks are
+// excluded so a mock method can never mask a missing concrete controller /
+// store / interface method; methods declared on mock receiver types are
+// ignored for the same reason. Unparseable/missing dirs yield an empty set
+// (callers report the resulting missing units).
 func packageMethods(dir string) map[string]bool {
 	out := map[string]bool{}
 	if dir == "" {
@@ -207,9 +209,42 @@ func packageMethods(dir string) map[string]bool {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
 			continue
 		}
+		if isMockFileName(e.Name()) {
+			continue
+		}
 		addDeclaredMethods(filepath.Join(dir, e.Name()), out)
 	}
 	return out
+}
+
+// isMockFileName reports whether name is a generated-mock file (mock_*.go /
+// *_mock.go) that must not participate in interface-satisfaction checks.
+func isMockFileName(name string) bool {
+	base := strings.ToLower(filepath.Base(name))
+	return strings.HasPrefix(base, "mock_") || strings.HasSuffix(base, "_mock.go")
+}
+
+// mockReceiver reports whether a method receiver's base type name is a
+// generated mock type (MockSvcStore, MockSvcController, ...).
+func mockReceiver(recv *ast.FieldList) bool {
+	if recv == nil || len(recv.List) == 0 {
+		return false
+	}
+	typ := recv.List[0].Type
+	for {
+		switch t := typ.(type) {
+		case *ast.StarExpr:
+			typ = t.X
+		case *ast.IndexExpr:
+			typ = t.X
+		case *ast.IndexListExpr:
+			typ = t.X
+		case *ast.Ident:
+			return strings.HasPrefix(t.Name, "Mock")
+		default:
+			return false
+		}
+	}
 }
 
 func addDeclaredMethods(path string, out map[string]bool) {
@@ -220,7 +255,7 @@ func addDeclaredMethods(path string, out map[string]bool) {
 	}
 	for _, d := range f.Decls {
 		fd, ok := d.(*ast.FuncDecl)
-		if !ok || fd.Recv == nil {
+		if !ok || fd.Recv == nil || mockReceiver(fd.Recv) {
 			continue
 		}
 		out[fd.Name.Name] = true

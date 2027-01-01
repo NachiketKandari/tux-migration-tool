@@ -846,8 +846,14 @@ func (r *ReconcileReport) Render(w *strings.Builder) {
 		fmt.Fprintf(w, "  orphan queries: %s\n", strings.Join(r.OrphanQueries, ", "))
 	}
 	if r.Stubs != nil {
-		fmt.Fprintf(w, "  stubs: %d planned, %d synthesized, %d declined, %d panic, %d typed\n",
-			r.Stubs.Planned, r.Stubs.Synthesized, r.Stubs.Declined, r.Stubs.Panic, r.Stubs.Typed)
+		fmt.Fprintf(w, "  stubs: %d planned, %d synthesized, %d declined, %d panic, %d typed seams, %d tpcall typed\n",
+			r.Stubs.Planned, r.Stubs.Synthesized, r.Stubs.Declined, r.Stubs.Panic, r.Stubs.Typed, r.Stubs.TPCallTyped)
+		if len(r.Stubs.TypedNames) > 0 {
+			fmt.Fprintf(w, "  typed seams: %s\n", strings.Join(r.Stubs.TypedNames, ", "))
+		}
+		if len(r.Stubs.TPCallNames) > 0 {
+			fmt.Fprintf(w, "  tpcall seams: %s\n", strings.Join(r.Stubs.TPCallNames, ", "))
+		}
 	}
 	if r.Compile != nil {
 		if r.Compile.Ran {

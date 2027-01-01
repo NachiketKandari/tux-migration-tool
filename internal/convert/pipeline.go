@@ -139,6 +139,8 @@ type Result struct {
 	PlaceholderHelpers     int
 	DeclinedStubs          int
 	SynthesizedStubs       int
+	TypedStubs             int
+	PanicStubs             int
 	PreLLMFailures         int
 	GateFailures           int
 	CompileOK              bool
@@ -150,9 +152,11 @@ type Result struct {
 	Reconcile *walkreport.ReconcileReport
 }
 
-// IncompleteError reports whether the run is incomplete (failed units,
-// missing planned methods/units, or a failed generated compile gate). The
-// CLI turns a non-nil error into a non-zero exit unless --allow-incomplete.
+// IncompleteError reports whether the run is incomplete: failed units,
+// placeholder gaps (including deterministic gate failures and tpcall
+// placeholders), missing planned methods/units, or a failed/required compile
+// gate (including compile: always degradation). The CLI turns a non-nil error
+// into a non-zero exit unless --allow-incomplete.
 func (r *Result) IncompleteError() error {
 	if r == nil {
 		return nil
@@ -161,11 +165,17 @@ func (r *Result) IncompleteError() error {
 	if len(r.Failed) > 0 {
 		parts = append(parts, fmt.Sprintf("%d failed unit(s): %s", len(r.Failed), strings.Join(r.Failed, ", ")))
 	}
+	if len(r.Placeholders) > 0 {
+		parts = append(parts, fmt.Sprintf("%d placeholder unit(s): %s", len(r.Placeholders), strings.Join(r.Placeholders, ", ")))
+	}
 	if len(r.MissingUnits) > 0 {
 		parts = append(parts, fmt.Sprintf("%d missing planned unit/method(s): %s", len(r.MissingUnits), strings.Join(r.MissingUnits, ", ")))
 	}
-	if r.TierB != nil && r.TierB.Tier == "compile" && r.TierB.DegradeReason == "" && !r.TierB.OK {
+	if r.TierB != nil && r.TierB.Tier == "compile" && !r.TierB.OK {
 		summary := r.TierB.Summary
+		if summary == "" {
+			summary = r.TierB.DegradeReason
+		}
 		if summary == "" {
 			summary = "compile gate failed"
 		}
@@ -508,7 +518,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 				if perr != nil {
 					msg += "; placeholder also failed: " + perr.Error()
 				}
-				opts.Ledger.Set(u.ID, ledger.StatusFailed, msg, relPath(opts.BaseDir, ctrlFilePath))
+				opts.Ledger.SetOutcome(u.ID, ledger.StatusFailed, msg, perr == nil, relPath(opts.BaseDir, ctrlFilePath))
 				res.Failed = append(res.Failed, u.Name)
 				res.GateFailures++
 				continue
@@ -520,8 +530,8 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 		if opts.Client == nil && (opts.LLM == nil || opts.LLM.Replay == nil) {
 			cause := fmt.Errorf("convert: endpoint %s needs the LLM client but none is configured", u.Name)
-			appendRejectedController(ctx, opts, res, svc, u, ctrlFilePath, "", cause)
-			opts.Ledger.Set(u.ID, ledger.StatusFailed, cause.Error(), relPath(opts.BaseDir, ctrlFilePath))
+			wrote := appendRejectedController(ctx, opts, res, svc, u, ctrlFilePath, "", cause)
+			opts.Ledger.SetOutcome(u.ID, ledger.StatusFailed, cause.Error(), wrote, relPath(opts.BaseDir, ctrlFilePath))
 			res.Failed = append(res.Failed, u.Name)
 			res.PreLLMFailures++
 			continue
@@ -538,7 +548,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 				telemetry.Log(ctx).Warn("failed controller placeholder not written",
 					"unit", u.Name, "error", err.Error())
 			}
-			opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error(), relPath(opts.BaseDir, ctrlFilePath))
+			opts.Ledger.SetOutcome(u.ID, ledger.StatusFailed, err.Error(), wrote, relPath(opts.BaseDir, ctrlFilePath))
 			res.Failed = append(res.Failed, u.Name)
 			if res.LLMCalls == beforeCalls {
 				res.PreLLMFailures++
@@ -556,8 +566,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 				wrote = true
 				addMap(opts, res, u, []string{relPath(opts.BaseDir, ctrlFilePath)})
 			}
-			_ = wrote
-			opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error(), relPath(opts.BaseDir, ctrlFilePath))
+			opts.Ledger.SetOutcome(u.ID, ledger.StatusFailed, err.Error(), wrote, relPath(opts.BaseDir, ctrlFilePath))
 			res.Failed = append(res.Failed, u.Name)
 			res.GateFailures++
 			continue
@@ -633,7 +642,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 					if perr != nil {
 						msg += "; placeholder also failed: " + perr.Error()
 					}
-					opts.Ledger.Set(u.ID, ledger.StatusFailed, msg, relPath(opts.BaseDir, fnFilePath))
+					opts.Ledger.SetOutcome(u.ID, ledger.StatusFailed, msg, perr == nil, relPath(opts.BaseDir, fnFilePath))
 					res.Failed = append(res.Failed, u.Name)
 					res.GateFailures++
 					continue
@@ -645,8 +654,8 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			}
 			if opts.Client == nil && (opts.LLM == nil || opts.LLM.Replay == nil) {
 				cause := fmt.Errorf("convert: fn helper %s needs the LLM client but none is configured", u.Name)
-				appendRejectedFnHelper(ctx, opts, res, svc, u, fnFilePath, "", cause)
-				opts.Ledger.Set(u.ID, ledger.StatusFailed, cause.Error(), relPath(opts.BaseDir, fnFilePath))
+				wrote := appendRejectedFnHelper(ctx, opts, res, svc, u, fnFilePath, "", cause)
+				opts.Ledger.SetOutcome(u.ID, ledger.StatusFailed, cause.Error(), wrote, relPath(opts.BaseDir, fnFilePath))
 				res.Failed = append(res.Failed, u.Name)
 				res.PreLLMFailures++
 				continue
@@ -662,7 +671,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 					telemetry.Log(ctx).Warn("failed helper placeholder not written",
 						"unit", u.Name, "error", err.Error())
 				}
-				opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error(), relPath(opts.BaseDir, fnFilePath))
+				opts.Ledger.SetOutcome(u.ID, ledger.StatusFailed, err.Error(), wrote, relPath(opts.BaseDir, fnFilePath))
 				res.Failed = append(res.Failed, u.Name)
 				if res.LLMCalls == beforeCalls {
 					res.PreLLMFailures++
@@ -672,13 +681,15 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 				continue
 			}
 			if err := appendFnHelper(ctx, opts, res, svc, fnFilePath, u.Name, body); err != nil {
+				wrote := false
 				if perr := appendPlaceholderFnHelper(ctx, opts, res, svc, u, fnFilePath, err); perr != nil {
 					telemetry.Log(ctx).Warn("failed helper placeholder not written",
 						"unit", u.Name, "error", perr.Error())
 				} else {
+					wrote = true
 					addMap(opts, res, u, []string{relPath(opts.BaseDir, fnFilePath)})
 				}
-				opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error(), relPath(opts.BaseDir, fnFilePath))
+				opts.Ledger.SetOutcome(u.ID, ledger.StatusFailed, err.Error(), wrote, relPath(opts.BaseDir, fnFilePath))
 				res.Failed = append(res.Failed, u.Name)
 				res.GateFailures++
 				continue
@@ -700,31 +711,40 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	// 5. Compile validation — target module when paths.mainGo resolves, else
 	// the offline generated-tree compile/typecheck gate when a staged tree
-	// exists (validate.compile auto/always).
+	// exists (validate.compile auto/always). The gate is owned by the
+	// validator's configured compile mode, not by LLM settings: a staged
+	// tree is validated even for callers without an LLMRunSettings value.
 	var tb validate.Result
-	if opts.LLM != nil {
-		val := opts.Validator.WithGeneratedTarget(opts.BaseDir, opts.Plan.Mapping, opts.WithGorm)
-		tb = val.CompileAll(ctx)
-	} else {
-		tb = validate.Result{Tier: "syntax", OK: true, Summary: "syntax-only (LLM settings absent)",
-			DegradeReason: "LLM settings absent — generated-tree compile gate skipped"}
-	}
+	val := opts.Validator.WithGeneratedTarget(opts.BaseDir, opts.Plan.Mapping, opts.WithGorm)
+	tb = val.CompileAll(ctx)
 	res.TierB = &tb
 	res.CompileOK = tb.CompileOK
 	if tb.DegradeReason != "" {
 		telemetry.Log(ctx).Warn("tier B validation skipped", "reason", tb.DegradeReason)
 	}
-	if !tb.OK && tb.DegradeReason == "" {
+	if !tb.OK {
 		for _, e := range tb.Errors {
 			telemetry.Log(ctx).Warn("generated compile gate error", "error", e)
 		}
 	}
-	if rec, rerr := walkreport.Reconcile(walkreport.ReconcileInput{
+	rec, rerr := walkreport.Reconcile(walkreport.ReconcileInput{
 		Plan: opts.Plan, Mapping: opts.Plan.Mapping, Ledger: opts.Ledger,
 		Tree: opts.BaseDir, Queries: planQueryIDs(opts), Compile: &tb,
-	}); rerr == nil && rec != nil {
+	})
+	if rerr != nil {
+		return res, fmt.Errorf("convert: reconcile generated tree: %w", rerr)
+	}
+	if rec != nil {
 		res.Reconcile = rec
-		writeAuditJSON(ctx, opts, opts.Plan.Service+"_reconcile.json", rec)
+		if rec.Stubs != nil {
+			res.SynthesizedStubs = rec.Stubs.Synthesized
+			res.DeclinedStubs = rec.Stubs.Declined
+			res.TypedStubs = rec.Stubs.Typed
+			res.PanicStubs = rec.Stubs.Panic
+		}
+		if werr := writeAuditJSON(ctx, opts, opts.Plan.Service+"_reconcile.json", rec); werr != nil {
+			return res, fmt.Errorf("convert: write reconcile audit: %w", werr)
+		}
 	}
 	if opts.LLM != nil && opts.LLM.RunLimits != nil && opts.Audit != nil {
 		if name := llmMetricsPath(opts); name != "" {

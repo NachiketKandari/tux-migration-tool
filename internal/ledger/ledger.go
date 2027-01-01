@@ -45,6 +45,13 @@ type Entry struct {
 	Status   UnitStatus `json:"status"`
 	Attempts int        `json:"attempts"`
 	Error    string     `json:"error,omitempty"`
+	// Placeholder records that the unit left a compiling placeholder
+	// artifact behind even when its terminal status is failed (an LLM seam
+	// that failed validation still emits a placeholder carrying its rejected
+	// output). Placeholder outcomes are first-class accounting: failed units
+	// and placeholder units are both counted when the flag is set, so the
+	// summary, ledger, reconcile and console agree.
+	Placeholder bool `json:"placeholder,omitempty"`
 	// Targets is the §4.6 provenance record ("what did this unit produce?").
 	// Its reader surface is the ledger JSON artifact itself — reviewed, not
 	// queried in-process (engine-wiring audit Tier-2 note).
@@ -118,6 +125,7 @@ func (l *Ledger) Get(id, kind, name string) *Entry {
 				StatusSkipped, StatusFailed, StatusDeviated, StatusPlaceholder:
 				e.Status = StatusPlanned
 				e.Error = ""
+				e.Placeholder = false
 				e.Targets = nil
 			}
 		}
@@ -128,15 +136,28 @@ func (l *Ledger) Get(id, kind, name string) *Entry {
 	return e
 }
 
-// Set transitions a unit and records the outcome.
+// Set transitions a unit and records the outcome. StatusPlaceholder implies
+// the placeholder outcome flag; every other status clears it.
 func (l *Ledger) Set(id string, status UnitStatus, errMsg string, targets ...string) {
+	l.SetOutcome(id, status, errMsg, status == StatusPlaceholder, targets...)
+}
+
+// SetOutcome transitions a unit and records both its terminal status and
+// whether a compiling placeholder artifact was emitted for it. A failed unit
+// with an emitted placeholder is StatusFailed + Placeholder=true: counted in
+// both failed and placeholder outcomes without losing the failure.
+func (l *Ledger) SetOutcome(id string, status UnitStatus, errMsg string, placeholder bool, targets ...string) {
 	e := l.Units[id]
 	if e == nil {
 		e = &Entry{ID: id}
 		l.Units[id] = e
 	}
+	if status == StatusPlaceholder {
+		placeholder = true
+	}
 	e.Status = status
 	e.Error = errMsg
+	e.Placeholder = placeholder
 	if len(targets) > 0 {
 		e.Targets = targets
 	}
@@ -176,9 +197,14 @@ func (l *Ledger) Save() error {
 
 // Counts summarizes the ledger for run summaries; placeholders report as a
 // first-class count (PF-4.6) — the queryable inventory of what the tool does
-// not know — and deviated units as the SQL fidelity count (PF-6.4).
+// not know — and deviated units as the SQL fidelity count (PF-6.4). A unit
+// whose terminal status is failed but which emitted a placeholder is counted
+// in both failed and placeholders (its outcome has both dimensions).
 func (l *Ledger) Counts() (appended, failed, blocked, skipped, placeholders, deviated int) {
 	for _, e := range l.Units {
+		if e.Status == StatusPlaceholder || e.Placeholder {
+			placeholders++
+		}
 		switch e.Status {
 		case StatusAppended, StatusValidated:
 			appended++
@@ -188,8 +214,6 @@ func (l *Ledger) Counts() (appended, failed, blocked, skipped, placeholders, dev
 			blocked++
 		case StatusSkipped:
 			skipped++
-		case StatusPlaceholder:
-			placeholders++
 		case StatusDeviated:
 			deviated++
 		}

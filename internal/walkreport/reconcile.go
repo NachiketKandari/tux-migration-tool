@@ -32,13 +32,23 @@ type ReconcileInput struct {
 }
 
 // StubInventory is the stub/seam census read from the generated tree.
+//
+// Synthesized counts stubs whose fnstubs.go body is an LLM-synthesized
+// implementation. Declined counts planned stubs that did not synthesize
+// (typed explicit-failure seams, legacy panics, or missing bodies) — typed
+// seams are never classified as synthesized. Typed is the subset emitted as
+// typed explicit-failure seams (the default stub form); Panic is the legacy
+// panic subset. TPCallTyped counts separate tpcall placeholder seams.
 type StubInventory struct {
 	Planned     int      `json:"planned"`
 	Synthesized int      `json:"synthesized"`
 	Declined    int      `json:"declined"`
 	Panic       int      `json:"panic"`
 	Typed       int      `json:"typed"`
+	TPCallTyped int      `json:"tpcall_typed,omitempty"`
 	PanicNames  []string `json:"panic_names,omitempty"`
+	TypedNames  []string `json:"typed_names,omitempty"`
+	TPCallNames []string `json:"tpcall_names,omitempty"`
 }
 
 // CompileStatus is the reconciliation's compile/typecheck summary.
@@ -105,16 +115,23 @@ func Reconcile(in ReconcileInput) (*ReconcileReport, error) {
 	}
 	serviceRoot := resolveServiceRoot(in.Tree, rep.Service, mapping)
 
-	ctrlMethods, placeholderMethods := parseServiceMethods(filepath.Join(serviceRoot, "controller"))
-	rep.EmittedControllers = sortedSet(ctrlMethods)
-	rep.PlaceholderMethods = sortedSet(placeholderMethods)
-	helperFileMethods := parseFileMethodNames(filepath.Join(serviceRoot, "controller", "fns.go"))
-	rep.EmittedHelpers = sortedSet(helperFileMethods)
-	dbMethods, _ := parseServiceMethods(filepath.Join(serviceRoot, "db"))
-	rep.EmittedDBMethods = sortedSet(dbMethods)
-	// Handler methods are also read from the handler package.
-	handlerMethods := parsePackageMethodNames(filepath.Join(serviceRoot, "handler"))
-	rep.EmittedHandlerMethods = sortedSet(handlerMethods)
+	var ctrlMethods, dbMethods, helperFileMethods, handlerMethods map[string]bool
+	var placeholderMethods map[string]bool
+	if serviceRoot != "" {
+		ctrlMethods, placeholderMethods = parseServiceMethods(filepath.Join(serviceRoot, "controller"))
+		rep.EmittedControllers = sortedSet(ctrlMethods)
+		rep.PlaceholderMethods = sortedSet(placeholderMethods)
+		helperFileMethods = parseFileMethodNames(filepath.Join(serviceRoot, "controller", "fns.go"))
+		rep.EmittedHelpers = sortedSet(helperFileMethods)
+		dbMethods, _ = parseServiceMethods(filepath.Join(serviceRoot, "db"))
+		rep.EmittedDBMethods = sortedSet(dbMethods)
+		// Handler methods are also read from the handler package.
+		handlerMethods = parsePackageMethodNames(filepath.Join(serviceRoot, "handler"))
+		rep.EmittedHandlerMethods = sortedSet(handlerMethods)
+	} else {
+		ctrlMethods, dbMethods, helperFileMethods, handlerMethods = map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+		placeholderMethods = map[string]bool{}
+	}
 
 	// Planned sets from the plan (or ledger entries when no plan was given).
 	if in.Plan != nil {
@@ -168,32 +185,35 @@ func Reconcile(in ReconcileInput) (*ReconcileReport, error) {
 	rep.MissingHandlerMethods = missingFrom(rep.PlannedHandlerMethods, handlerMethods)
 
 	// Interface satisfaction: every method declared in controller/db/handler
-	// interface.go needs an implementation in the same package.
-	if ctrlDir := filepath.Join(serviceRoot, "controller"); dirExists(ctrlDir) {
+	// interface.go needs an implementation in the same package (mock files
+	// and mock receiver types are excluded from the method sets above).
+	if ctrlDir := filepath.Join(serviceRoot, "controller"); serviceRoot != "" && dirExists(ctrlDir) {
 		for _, m := range interfaceMethods(filepath.Join(ctrlDir, "interface.go")) {
 			if !ctrlMethods[m] {
 				rep.InterfaceMissing = append(rep.InterfaceMissing, "controller."+m)
 			}
 		}
 	}
-	if dbDir := filepath.Join(serviceRoot, "db"); dirExists(dbDir) {
-		for _, m := range interfaceMethods(filepath.Join(dbDir, "interface.go")) {
-			if !dbMethods[m] {
-				rep.InterfaceMissing = append(rep.InterfaceMissing, "db."+m)
+	if serviceRoot != "" {
+		if dbDir := filepath.Join(serviceRoot, "db"); dirExists(dbDir) {
+			for _, m := range interfaceMethods(filepath.Join(dbDir, "interface.go")) {
+				if !dbMethods[m] {
+					rep.InterfaceMissing = append(rep.InterfaceMissing, "db."+m)
+				}
 			}
 		}
-	}
-	if hDir := filepath.Join(serviceRoot, "handler"); dirExists(hDir) {
-		for _, m := range interfaceMethods(filepath.Join(hDir, "interface.go")) {
-			if !handlerMethods[m] {
-				rep.InterfaceMissing = append(rep.InterfaceMissing, "handler."+m)
+		if hDir := filepath.Join(serviceRoot, "handler"); dirExists(hDir) {
+			for _, m := range interfaceMethods(filepath.Join(hDir, "interface.go")) {
+				if !handlerMethods[m] {
+					rep.InterfaceMissing = append(rep.InterfaceMissing, "handler."+m)
+				}
 			}
 		}
 	}
 	sort.Strings(rep.InterfaceMissing)
 
 	// Missing expected files inferred from the plan's unit target paths.
-	if in.Plan != nil {
+	if in.Plan != nil && serviceRoot != "" {
 		seenMissing := map[string]bool{}
 		for _, u := range in.Plan.Units {
 			switch u.Kind {
@@ -217,11 +237,12 @@ func Reconcile(in ReconcileInput) (*ReconcileReport, error) {
 				continue
 			}
 			rep.LedgerStates[id] = string(e.Status)
+			if e.Status == ledger.StatusPlaceholder || e.Placeholder {
+				rep.PlaceholderUnits = append(rep.PlaceholderUnits, e.Name)
+			}
 			switch e.Status {
 			case ledger.StatusFailed:
 				rep.FailedUnits = append(rep.FailedUnits, e.Name)
-			case ledger.StatusPlaceholder:
-				rep.PlaceholderUnits = append(rep.PlaceholderUnits, e.Name)
 			case ledger.StatusSkipped:
 				rep.SkippedUnits = append(rep.SkippedUnits, e.Name)
 			case ledger.StatusDeviated:
@@ -256,7 +277,11 @@ func Reconcile(in ReconcileInput) (*ReconcileReport, error) {
 	sort.Strings(rep.MissingUnits)
 
 	// Stub/seam inventory from the generated controller tree.
-	rep.Stubs = stubInventory(serviceRoot, in.Plan)
+	if serviceRoot != "" {
+		rep.Stubs = stubInventory(serviceRoot, in.Plan)
+	} else {
+		rep.Stubs = stubInventory("", in.Plan)
+	}
 
 	// Orphan queries: IR/mapping queries with no plan unit and no explicit
 	// skip record.
@@ -324,10 +349,14 @@ func (r *ReconcileReport) Findings(waive []string) []string {
 	for _, u := range r.MissingUnits {
 		add("missing-unit", u)
 	}
+	for _, u := range r.FailedUnits {
+		add("failed-unit", u)
+	}
+	for _, u := range r.PlaceholderUnits {
+		add("placeholder-unit", u)
+	}
 	for _, m := range r.PlaceholderMethods {
-		// Placeholders are useful status, not strict failures (deterministic
-		// gate-fail placeholders are upgradeable and honest).
-		_ = m
+		add("placeholder-method", m)
 	}
 	if r.Stubs != nil {
 		for _, n := range r.Stubs.PanicNames {
@@ -416,9 +445,47 @@ func dirExists(p string) bool {
 	return err == nil && fi.IsDir()
 }
 
-// parseServiceMethods parses every non-test .go file in dir and returns
-// method names -> declared, plus placeholder method names (methods carrying a
-// deterministic gate-fail / LLM-rejected placeholder marker).
+// isMockFileName reports whether name is a generated mock file (mock_*.go /
+// *_mock.go) excluded from method/interface reconciliation.
+func isMockFileName(name string) bool {
+	base := strings.ToLower(filepath.Base(name))
+	return strings.HasPrefix(base, "mock_") || strings.HasSuffix(base, "_mock.go")
+}
+
+// isMockSource reports whether source carries a generated-mock marker.
+func isMockSource(src []byte) bool {
+	return strings.Contains(string(src), "Code generated by MockGen") ||
+		strings.Contains(string(src), "Source: mockgen")
+}
+
+// mockReceiver reports whether a method receiver's base type name is a mock
+// type (MockSvcStore, MockSvcController, ...).
+func mockReceiver(recv *ast.FieldList) bool {
+	if recv == nil || len(recv.List) == 0 {
+		return false
+	}
+	typ := recv.List[0].Type
+	for {
+		switch t := typ.(type) {
+		case *ast.StarExpr:
+			typ = t.X
+		case *ast.IndexExpr:
+			typ = t.X
+		case *ast.IndexListExpr:
+			typ = t.X
+		case *ast.Ident:
+			return strings.HasPrefix(t.Name, "Mock")
+		default:
+			return false
+		}
+	}
+}
+
+// parseServiceMethods parses every non-test, non-mock .go file in dir and
+// returns method names -> declared, plus placeholder method names (methods
+// carrying a deterministic gate-fail / LLM-rejected placeholder marker).
+// Mock files and mock receiver types are excluded so a generated mock cannot
+// mask a missing controller/store method.
 func parseServiceMethods(dir string) (methods map[string]bool, placeholders map[string]bool) {
 	set := map[string]bool{}
 	ph := map[string]bool{}
@@ -430,9 +497,12 @@ func parseServiceMethods(dir string) (methods map[string]bool, placeholders map[
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
 			continue
 		}
+		if isMockFileName(e.Name()) {
+			continue
+		}
 		p := filepath.Join(dir, e.Name())
 		src, rerr := os.ReadFile(p)
-		if rerr != nil {
+		if rerr != nil || isMockSource(src) {
 			continue
 		}
 		fs := token.NewFileSet()
@@ -442,14 +512,18 @@ func parseServiceMethods(dir string) (methods map[string]bool, placeholders map[
 		}
 		for _, d := range f.Decls {
 			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Recv == nil {
+			if !ok || fd.Recv == nil || mockReceiver(fd.Recv) {
 				continue
 			}
 			set[fd.Name.Name] = true
+			doc := ""
+			if fd.Doc != nil {
+				doc = fd.Doc.Text()
+			}
 			start := fs.Position(fd.Pos()).Offset
 			end := fs.Position(fd.End()).Offset
 			if start >= 0 && end <= len(src) && start < end {
-				body := string(src[start:end])
+				body := doc + "\n" + string(src[start:end])
 				if strings.Contains(body, "tuxconv:REJECTED") ||
 					strings.Contains(body, "deterministic body failed its gates") ||
 					strings.Contains(body, "R-DET-GATE-FAILED") ||
@@ -464,6 +538,9 @@ func parseServiceMethods(dir string) (methods map[string]bool, placeholders map[
 
 func parseFileMethodNames(path string) map[string]bool {
 	out := map[string]bool{}
+	if isMockFileName(path) {
+		return out
+	}
 	fs := token.NewFileSet()
 	f, err := parser.ParseFile(fs, path, nil, parser.SkipObjectResolution)
 	if err != nil || f == nil {
@@ -471,7 +548,7 @@ func parseFileMethodNames(path string) map[string]bool {
 	}
 	for _, d := range f.Decls {
 		fd, ok := d.(*ast.FuncDecl)
-		if !ok || fd.Recv == nil {
+		if !ok || fd.Recv == nil || mockReceiver(fd.Recv) {
 			continue
 		}
 		out[fd.Name.Name] = true
@@ -481,6 +558,9 @@ func parseFileMethodNames(path string) map[string]bool {
 
 func parsePackageMethodNames(dir string) map[string]bool {
 	out := map[string]bool{}
+	if dir == "" {
+		return out
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return out
@@ -489,14 +569,22 @@ func parsePackageMethodNames(dir string) map[string]bool {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
 			continue
 		}
+		if isMockFileName(e.Name()) {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		src, rerr := os.ReadFile(p)
+		if rerr != nil || isMockSource(src) {
+			continue
+		}
 		fs := token.NewFileSet()
-		f, err := parser.ParseFile(fs, filepath.Join(dir, e.Name()), nil, parser.SkipObjectResolution)
+		f, err := parser.ParseFile(fs, p, nil, parser.SkipObjectResolution)
 		if err != nil || f == nil {
 			continue
 		}
 		for _, d := range f.Decls {
 			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Recv == nil {
+			if !ok || fd.Recv == nil || mockReceiver(fd.Recv) {
 				continue
 			}
 			out[fd.Name.Name] = true
@@ -568,33 +656,42 @@ func targetRel(p *plan.Plan, targetPath string) string {
 	return rel
 }
 
-// stubInventory parses controller/fnstubs.go (panicking vs synthesized stubs)
-// and controller/tpcall_placeholders.go (typed seam placeholders).
+// stubInventory parses controller/fnstubs.go (synthesized vs typed
+// explicit-failure vs panicking seams) and controller/tpcall_placeholders.go
+// (separate typed tpcall seams). Typed explicit-failure seams carry
+// "tuxconv-generated typed seam" / "TODO: implement" markers and are never
+// classified as synthesized.
 func stubInventory(serviceRoot string, p *plan.Plan) *StubInventory {
 	inv := &StubInventory{}
 	if p != nil {
 		inv.Planned = len(p.Stubs)
 	}
-	ctrlDir := filepath.Join(serviceRoot, "controller")
-	entries, err := os.ReadDir(ctrlDir)
-	if err == nil {
+	var entries []os.DirEntry
+	var err error
+	if serviceRoot != "" {
+		entries, err = os.ReadDir(filepath.Join(serviceRoot, "controller"))
+	}
+	if serviceRoot != "" && err == nil {
 		for _, e := range entries {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
 				continue
 			}
-			pth := filepath.Join(ctrlDir, e.Name())
-			src, rerr := os.ReadFile(pth)
-			if rerr != nil {
+			if isMockFileName(e.Name()) {
 				continue
 			}
-			fs := token.NewFileSet()
-			f, perr := parser.ParseFile(fs, pth, src, parser.SkipObjectResolution)
-			if perr != nil || f == nil {
+			pth := filepath.Join(serviceRoot, "controller", e.Name())
+			src, rerr := os.ReadFile(pth)
+			if rerr != nil || isMockSource(src) {
 				continue
 			}
 			isStubFile := e.Name() == "fnstubs.go"
 			isTPFile := strings.HasSuffix(e.Name(), "tpcall_placeholders.go")
 			if !isStubFile && !isTPFile {
+				continue
+			}
+			fs := token.NewFileSet()
+			f, perr := parser.ParseFile(fs, pth, src, parser.ParseComments|parser.SkipObjectResolution)
+			if perr != nil || f == nil {
 				continue
 			}
 			for _, d := range f.Decls {
@@ -603,8 +700,13 @@ func stubInventory(serviceRoot string, p *plan.Plan) *StubInventory {
 					continue
 				}
 				if isTPFile {
-					inv.Typed++
+					inv.TPCallTyped++
+					inv.TPCallNames = append(inv.TPCallNames, fd.Name.Name)
 					continue
+				}
+				doc := ""
+				if fd.Doc != nil {
+					doc = fd.Doc.Text()
 				}
 				body := ""
 				if fd.Body != nil && fd.Body.Pos().IsValid() {
@@ -614,29 +716,58 @@ func stubInventory(serviceRoot string, p *plan.Plan) *StubInventory {
 						body = string(src[start:end])
 					}
 				}
-				if strings.Contains(body, "panic(") {
+				switch {
+				case strings.Contains(body, "panic("):
 					inv.Panic++
 					inv.PanicNames = append(inv.PanicNames, fd.Name.Name)
-				} else {
+				case isTypedSeam(doc, body):
+					inv.Typed++
+					inv.TypedNames = append(inv.TypedNames, fd.Name.Name)
+				default:
 					inv.Synthesized++
 				}
 			}
 		}
 	}
 	sort.Strings(inv.PanicNames)
-	if inv.Declined == 0 {
-		if inv.Planned > 0 {
-			if n := inv.Planned - inv.Synthesized; n > 0 {
-				inv.Declined = n
-			}
-		} else if inv.Panic > 0 {
-			inv.Declined = inv.Panic
-		}
-	}
+	sort.Strings(inv.TypedNames)
+	sort.Strings(inv.TPCallNames)
 	if inv.Synthesized > inv.Planned && inv.Planned > 0 {
 		inv.Synthesized = inv.Planned
 	}
+	if inv.Planned > 0 {
+		if n := inv.Planned - inv.Synthesized; n > 0 {
+			inv.Declined = n
+		}
+	} else if inv.Panic > 0 {
+		inv.Declined = inv.Panic
+	}
 	return inv
+}
+
+// isTypedSeam reports whether a fnstubs.go declaration is a typed
+// explicit-failure seam rather than a synthesized implementation. It keys on
+// the template's seam comments/signature marker and the explicit failure
+// return shape, so a typed seam is never mistaken for synthesized output.
+func isTypedSeam(doc, body string) bool {
+	if strings.Contains(doc, "tuxconv-synthesized helper") {
+		return false
+	}
+	if strings.Contains(doc, "tuxconv-generated typed seam") ||
+		strings.Contains(doc, "typed explicit-failure seam") ||
+		strings.Contains(doc, "TODO: implement") {
+		return true
+	}
+	trimmed := strings.TrimSpace(body)
+	trimmed = strings.TrimPrefix(trimmed, "{")
+	trimmed = strings.TrimSuffix(trimmed, "}")
+	trimmed = strings.TrimSpace(trimmed)
+	switch trimmed {
+	case "return -1", "return nil", `return ""`, "return false",
+		"return nil, nil", "return nil, -1":
+		return true
+	}
+	return false
 }
 
 func orphanQueries(p *plan.Plan, m *plan.Mapping, queries []string) []string {
