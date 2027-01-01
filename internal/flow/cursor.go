@@ -200,9 +200,12 @@ func branchGuardText(n *Node) string {
 // cursorOpenCloseLines resolves the OPEN/CLOSE line pair for a flattened
 // cursor unit from scanner facts, falling back to the unit's own span.
 func cursorOpenCloseLines(tree *Tree, q *ir.Query) (int, int) {
+	if q == nil {
+		return 0, 0
+	}
 	open := q.StartLine
 	closeLine := q.EndLine
-	if tree == nil || tree.facts == nil || q == nil {
+	if tree == nil || tree.facts == nil {
 		return open, closeLine
 	}
 	windowEnd := q.CursorWindowEnd

@@ -195,6 +195,17 @@ func TestScenarioSourceSharedCursorPlumbingResolution(t *testing.T) {
 	}
 }
 
+func TestCursorOpenCloseLinesNilQuery(t *testing.T) {
+	if open, closeLine := cursorOpenCloseLines(nil, nil); open != 0 || closeLine != 0 {
+		t.Fatalf("nil query returned (%d,%d), want (0,0)", open, closeLine)
+	}
+	f, tree, _ := syntheticCursorFlow(t)
+	_ = f
+	if open, closeLine := cursorOpenCloseLines(tree, nil); open != 0 || closeLine != 0 {
+		t.Fatalf("nil query with tree returned (%d,%d), want (0,0)", open, closeLine)
+	}
+}
+
 func TestCursorVariantsMetadata(t *testing.T) {
 	f, tree, sc := syntheticCursorFlow(t)
 	vars := CursorVariants(sc, tree, f)

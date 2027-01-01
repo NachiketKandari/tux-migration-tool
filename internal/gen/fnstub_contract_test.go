@@ -1,6 +1,8 @@
 package gen
 
 import (
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -140,5 +142,88 @@ func TestControllerContractFactsAndPromptContextStructured(t *testing.T) {
 		if !strings.Contains(ctx, want) {
 			t.Errorf("prompt context missing %q:\n%s", want, ctx)
 		}
+	}
+}
+
+func TestFnStubFileDerivesImportsAndStubStructModels(t *testing.T) {
+	src := "struct st_row {\n\tchar *c_name;\n\tint i_count;\n};\n"
+	f := &ir.File{Path: "sample.pc", Entry: "HANDLE"}
+	p := &plan.Plan{
+		Service: "sample",
+		Mapping: &plan.Mapping{Service: "sample", Module: "app/sample"},
+		Stubs: []plan.Stub{{
+			Fn: "fn_use", GoName: "fnUse", Reason: "defining file not provided",
+			Params: []plan.FnParam{{Name: "r", Type: "*models.StRow"}},
+			Return: "*models.StRow", Signature: "func fnUse(r *models.StRow) *models.StRow",
+			Typed: true, Kind: plan.StubKindPure,
+		}},
+	}
+	svc, err := NewService(Options{Plan: p, Main: f, Source: src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := svc.FnStubFileWithSynth(p, map[string]string{
+		"fn_use": "func fnUse(r *models.StRow) *models.StRow {\n\tif r != nil && strings.TrimSpace(time.Now().String()) != \"\" {\n\t\treturn r\n\t}\n\treturn nil\n}",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"strings"`, `"time"`, `"app/sample/models"`, "func fnUse(r *models.StRow) *models.StRow"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("fnstubs.go missing %q:\n%s", want, out)
+		}
+	}
+	if _, err := parseMethodFileForTest(out); err != nil {
+		t.Errorf("fnstubs.go does not parse: %v\n%s", err, out)
+	}
+	model, err := svc.ModelFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"type StRow struct", "CName", "ICount"} {
+		if !strings.Contains(model, want) {
+			t.Errorf("models missing struct-return stub model %q:\n%s", want, model)
+		}
+	}
+}
+
+func parseMethodFileForTest(src string) (interface{}, error) {
+	_, err := parser.ParseFile(token.NewFileSet(), "fnstubs.go", src, 0)
+	return nil, err
+}
+
+func TestContractFactsTxReadsUseSpanResolution(t *testing.T) {
+	m := &plan.Mapping{Service: "txspan", Module: "app/txspan",
+		Endpoints: []plan.Endpoint{{Condition: 1, Name: "TxSpanA", Route: "/txspan/a"}}}
+	svc, p := synDetService(t, synTxSpanSrc, m)
+	methods := []string{}
+	for _, u := range p.Units {
+		if u.Kind == plan.KindDBMethod {
+			methods = append(methods, u.Name)
+		}
+	}
+	facts, err := svc.ControllerContractFacts("TxSpanA", p, methods, PromptFactOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(facts.TxFacts, "\n")
+	if !strings.Contains(joined, "requires tx *sqlx.Tx") {
+		t.Errorf("tx facts missing span-resolved tx requirement: %v", facts.TxFacts)
+	}
+	foundRead := false
+	for _, u := range p.Units {
+		if u.Kind != plan.KindDBMethod {
+			continue
+		}
+		q := svc.Query(u.QueryIDs[0])
+		if q == nil || !strings.Contains(q.SQL, "T_B") {
+			continue
+		}
+		if strings.Contains(joined, u.Name+" requires tx") {
+			foundRead = true
+		}
+	}
+	if !foundRead {
+		t.Errorf("in-span read tx fact missing: %v", facts.TxFacts)
 	}
 }

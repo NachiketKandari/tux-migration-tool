@@ -97,7 +97,7 @@ func writePromptFacts(sb *strings.Builder, w factsWording, scen *scenPrompt, inc
 		sb.WriteString("\n")
 	}
 	if len(errCodes) > 0 {
-		sb.WriteString("Legacy error codes — EVERY listed code must appear somewhere in the body (in returned errors.New text on its failure path, or as a comment naming the legacy code when that path is simplified): " +
+		sb.WriteString("Legacy error codes — EVERY listed code must appear on its failure path in returned errors.New/fmt.Errorf text or an error field assignment (never only in a comment): " +
 			strings.Join(errCodes, ", ") + "\n\n")
 	}
 	if len(helpers) > 0 {

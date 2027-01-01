@@ -2,6 +2,7 @@ package gen
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 
 	"tux-migration-tool/internal/common"
@@ -24,21 +25,39 @@ func (s *Service) helperStructModels(p *plan.Plan, have map[string]bool) []templ
 	if len(defs) == 0 {
 		return nil
 	}
-	var out []templates.StructSpec
-	for _, h := range p.FnHelpers {
-		ret := strings.TrimSpace(h.Return)
-		ret = strings.TrimSpace(strings.TrimLeft(ret, "*[]"))
-		if !strings.HasPrefix(ret, "models.") {
-			continue
+	var want []string
+	addType := func(typ string) {
+		name := modelTypeName(typ)
+		if name != "" {
+			want = append(want, name)
 		}
-		name := strings.TrimPrefix(ret, "models.")
+	}
+	for _, h := range p.FnHelpers {
+		addType(h.Return)
+		for _, pp := range h.Params {
+			addType(pp.Type)
+		}
+	}
+	for _, st := range p.Stubs {
+		addType(st.Return)
+		for _, pp := range st.Params {
+			addType(pp.Type)
+		}
+	}
+	var out []templates.StructSpec
+	for _, name := range want {
 		if name == "" || have[name] {
 			continue
 		}
 		var fieldsSrc string
-		for tag, body := range defs {
+		tags := make([]string, 0, len(defs))
+		for tag := range defs {
+			tags = append(tags, tag)
+		}
+		sort.Strings(tags)
+		for _, tag := range tags {
 			if common.CamelGo(tag) == name {
-				fieldsSrc = body
+				fieldsSrc = defs[tag]
 				break
 			}
 		}
@@ -72,6 +91,36 @@ func (s *Service) helperStructModels(p *plan.Plan, have map[string]bool) []templ
 		}
 	}
 	return out
+}
+
+// modelTypeName extracts the models.<Name> identifier from a Go type spelling
+// (stripping pointers/slices), "" for non-model types.
+func modelTypeName(typ string) string {
+	t := strings.TrimSpace(typ)
+	for {
+		switch {
+		case strings.HasPrefix(t, "*"):
+			t = strings.TrimSpace(t[1:])
+		case strings.HasPrefix(t, "[]"):
+			t = strings.TrimSpace(t[2:])
+		default:
+			goto done
+		}
+	}
+done:
+	if !strings.HasPrefix(t, "models.") {
+		return ""
+	}
+	name := strings.TrimPrefix(t, "models.")
+	if name == "" || !isAliasIdentStart(name[0]) {
+		return ""
+	}
+	for i := 1; i < len(name); i++ {
+		if !isAliasIdentByte(name[i]) {
+			return ""
+		}
+	}
+	return name
 }
 
 func stripCComments(s string) string {
@@ -119,22 +168,24 @@ func parseCStructField(stmt string) (typ, name string, ok bool) {
 		}
 		break
 	}
-	i := len(stmt)
-	for i > 0 && (stmt[i-1] == '_' || stmt[i-1] == ' ' || stmt[i-1] == '\t' || stmt[i-1] == '*' ||
-		(stmt[i-1] >= 'a' && stmt[i-1] <= 'z') || (stmt[i-1] >= 'A' && stmt[i-1] <= 'Z') || (stmt[i-1] >= '0' && stmt[i-1] <= '9')) {
-		i--
+	// The field name is the trailing C identifier; anything before it
+	// (including pointer '*' markers) is the type.
+	end := len(stmt)
+	for end > 0 && !isAliasIdentByte(stmt[end-1]) {
+		end--
 	}
-	tail := strings.TrimSpace(stmt[i:])
-	if tail == "" {
+	start := end
+	for start > 0 && isAliasIdentByte(stmt[start-1]) {
+		start--
+	}
+	if start == end {
 		return "", "", false
 	}
-	// Last identifier is the field name; anything before it is the type.
-	k := strings.LastIndexAny(tail, " \t")
-	if k < 0 {
+	name = stmt[start:end]
+	if strings.TrimSpace(stmt[end:]) != "" {
 		return "", "", false
 	}
-	name = strings.TrimSpace(tail[k+1:])
-	typ = strings.TrimSpace(tail[:k] + stmt[:i])
+	typ = strings.TrimSpace(stmt[:start])
 	if name == "" || typ == "" {
 		return "", "", false
 	}

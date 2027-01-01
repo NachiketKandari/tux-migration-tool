@@ -304,7 +304,7 @@ func isErrBuffer(expr string) bool { return errBufferNames[expr] }
 // undefined C names).
 var sessionArgNames = map[string]bool{
 	"c_ServiceName": true, "c_errmsg": true, "c_err_msg": true,
-	"errmsg": true, "err_msg": true, "c_user_id": true, "c_userid": true,
+	"errmsg": true, "err_msg": true,
 	"li_session_id": true, "l_sssn_id": true, "DEF_USR": true, "DEF_SSSN": true,
 }
 

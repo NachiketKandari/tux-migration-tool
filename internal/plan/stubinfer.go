@@ -43,8 +43,9 @@ func InferStub(st *Stub, src string, main *ir.File, callsites []int) {
 	if !fromProto {
 		params = inferStubParamsFromCalls(lines, callsites, st.Fn, hostIdx)
 		ret = "int"
-	} else {
-		params = dropStubSessionParams(params)
+		if raw := strings.TrimSpace(protoReturnRaw(src, lines, st.Fn)); raw != "" && strings.Contains(raw, "void") {
+			ret = ""
+		}
 	}
 	if fromProto && ret == "" && !strings.Contains(protoReturnRaw(src, lines, st.Fn), "void") {
 		// A prototype whose return failed to map keeps the legacy status
@@ -156,9 +157,15 @@ func parseProtoParams(content string) ([]FnParam, bool) {
 				name, typ = "p"+itoa(origIdx), gt
 			}
 		}
-		if typ == "" || helperDropParams[name] {
+		if helperDropParams[name] {
 			origIdx++
 			continue
+		}
+		if typ == "" {
+			// A parameter type we cannot map makes the whole prototype
+			// unreadable: falling back to call-site inference is safer than
+			// silently dropping the parameter and returning a wrong arity.
+			return nil, false
 		}
 		if arrayDims > 0 && typ != "string" {
 			typ = strings.Repeat("[]", arrayDims) + typ
@@ -246,19 +253,8 @@ func inferStubParamsFromCalls(lines []string, callsites []int, fn string, hostId
 // rewritten call site and the seam agree on arity.
 var stubDropArgs = map[string]bool{
 	"c_ServiceName": true, "c_errmsg": true, "c_err_msg": true,
-	"errmsg": true, "err_msg": true, "c_user_id": true, "c_userid": true,
+	"errmsg": true, "err_msg": true,
 	"li_session_id": true, "l_sssn_id": true, "DEF_USR": true, "DEF_SSSN": true,
-}
-
-func dropStubSessionParams(params []FnParam) []FnParam {
-	out := params[:0]
-	for _, p := range params {
-		if stubDropArgs[p.Name] {
-			continue
-		}
-		out = append(out, p)
-	}
-	return out
 }
 
 // planNormalizeArg mirrors convert.normalizeSeamTarget for the session-arg

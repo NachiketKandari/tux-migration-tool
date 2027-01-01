@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -47,16 +48,22 @@ func bodyCompileErrs(ctx context.Context, opts Options, svc *gen.Service, method
 	if err != nil || res.Degraded || res.OK {
 		return nil
 	}
-	pending := map[string]bool{}
+	pendingMethods := map[string]bool{}
+	pendingFuncs := map[string]bool{}
 	if opts.Plan != nil {
 		for _, h := range opts.Plan.FnHelpers {
 			if h.GoName != "" {
-				pending[h.GoName] = true
+				pendingMethods[h.GoName] = true
+			}
+		}
+		for _, st := range opts.Plan.Stubs {
+			if st.GoName != "" {
+				pendingFuncs[st.GoName] = true
 			}
 		}
 		for _, u := range opts.Plan.Units {
 			if u.Kind == plan.KindTPCall && u.Name != "" {
-				pending[u.Name] = true
+				pendingFuncs[u.Name] = true
 			}
 		}
 	}
@@ -64,17 +71,8 @@ func bodyCompileErrs(ctx context.Context, opts Options, svc *gen.Service, method
 	for _, e := range res.Errors {
 		msg := strings.TrimSpace(e)
 		// A candidate may call planned helper methods / tpcall seams that are
-		// emitted later in the same run; those are not candidate defects.
-		skip := false
-		for name := range pending {
-			if strings.Contains(msg, "undefined: "+name) ||
-				strings.Contains(msg, "has no field or method "+name) ||
-				strings.Contains(msg, "."+name+" undefined") {
-				skip = true
-				break
-			}
-		}
-		if skip {
+		// emitted later in the same run; suppress only that exact seam miss.
+		if pendingCompileErr(msg, pendingMethods, pendingFuncs) {
 			continue
 		}
 		// Keep notes bounded and stable; go build errors already name the
@@ -86,6 +84,33 @@ func bodyCompileErrs(ctx context.Context, opts Options, svc *gen.Service, method
 	}
 	_ = helper
 	return notes
+}
+
+// pendingCompileErr reports whether msg is specifically the missing pending
+// helper method on the generated controller receiver or the missing pending
+// package-level seam function. Broad substring matching is deliberately
+// avoided so a wrong-field/type error whose text happens to contain a pending
+// name is not hidden.
+func pendingCompileErr(msg string, pendingMethods, pendingFuncs map[string]bool) bool {
+	for name := range pendingFuncs {
+		re := regexp.MustCompile(`\bundefined: ` + regexp.QuoteMeta(name) + `\b`)
+		if re.MatchString(msg) {
+			return true
+		}
+	}
+	for name := range pendingMethods {
+		// Go reports a missing method on the controller receiver as:
+		//   c.Helper undefined (type *svcController has no field or method Helper)
+		re := regexp.MustCompile(`type \*[A-Za-z0-9_.]*Controller has no field or method ` + regexp.QuoteMeta(name) + `\b`)
+		if re.MatchString(msg) {
+			return true
+		}
+		re2 := regexp.MustCompile(`\bundefined \(type \*[A-Za-z0-9_.]*Controller has no field or method ` + regexp.QuoteMeta(name) + `\)`)
+		if re2.MatchString(msg) {
+			return true
+		}
+	}
+	return false
 }
 
 // candidateFileSource wraps a rendered method (controller or complete helper

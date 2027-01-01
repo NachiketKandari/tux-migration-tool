@@ -175,8 +175,8 @@ func BuildFnLib(opts Options) (*Plan, error) {
 			}
 		}
 		goName := common.Export(common.CamelGo(name))
-		params, paramIdx, ret, _ := helperSignatureDetailed(defs[name], opts.Source)
-		p.FnHelpers = append(p.FnHelpers, FnHelper{Name: name, GoName: goName, StartLine: start, EndLine: end, Params: params, ParamIndexes: paramIdx, Return: ret})
+		params, paramIdx, ret, sigOK := helperSignatureDetailed(defs[name], opts.Source)
+		p.FnHelpers = append(p.FnHelpers, FnHelper{Name: name, GoName: goName, StartLine: start, EndLine: end, Params: params, ParamIndexes: paramIdx, Return: ret, Fixed: sigOK})
 		deps := []string{}
 		if ifaceID != "" {
 			deps = []string{ifaceID}
