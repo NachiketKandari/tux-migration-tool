@@ -30,7 +30,8 @@ type runWiring struct {
 // llmRunConfig is the resolved run-wide LLM wiring: per-seam request options
 // (temperature pointer incl. 0, reasoning/provider/seed/top_p/extra), run
 // token/cost limits, replay store, per-attempt timeout, continuation limit,
-// and bounded worker count. Built once per command from the config.
+// and the resolved model/profile provenance. Built once per command from the
+// config (concurrency.llmWorkers is reserved and validated to 1).
 type llmRunConfig struct {
 	settings  *convert.LLMRunSettings
 	resolved  map[string]config.ResolvedOptions
@@ -62,6 +63,8 @@ func loadLLMRunConfig(cfg *config.Config) (*llmRunConfig, error) {
 	limits := llm.NewRunLimits(lim.MaxRunTokens, lim.MaxRunCostUSD)
 	settings := &convert.LLMRunSettings{
 		Seams:             seams,
+		Model:             m.Model,
+		Profile:           m.Name,
 		ReasoningFallback: lim.ReasoningFallback,
 		AttemptTimeout:    lim.AttemptTimeout,
 		ContinuationLimit: lim.ContinuationLimit,
@@ -85,11 +88,21 @@ func applyNamingLLM(run *llmRunConfig, in *llm.SeamInput) {
 	if run == nil || in == nil {
 		return
 	}
+	if run.settings != nil {
+		in.Model = run.settings.Model
+		in.Profile = run.settings.Profile
+	}
 	if r, ok := run.resolved["naming"]; ok {
 		if r.Temperature != nil {
 			t := *r.Temperature
 			in.TemperaturePtr = &t
 			in.Temperature = t
+		}
+		if r.SeamMaxTokens > 0 {
+			in.MaxTokens = r.SeamMaxTokens
+		}
+		if r.MaxTokens > 0 {
+			in.EndpointMaxTokens = r.MaxTokens
 		}
 		in.Reasoning = r.Reasoning
 		in.Provider = r.Provider

@@ -130,6 +130,22 @@ func runAINames(ctx context.Context, args []string) error {
 		candByKey[c.Key] = c
 	}
 
+	queriesByID := make(map[string]*ir.Query, len(f.Queries))
+	for _, q := range f.Queries {
+		queriesByID[q.ID] = q
+	}
+
+	// Pre-existing colliding row pins (e.g. two differently-shaped queries
+	// pinned to one struct name in an earlier hand/AI edit) would fail the
+	// dry-run render. Drop the later colliding pins deterministically with a
+	// warning instead of making the user strip them manually.
+	var droppedRowIDs []string
+	if stripped, dropped := dropCollidingRowPins(mapping, queriesByID, string(raw), log); len(dropped) > 0 {
+		raw = []byte(stripped)
+		droppedRowIDs = dropped
+		log.Warn("dropped colliding pre-existing row pins", "queries", dropped)
+	}
+
 	// Which blocks still need naming: every mapped endpoint whose name
 	// line is not yet ai-suggested (or all of them under -force).
 	lines := strings.Split(string(raw), "\n")
@@ -154,10 +170,7 @@ func runAINames(ctx context.Context, args []string) error {
 		need[b.refKey()] = true
 	}
 
-	queriesByID := make(map[string]*ir.Query, len(f.Queries))
-	for _, q := range f.Queries {
-		queriesByID[q.ID] = q
-	}
+	universe := ainamesQueryUniverse(mapping, f, tree, scenByKey, src)
 
 	// Existing names/routes occupy the uniqueness space the loader enforces.
 	// Endpoints being named this run drop their old values from the taken
@@ -219,7 +232,7 @@ func runAINames(ctx context.Context, args []string) error {
 		}
 	}
 	var dbTargets []string
-	for id := range mapping.DBMethods {
+	for _, id := range universe {
 		if !forceNames && existingAIDB[id] {
 			continue
 		}
@@ -272,13 +285,12 @@ func runAINames(ctx context.Context, args []string) error {
 		return err
 	}
 
-	universe := ainamesQueryUniverse(mapping, f, tree, scenByKey, src)
 	skippedDB := 0
 	if !forceNames {
 		skippedDB = len(existingAIDB)
 	}
 	skippedExisting := skippedEndpoints + skippedDB
-	if len(suggestions) == 0 {
+	if len(suggestions) == 0 && len(droppedRowIDs) == 0 {
 		finalText := string(raw)
 		covered, total, _ := ainamesCoverage(finalText, universe)
 		log.Info("ai naming pass completed", "mapping", *mappingPath, "named_endpoints", 0,
@@ -412,6 +424,67 @@ func mappingDiff(old, new string) string {
 		sb.WriteString("  (no textual difference — validation failed on the patched content)\n")
 	}
 	return sb.String()
+}
+
+// dropCollidingRowPins deterministically drops pre-existing row pins that
+// claim one struct name for different generator row shapes. The first query
+// in sorted id order keeps the row name; later colliders are cleared in the
+// mapping object and in the yaml text.
+func dropCollidingRowPins(mapping *plan.Mapping, queriesByID map[string]*ir.Query, raw string, log *slog.Logger) (string, []string) {
+	if mapping == nil || len(mapping.DBMethods) == 0 {
+		return raw, nil
+	}
+	ids := make([]string, 0, len(mapping.DBMethods))
+	for id := range mapping.DBMethods {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	shape := map[string]string{}
+	owner := map[string]string{}
+	drop := map[string]bool{}
+	for _, id := range ids {
+		pin := mapping.DBMethods[id]
+		if pin.Row == "" {
+			continue
+		}
+		q := queriesByID[id]
+		if q == nil {
+			continue
+		}
+		fp, err := gen.RowShapeSignatureFor(mapping, id, q)
+		if err != nil {
+			log.Warn("pre-existing row pin dropped — generator row shape unavailable",
+				"row", pin.Row, "query", id, "error", err)
+			drop[id] = true
+			continue
+		}
+		if prev, ok := shape[pin.Row]; ok {
+			if prev != fp {
+				log.Warn("pre-existing row pin collision — dropping row pin",
+					"row", pin.Row, "query", id, "claimed_by", owner[pin.Row])
+				drop[id] = true
+			}
+			continue
+		}
+		shape[pin.Row] = fp
+		owner[pin.Row] = id
+	}
+	if len(drop) == 0 {
+		return raw, nil
+	}
+	for id := range drop {
+		pin := mapping.DBMethods[id]
+		pin.Row = ""
+		mapping.DBMethods[id] = pin
+	}
+	lines := strings.Split(raw, "\n")
+	lines = stripRowPinsFromLines(lines, drop)
+	dropped := make([]string, 0, len(drop))
+	for id := range drop {
+		dropped = append(dropped, id)
+	}
+	sort.Strings(dropped)
+	return strings.Join(lines, "\n"), dropped
 }
 
 // validateAINameSuggestions validates identifiers, non-empty endpoint names

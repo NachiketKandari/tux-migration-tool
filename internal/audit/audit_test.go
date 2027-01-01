@@ -73,8 +73,11 @@ func TestRunStatsAccountsReasoningCostProviderAndReplay(t *testing.T) {
 	exchanges := []Exchange{
 		{Kind: "controller", Name: "A", Attempt: 0, Outcome: "failed", Origin: "live", Provider: "prov-1",
 			PromptTokens: 4, CompletionTokens: 6, TotalTokens: 10, ReasoningTokens: 5, CostUSD: 0.10, Errors: []string{"bad"}},
+		// The accepted exchange carries base+continuation usage aggregated
+		// (9/15/24, reasoning 10, cost .23); the continuation artifact below
+		// repeats the per-call numbers and must NOT be summed again.
 		{Kind: "controller", Name: "A", Attempt: 1, Outcome: "ok", Origin: "live", Provider: "prov-1",
-			PromptTokens: 8, CompletionTokens: 12, TotalTokens: 20, ReasoningTokens: 7, CostUSD: 0.20},
+			PromptTokens: 9, CompletionTokens: 15, TotalTokens: 24, ReasoningTokens: 10, CostUSD: 0.23},
 		{Kind: "controller", Name: "B", Attempt: 0, Outcome: "ok", Origin: "replay", Provider: "prov-2",
 			PromptTokens: 2, CompletionTokens: 3, TotalTokens: 5, ReasoningTokens: 2, CostUSD: 0.05},
 		{Kind: "controller", Name: "A", Attempt: 1, Outcome: "ok", Origin: "live", Provider: "prov-1",

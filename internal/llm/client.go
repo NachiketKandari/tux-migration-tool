@@ -35,6 +35,7 @@ type Message struct {
 // "inherit endpoint default").
 type ChatRequest struct {
 	Model          string
+	Profile        string // resolved profile name (provenance/replay metadata; not sent)
 	Messages       []Message
 	Temperature    float64
 	TemperatureSet bool
@@ -51,14 +52,17 @@ type ChatRequest struct {
 // Usage is the token accounting for one call. Estimated marks a derived
 // count (chars/4) for endpoints that do not report usage.
 type Usage struct {
-	PromptTokens     int     `json:"prompt_tokens"`
-	CompletionTokens int     `json:"completion_tokens"`
-	TotalTokens      int     `json:"total_tokens"`
-	Estimated        bool    `json:"estimated,omitempty"`
-	ReasoningTokens  int     `json:"reasoning_tokens,omitempty"`
-	CostUSD          float64 `json:"cost_usd,omitempty"`
-	Provider         string  `json:"provider,omitempty"`
-	ServedModel      string  `json:"served_model,omitempty"`
+	PromptTokens        int     `json:"prompt_tokens"`
+	CompletionTokens    int     `json:"completion_tokens"`
+	TotalTokens         int     `json:"total_tokens"`
+	Estimated           bool    `json:"estimated,omitempty"`
+	ReasoningTokens     int     `json:"reasoning_tokens,omitempty"`
+	CostUSD             float64 `json:"cost_usd,omitempty"`
+	CostReported        bool    `json:"cost_reported,omitempty"`
+	Provider            string  `json:"provider,omitempty"`
+	ProviderReported    bool    `json:"provider_reported,omitempty"`
+	ServedModel         string  `json:"served_model,omitempty"`
+	ServedModelReported bool    `json:"served_model_reported,omitempty"`
 }
 
 // Response is the assembled completion.
@@ -69,9 +73,12 @@ type Response struct {
 	FinishReason         string
 	Usage                Usage
 	Provider             string
+	ProviderReported     bool
 	Model                string
+	ModelReported        bool
 	HTTPStatus           int
 	CostUSD              float64
+	CostReported         bool
 	RawResponse          string
 	RawResponseTruncated bool
 	Elapsed              time.Duration
@@ -162,6 +169,11 @@ func New(endpoint Endpoint) Client {
 	return c
 }
 
+// EndpointInfo exposes the resolved endpoint defaults to the seam runner so
+// replay keys/audit provenance can include the effective model, profile,
+// max_tokens and temperature even when callers omit per-request fields.
+func (c *openaiClient) EndpointInfo() Endpoint { return c.endpoint }
+
 type cancelReadCloser struct {
 	io.ReadCloser
 	cancel context.CancelFunc
@@ -216,12 +228,15 @@ func (c *openaiClient) Chat(ctx context.Context, req ChatRequest) (Response, err
 		RawResponseTruncated: rawTrunc,
 		Elapsed:              time.Since(start),
 	}
+	resp.ProviderReported = strings.TrimSpace(wire.Provider) != ""
 	resp.Provider = firstNonEmpty(wire.Provider, c.endpoint.ProfileName)
+	resp.ModelReported = strings.TrimSpace(wire.Model) != ""
 	resp.Model = firstNonEmpty(wire.Model, requestedModel(req, c.endpoint.Model))
-	resp.Usage = usageOf(wire.Usage, len(resp.Content), resp.Provider, resp.Model)
+	resp.Usage = usageOf(wire.Usage, req, resp.Content, resp.Provider, resp.ProviderReported, resp.Model, resp.ModelReported)
 	if resp.Usage.CostUSD > 0 {
 		resp.CostUSD = resp.Usage.CostUSD
 	}
+	resp.CostReported = resp.Usage.CostReported
 	c.logCall(ctx, req, resp)
 	return resp, nil
 }
@@ -278,17 +293,20 @@ func (c *openaiClient) Stream(ctx context.Context, req ChatRequest, onDelta func
 		}
 		if chunk.Provider != "" {
 			resp.Provider = chunk.Provider
+			resp.ProviderReported = true
 		}
 		if chunk.Model != "" {
 			resp.Model = chunk.Model
+			resp.ModelReported = true
 		}
 		if chunk.Usage != nil && (chunk.Usage.PromptTokens+chunk.Usage.CompletionTokens+chunk.Usage.TotalTokens > 0 || chunk.Usage.ReasoningTokens() > 0 || chunk.Usage.Cost() > 0) {
-			u := usageOf(chunk.Usage, len(resp.Content), firstNonEmpty(resp.Provider, c.endpoint.ProfileName), resp.Model)
+			u := usageOf(chunk.Usage, req, resp.Content, firstNonEmpty(resp.Provider, c.endpoint.ProfileName), resp.ProviderReported, resp.Model, resp.ModelReported)
 			u.ReasoningTokens = maxInt(u.ReasoningTokens, chunk.Usage.ReasoningTokens())
 			resp.Usage = u
 			if u.CostUSD > 0 {
 				resp.CostUSD = u.CostUSD
 			}
+			resp.CostReported = u.CostReported
 		}
 		for _, ch := range chunk.Choices {
 			if s, ok := ch.FinishReason.(string); ok && s != "" {
@@ -316,7 +334,7 @@ func (c *openaiClient) Stream(ctx context.Context, req ChatRequest, onDelta func
 		return Response{HTTPStatus: raw.StatusCode, Elapsed: time.Since(start)},
 			fmt.Errorf("llm: stream read: %w", err)
 	}
-	if resp.Usage.TotalTokens == 0 && resp.Usage.PromptTokens == 0 && resp.Usage.CompletionTokens == 0 && resp.Usage.ReasoningTokens == 0 && resp.Usage.CostUSD == 0 {
+	if resp.Usage.TotalTokens == 0 && resp.Usage.PromptTokens == 0 && resp.Usage.CompletionTokens == 0 && resp.Usage.ReasoningTokens == 0 && resp.Usage.CostUSD == 0 && !resp.Usage.CostReported {
 		resp.Usage = estimateUsage(req, resp.Content)
 	}
 	if resp.Provider == "" {
@@ -326,7 +344,9 @@ func (c *openaiClient) Stream(ctx context.Context, req ChatRequest, onDelta func
 		resp.Model = requestedModel(req, c.endpoint.Model)
 	}
 	resp.Usage.Provider = resp.Provider
+	resp.Usage.ProviderReported = resp.ProviderReported
 	resp.Usage.ServedModel = resp.Model
+	resp.Usage.ServedModelReported = resp.ModelReported
 	resp.RawResponse = c.redact(rawBuf.String())
 	resp.Elapsed = time.Since(start)
 	c.logCall(ctx, req, resp)
@@ -436,6 +456,15 @@ func (w *wireUsage) Cost() float64 {
 		return w.TotalCostVal.Value
 	}
 	return 0
+}
+
+// CostReported reports whether the provider included a cost field at all
+// (even an explicit zero), distinguishing reported-zero from absent.
+func (w *wireUsage) CostReported() bool {
+	if w == nil {
+		return false
+	}
+	return w.CostVal.Set || w.TotalCostVal.Set
 }
 
 func (c *openaiClient) payload(req ChatRequest) map[string]any {
@@ -676,21 +705,26 @@ func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
 	return 0, false
 }
 
-func usageOf(w *wireUsage, contentLen int, provider, servedModel string) Usage {
-	if w == nil || (w.TotalTokens == 0 && w.PromptTokens == 0 && w.CompletionTokens == 0 && w.ReasoningTokens() == 0 && w.Cost() == 0) {
-		u := Usage{PromptTokens: 0, CompletionTokens: contentLen / 4, TotalTokens: contentLen / 4, Estimated: true}
+func usageOf(w *wireUsage, req ChatRequest, content, provider string, providerReported bool, servedModel string, servedModelReported bool) Usage {
+	if w == nil || (w.TotalTokens == 0 && w.PromptTokens == 0 && w.CompletionTokens == 0 && w.ReasoningTokens() == 0 && w.Cost() == 0 && !w.CostReported()) {
+		u := estimateUsage(req, content)
 		u.Provider = provider
+		u.ProviderReported = providerReported
 		u.ServedModel = servedModel
+		u.ServedModelReported = servedModelReported
 		return u
 	}
 	u := Usage{
-		PromptTokens:     w.PromptTokens,
-		CompletionTokens: w.CompletionTokens,
-		TotalTokens:      w.TotalTokens,
-		ReasoningTokens:  w.ReasoningTokens(),
-		CostUSD:          w.Cost(),
-		Provider:         provider,
-		ServedModel:      servedModel,
+		PromptTokens:        w.PromptTokens,
+		CompletionTokens:    w.CompletionTokens,
+		TotalTokens:         w.TotalTokens,
+		ReasoningTokens:     w.ReasoningTokens(),
+		CostUSD:             w.Cost(),
+		CostReported:        w.CostReported() || w.Cost() > 0,
+		Provider:            provider,
+		ProviderReported:    providerReported,
+		ServedModel:         servedModel,
+		ServedModelReported: servedModelReported,
 	}
 	if u.TotalTokens == 0 {
 		u.TotalTokens = u.PromptTokens + u.CompletionTokens
@@ -726,7 +760,10 @@ func (c *openaiClient) logCall(ctx context.Context, req ChatRequest, resp Respon
 		"reasoning_tokens", u.ReasoningTokens,
 		"total_tokens", u.TotalTokens,
 		"cost_usd", resp.CostUSD,
+		"cost_reported", resp.CostReported,
 		"usage_estimated", u.Estimated,
+		"provider_reported", resp.ProviderReported,
+		"served_model_reported", resp.ModelReported,
 		"elapsed_ms", resp.Elapsed.Milliseconds(),
 	)
 }

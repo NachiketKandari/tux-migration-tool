@@ -98,7 +98,7 @@ func TestRunSeamPersistsFullEvidence(t *testing.T) {
 		t.Fatalf("exchanges = %d", len(exs))
 	}
 	e := exs[0]
-	if e.Provider != "synthetic-provider" || e.ServedModel != "served-model-1" || e.RequestedModel != "" {
+	if e.Provider != "synthetic-provider" || !e.ProviderReported || e.ServedModel != "served-model-1" || !e.ServedModelReported || e.RequestedModel != "requested-model" {
 		t.Fatalf("provider/model evidence: %+v", e)
 	}
 	if e.HTTPStatus != 200 || e.ReasoningTokens != 12 || e.ReasoningChars != len("because") || e.Reasoning != "because" || e.CostUSD != 0.2 {
@@ -107,8 +107,15 @@ func TestRunSeamPersistsFullEvidence(t *testing.T) {
 	if e.RawResponse == "" || e.PromptTokens != 5 || e.CompletionTokens != 9 || e.TotalTokens != 14 {
 		t.Fatalf("raw/usage evidence: %+v", e)
 	}
-	if e.PromptSHA256 != HashPrompt("prompt text") || e.OptionsSHA256 == "" || e.Origin != "live" {
+	wantPromptSHA := HashMessages([]Message{{Role: "user", Content: "prompt text"}})
+	if e.PromptSHA256 != wantPromptSHA || e.OptionsSHA256 == "" || e.Origin != "live" {
 		t.Fatalf("hashes/origin: %+v", e)
+	}
+	if e.RequestOptions["model"] != "requested-model" || e.RequestOptions["profile"] != "p" || e.RequestOptions["max_tokens"].(float64) != 500 {
+		t.Fatalf("effective request options missing model/profile/max_tokens: %#v", e.RequestOptions)
+	}
+	if !e.CostReported || e.UsageEstimated {
+		t.Fatalf("reporting flags: %+v", e)
 	}
 	if e.RequestOptions["temperature"].(float64) != 0.3 || e.RequestOptions["seed"].(float64) != 11 {
 		t.Fatalf("request options: %#v", e.RequestOptions)
@@ -345,6 +352,7 @@ func TestReplayFromAuditProducesIdenticalOutputAndMissFailsLoudly(t *testing.T) 
 	topP := 0.4
 	opts := SeamInput{
 		Kind: "controller", Name: "Replayable", MaxRetries: 0,
+		Model: "m", Profile: "p", EndpointMaxTokens: 100, EndpointTemperature: Ptr(0.1),
 		TemperaturePtr: Ptr(0.2), Seed: &seed, TopP: &topP,
 		Reasoning: &config.ReasoningOptions{Effort: "medium"},
 		Prompt:    simplePrompt("replay prompt"),
@@ -400,12 +408,18 @@ func TestReplayFromAuditProducesIdenticalOutputAndMissFailsLoudly(t *testing.T) 
 	missIn.Reasoning = &config.ReasoningOptions{Effort: "high"}
 	missIn.Replay = store
 	missIn.Client = nil
+	missAudit := newAuditRec(t)
+	missIn.Audit = missAudit
 	_, missCalls, _, err := RunSeam(context.Background(), missIn)
 	if err == nil || !errors.Is(err, ErrReplayMiss) {
 		t.Fatalf("expected ErrReplayMiss, got %v", err)
 	}
 	if missCalls != 0 {
 		t.Fatalf("miss calls = %d", missCalls)
+	}
+	missExs := readExchanges(t, missAudit.Dir())
+	if len(missExs) != 1 || missExs[0].Origin != "replay_miss" {
+		t.Fatalf("replay miss origin must not be live: %+v", missExs)
 	}
 
 	// AllowReplayMiss falls back to the live client.
@@ -445,6 +459,10 @@ func TestReplayContinuationAcceptedExchange(t *testing.T) {
 	rin.Audit = nil
 	rin.Client = nil
 	rin.Replay = store
+	rin.Model = "m"
+	rin.Profile = "p"
+	rin.EndpointMaxTokens = 100
+	rin.EndpointTemperature = Ptr(0.1)
 	out2, calls, _, err := RunSeam(context.Background(), rin)
 	if err != nil || out2 != out || calls != 1 {
 		t.Fatalf("replay continuation: out=%q calls=%d err=%v", out2, calls, err)
@@ -591,3 +609,326 @@ func JSONString(t *testing.T, v any) string {
 }
 
 var _ = budget.New
+
+func TestReplayRetryTranscriptFidelity(t *testing.T) {
+	fake := NewFakeServer(
+		FakeResponse{Content: "bad", FinishReason: "stop"},
+		FakeResponse{Content: "good", FinishReason: "stop"},
+	)
+	defer fake.Close()
+	cli := New(Endpoint{ProfileName: "p", Model: "m", APIBase: fake.URL, Temperature: 0.1, MaxTokens: 100})
+	liveRec := newAuditRec(t)
+	promptFn := func(prev string, notes []string) (string, []Message) {
+		msgs := []Message{
+			{Role: "system", Content: "sys"},
+			{Role: "user", Content: "base prompt"},
+		}
+		if len(notes) > 0 {
+			msgs = append(msgs, Message{Role: "user", Content: "notes:" + strings.Join(notes, "|")})
+		}
+		return "base prompt", msgs
+	}
+	gate := func(payload string) []string {
+		if payload != "good" {
+			return []string{"not good"}
+		}
+		return nil
+	}
+	in := SeamInput{
+		Kind: "controller", Name: "RetryReplay", Audit: liveRec, Client: cli, MaxRetries: 1,
+		Prompt: promptFn, Gate: gate,
+	}
+	out, calls, _, err := RunSeam(context.Background(), in)
+	if err != nil || out != "good" || calls != 2 {
+		t.Fatalf("live retry: out=%q calls=%d err=%v", out, calls, err)
+	}
+	liveExs := readExchanges(t, liveRec.Dir())
+	if len(liveExs) != 2 {
+		t.Fatalf("live exchanges = %d, want 2", len(liveExs))
+	}
+	if liveExs[0].PromptSHA256 == liveExs[1].PromptSHA256 {
+		t.Fatalf("retry attempts shared prompt_sha256: %+v", liveExs)
+	}
+	store, err := LoadReplayDir(liveRec.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.Len() != 2 || store.DuplicateKeys() != 0 {
+		t.Fatalf("store len=%d dup=%d", store.Len(), store.DuplicateKeys())
+	}
+	replayRec := newAuditRec(t)
+	replayIn := in
+	replayIn.Audit = replayRec
+	replayIn.Client = nil
+	replayIn.Replay = store
+	replayIn.Model = "m"
+	replayIn.Profile = "p"
+	replayIn.EndpointMaxTokens = 100
+	replayIn.EndpointTemperature = Ptr(0.1)
+	out2, calls2, _, err := RunSeam(context.Background(), replayIn)
+	if err != nil || out2 != "good" || calls2 != 2 {
+		t.Fatalf("replay retry: out=%q calls=%d err=%v", out2, calls2, err)
+	}
+	for _, e := range readExchanges(t, replayRec.Dir()) {
+		if e.Origin != "replay" {
+			t.Fatalf("retry replay origin = %q", e.Origin)
+		}
+	}
+}
+
+func TestReplayDuplicateKeysPreserveAttemptOrder(t *testing.T) {
+	fake := NewFakeServer(
+		FakeResponse{Content: "bad", FinishReason: "stop"},
+		FakeResponse{Content: "good", FinishReason: "stop"},
+	)
+	defer fake.Close()
+	cli := New(Endpoint{ProfileName: "p", Model: "m", APIBase: fake.URL, Temperature: 0.1, MaxTokens: 100})
+	liveRec := newAuditRec(t)
+	// Messages intentionally ignore notes/prev so both attempts share one key.
+	promptFn := func(string, []string) (string, []Message) {
+		return "constant prompt", []Message{{Role: "user", Content: "constant prompt"}}
+	}
+	gate := func(payload string) []string {
+		if payload != "good" {
+			return []string{"rejected"}
+		}
+		return nil
+	}
+	in := SeamInput{
+		Kind: "controller", Name: "DupReplay", Audit: liveRec, Client: cli, MaxRetries: 1,
+		Prompt: promptFn, Gate: gate,
+	}
+	out, calls, _, err := RunSeam(context.Background(), in)
+	if err != nil || out != "good" || calls != 2 {
+		t.Fatalf("live: out=%q calls=%d err=%v", out, calls, err)
+	}
+	store, err := LoadReplayDir(liveRec.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.Len() != 2 || store.DuplicateKeys() != 1 {
+		t.Fatalf("duplicate key sequence not indexed: len=%d dup=%d", store.Len(), store.DuplicateKeys())
+	}
+	replayRec := newAuditRec(t)
+	replayIn := in
+	replayIn.Audit = replayRec
+	replayIn.Client = nil
+	replayIn.Replay = store
+	replayIn.Model = "m"
+	replayIn.Profile = "p"
+	replayIn.EndpointMaxTokens = 100
+	replayIn.EndpointTemperature = Ptr(0.1)
+	out2, calls2, _, err := RunSeam(context.Background(), replayIn)
+	if err != nil || out2 != "good" || calls2 != 2 {
+		t.Fatalf("replay must preserve attempt ordering: out=%q calls=%d err=%v", out2, calls2, err)
+	}
+	exs := readExchanges(t, replayRec.Dir())
+	if len(exs) != 2 {
+		t.Fatalf("replay exchanges = %d", len(exs))
+	}
+	var failed, accepted bool
+	for _, e := range exs {
+		if e.Attempt == 0 && e.Outcome == "failed" {
+			failed = true
+		}
+		if e.Attempt == 1 && e.Outcome == "ok" {
+			accepted = true
+		}
+	}
+	if !failed || !accepted {
+		t.Fatalf("attempt outcomes out of order: %+v", exs)
+	}
+}
+
+func TestLoadReplayDirMalformedExchangeFailsLoudly(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "broken.json"), []byte(`{"prompt":`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadReplayDir(dir); err == nil {
+		t.Fatal("expected malformed Exchange-shaped JSON to fail")
+	}
+	// Non-Exchange artifacts in the same directory are still ignored.
+	if err := os.WriteFile(filepath.Join(dir, "broken.json"), []byte(`[1,2,3]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "summary.json"), []byte(`{"summary":"ok"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadReplayDir(dir); err != nil {
+		t.Fatalf("non-Exchange JSON should be skipped: %v", err)
+	}
+	// Wrong-typed prompt is an Exchange-shaped parse error.
+	if err := os.WriteFile(filepath.Join(dir, "badtype.json"), []byte(`{"prompt":123}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadReplayDir(dir); err == nil {
+		t.Fatal("expected wrong-typed Exchange-shaped JSON to fail")
+	}
+}
+
+func TestReplayMetricsReportReplayedUsageAndFlags(t *testing.T) {
+	fake := NewFakeServer(FakeResponse{
+		Content: "answer", FinishReason: "stop", Provider: "prov", Model: "served",
+		CostUSD: 0.25, Usage: &Usage{PromptTokens: 10, CompletionTokens: 20, TotalTokens: 30},
+	})
+	defer fake.Close()
+	cli := New(Endpoint{ProfileName: "p", Model: "m", APIBase: fake.URL, Temperature: 0.1, MaxTokens: 100})
+	liveRec := newAuditRec(t)
+	in := SeamInput{
+		Kind: "controller", Name: "MetricReplay", Audit: liveRec, Client: cli, MaxRetries: 0,
+		Model: "m", Profile: "p", EndpointMaxTokens: 100, EndpointTemperature: Ptr(0.1),
+		Prompt: simplePrompt("metric prompt"),
+	}
+	if _, _, _, err := RunSeam(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	store, err := LoadReplayDir(liveRec.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits := NewRunLimits(0, 0)
+	replayIn := in
+	replayIn.Audit = nil
+	replayIn.Client = nil
+	replayIn.Replay = store
+	replayIn.RunLimits = limits
+	if _, calls, _, err := RunSeam(context.Background(), replayIn); err != nil || calls != 1 {
+		t.Fatalf("replay: calls=%d err=%v", calls, err)
+	}
+	snap := limits.Snapshot()
+	if !snap.Replayed || snap.ReplayedCalls != 1 || snap.ReplayedTokens != 30 || snap.ReplayedCostUSD != 0.25 {
+		t.Fatalf("replay subset: %+v", snap)
+	}
+	if snap.Calls != 1 || snap.TotalTokens != 30 || snap.CostUSD != 0.25 {
+		t.Fatalf("totals: %+v", snap)
+	}
+	if !snap.CostReported || snap.UsageEstimated {
+		t.Fatalf("reporting flags: %+v", snap)
+	}
+	path := filepath.Join(t.TempDir(), "metrics.json")
+	if err := limits.WriteMetrics(path); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	for _, want := range []string{`"replayed": true`, `"replayed_calls": 1`, `"replayed_tokens": 30`, `"replayed_cost_usd": 0.25`, `"cost_reported": true`} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("metrics JSON missing %s:\n%s", want, data)
+		}
+	}
+}
+
+func TestContinuationUsageCostReasoningAggregatedOnce(t *testing.T) {
+	fake := NewFakeServer(
+		FakeResponse{Content: "aaa", FinishReason: "length", Provider: "prov", Model: "served", Reasoning: "r1", ReasoningTokens: 2, CostUSD: 0.1,
+			Usage: &Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15, ReasoningTokens: 2, CostUSD: 0.1}},
+		FakeResponse{Content: "bbb", FinishReason: "length", Provider: "prov", Model: "served", Reasoning: "r2", ReasoningTokens: 3, CostUSD: 0.2,
+			Usage: &Usage{PromptTokens: 20, CompletionTokens: 5, TotalTokens: 25, ReasoningTokens: 3, CostUSD: 0.2}},
+		FakeResponse{Content: "ccc", FinishReason: "stop", Provider: "prov", Model: "served", Reasoning: "r3", ReasoningTokens: 4, CostUSD: 0.3,
+			Usage: &Usage{PromptTokens: 30, CompletionTokens: 5, TotalTokens: 35, ReasoningTokens: 4, CostUSD: 0.3}},
+	)
+	defer fake.Close()
+	cli := New(Endpoint{ProfileName: "p", Model: "m", APIBase: fake.URL, Temperature: 0.1, MaxTokens: 100})
+	rec := newAuditRec(t)
+	limits := NewRunLimits(0, 0)
+	payload, calls, _, err := RunSeam(context.Background(), SeamInput{
+		Kind: "controller", Name: "Agg", Audit: rec, Client: cli, MaxRetries: 0,
+		AllowContinuation: true, MaxContinuations: 2, RunLimits: limits,
+		Prompt: simplePrompt("write"),
+	})
+	if err != nil || payload != "aaabbbccc" || calls != 3 {
+		t.Fatalf("payload=%q calls=%d err=%v", payload, calls, err)
+	}
+	exs := readExchanges(t, rec.Dir())
+	var base *audit.Exchange
+	contCount := 0
+	for i := range exs {
+		if exs[i].Continuation {
+			contCount++
+		} else {
+			base = &exs[i]
+		}
+	}
+	if base == nil || contCount != 2 {
+		t.Fatalf("exchanges base=%v conts=%d", base != nil, contCount)
+	}
+	if base.PromptTokens != 60 || base.CompletionTokens != 15 || base.TotalTokens != 75 || base.ReasoningTokens != 9 {
+		t.Fatalf("accepted usage not aggregated: %+v", base)
+	}
+	if base.CostUSD < 0.599 || base.CostUSD > 0.601 || base.Reasoning != "r1r2r3" || !base.CostReported {
+		t.Fatalf("accepted cost/reasoning: %+v", base)
+	}
+	if snap := limits.Snapshot(); snap.TotalTokens != 75 || snap.CostUSD < 0.599 || snap.CostUSD > 0.601 || snap.Calls != 3 {
+		t.Fatalf("limits snapshot: %+v", snap)
+	}
+	stats, err := audit.CollectRun(rec.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := stats.Summary()
+	if sum.TotalTokens != 75 || sum.CostUSD < 0.599 || sum.CostUSD > 0.601 || sum.ReasoningTokens != 9 {
+		t.Fatalf("audit stats double-count/missed continuation aggregate: %+v", sum)
+	}
+}
+
+func TestEstimatedUsageAndUnreportedCostCapVisibility(t *testing.T) {
+	fake := NewFakeServer(FakeResponse{Content: "abcdefgh"})
+	defer fake.Close()
+	cli := New(Endpoint{ProfileName: "p", Model: "m", APIBase: fake.URL, Temperature: 0.1, MaxTokens: 100})
+	rec := newAuditRec(t)
+	limits := NewRunLimits(0, 10.0)
+	_, _, _, err := RunSeam(context.Background(), SeamInput{
+		Kind: "controller", Name: "Estimate", Audit: rec, Client: cli, MaxRetries: 0,
+		RunLimits: limits, Prompt: simplePrompt("this prompt is long enough to estimate tokens"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exs := readExchanges(t, rec.Dir())
+	if len(exs) != 1 {
+		t.Fatalf("exchanges = %d", len(exs))
+	}
+	e := exs[0]
+	if !e.UsageEstimated || e.PromptTokens <= 0 || e.CompletionTokens <= 0 || e.CostReported {
+		t.Fatalf("estimated usage fallback: %+v", e)
+	}
+	snap := limits.Snapshot()
+	if !snap.UsageEstimated || snap.CostReported || !snap.CostCapUnenforceable || snap.CostUnreportedCalls != 1 {
+		t.Fatalf("metrics flags: %+v", snap)
+	}
+	if limits.NoteCostUnreported() {
+		t.Fatal("cost warning should only fire once")
+	}
+}
+
+func TestProviderModelFallbackFlags(t *testing.T) {
+	fake := NewFakeServer(FakeResponse{Content: "ok"})
+	defer fake.Close()
+	cli := New(Endpoint{ProfileName: "p", Model: "requested-model", APIBase: fake.URL, Temperature: 0.1, MaxTokens: 100})
+	rec := newAuditRec(t)
+	if _, _, _, err := RunSeam(context.Background(), SeamInput{
+		Kind: "controller", Name: "Fallback", Audit: rec, Client: cli,
+		Prompt: simplePrompt("x"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	exs := readExchanges(t, rec.Dir())
+	if len(exs) != 1 {
+		t.Fatalf("exchanges = %d", len(exs))
+	}
+	e := exs[0]
+	if e.RequestedModel != "requested-model" || e.Provider != "p" || e.ProviderReported || e.ServedModel != "requested-model" || e.ServedModelReported {
+		t.Fatalf("fallback provenance flags wrong: %+v", e)
+	}
+	// Reported provider/model values carry reported=true.
+	fake2 := NewFakeServer(FakeResponse{Content: "ok", Provider: "real-prov", Model: "real-model"})
+	defer fake2.Close()
+	cli2 := New(Endpoint{ProfileName: "p", Model: "m", APIBase: fake2.URL, Temperature: 0.1, MaxTokens: 100})
+	resp, err := cli2.Chat(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: "x"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.ProviderReported || !resp.ModelReported || resp.Provider != "real-prov" || resp.Model != "real-model" {
+		t.Fatalf("reported flags: %+v", resp)
+	}
+}

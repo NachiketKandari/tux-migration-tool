@@ -599,3 +599,96 @@ dbMethods:
 		t.Fatalf("failed dry-run modified mapping:\nwant=%s\ngot=%s", original, after)
 	}
 }
+
+func TestRunAINamesFallbackProvenanceIsRetriedLater(t *testing.T) {
+	// Endpoint naming fails (server errors) -> deterministic fallback must
+	// keep deterministic provenance, not ai-suggested, so a later run retries.
+	srv, _ := newFakeLLM(t, llm.FakeResponse{Status: 400})
+	dir, pcPath, mappingPath, configPath := writeSyntheticRun(t, srv.URL, syntheticMappingDeterministic)
+	t.Chdir(dir)
+	if err := runAINames(context.Background(), []string{"-mapping", mappingPath, "-config", configPath, pcPath}); err != nil {
+		t.Fatalf("fallback runAINames: %v", err)
+	}
+	got, _ := os.ReadFile(mappingPath)
+	text := string(got)
+	if strings.Contains(text, "ai-suggested") {
+		t.Fatalf("LLM fallback was patched as ai-suggested:\n%s", text)
+	}
+	if !strings.Contains(text, `name: "GetProductA"`) || !strings.Contains(text, "deterministic — edit freely (AI naming fallback)") {
+		t.Fatalf("fallback deterministic name/marker missing:\n%s", text)
+	}
+	// Later run with a working model retries and upgrades the fallback.
+	srv.Reset(llm.FakeResponse{Content: namingResponseJSON("AiEndpoint", "/ai-endpoint", []string{"q1"}, "")})
+	if err := runAINames(context.Background(), []string{"-mapping", mappingPath, "-config", configPath, pcPath}); err != nil {
+		t.Fatalf("retry runAINames: %v", err)
+	}
+	got2, _ := os.ReadFile(mappingPath)
+	text2 := string(got2)
+	if !strings.Contains(text2, `name: "AiEndpoint"`) || !strings.Contains(text2, `route: "/ai-endpoint"`) || !strings.Contains(text2, `q1: {name: M1}   # ai-suggested`) {
+		t.Fatalf("retry did not upgrade fallback endpoint/pin:\n%s", text2)
+	}
+}
+
+func TestRunAINamesFillsMissingDBMethodForAISuggestedEndpoint(t *testing.T) {
+	// q1 is referenced by the ai-named endpoint but absent from dbMethods;
+	// the global pass must iterate the query universe and append the pin.
+	mapping := `service: syn
+module: app/syn
+endpoints:
+  - condition: 1
+    name: "AiEndpoint"   # ai-suggested — edit freely
+    route: "/ai-endpoint" # ai-suggested — edit freely
+`
+	srv, _ := newFakeLLM(t, llm.FakeResponse{Content: `{"dbMethods":[{"id":"q1","name":"GlobalNamedPin"}]}`})
+	dir, pcPath, mappingPath, configPath := writeSyntheticRun(t, srv.URL, mapping)
+	t.Chdir(dir)
+	if err := runAINames(context.Background(), []string{"-mapping", mappingPath, "-config", configPath, pcPath}); err != nil {
+		t.Fatalf("ainames missing db pin: %v", err)
+	}
+	got, _ := os.ReadFile(mappingPath)
+	text := string(got)
+	if !strings.Contains(text, `name: "AiEndpoint"`) {
+		t.Fatalf("ai endpoint name overwritten:\n%s", text)
+	}
+	if !strings.Contains(text, `q1: {name: GlobalNamedPin}   # ai-suggested`) {
+		t.Fatalf("missing dbMethods pin not appended:\n%s", text)
+	}
+	if srv.RequestCount() != 1 {
+		t.Fatalf("seam calls = %d, want 1 global db-method batch", srv.RequestCount())
+	}
+	if prompt := promptText(t, srv.Requests[0]); !strings.Contains(prompt, "q1") {
+		t.Fatalf("global db prompt missing q1: %s", prompt)
+	}
+	if _, err := loadPatchedMappingForTest(text); err != nil {
+		t.Fatalf("patched mapping invalid: %v", err)
+	}
+}
+
+func TestDropCollidingPreExistingRowPins(t *testing.T) {
+	ids, byID := syntheticQueries(2)
+	mapping := &plan.Mapping{
+		Service: "syn",
+		DBMethods: map[string]plan.MethodPin{
+			ids[0]: {Name: "GetQ1", Row: "SharedRow"},
+			ids[1]: {Name: "GetQ2", Row: "SharedRow"},
+		},
+	}
+	raw := `service: syn
+dbMethods:
+  q1: {name: GetQ1, row: SharedRow}   # ai-suggested — edit freely
+  q2: {name: GetQ2, row: SharedRow}   # deterministic — edit freely
+`
+	droppedRaw, dropped := dropCollidingRowPins(mapping, byID, raw, testLogger())
+	if len(dropped) != 1 || dropped[0] != "q2" {
+		t.Fatalf("dropped = %v, want [q2]", dropped)
+	}
+	if mapping.DBMethods["q1"].Row != "SharedRow" || mapping.DBMethods["q2"].Row != "" {
+		t.Fatalf("mapping pins after drop: %+v", mapping.DBMethods)
+	}
+	if !strings.Contains(droppedRaw, `q1: {name: GetQ1, row: SharedRow}`) {
+		t.Fatalf("first row pin should be kept:\n%s", droppedRaw)
+	}
+	if !strings.Contains(droppedRaw, `q2: {name: GetQ2}   # deterministic — edit freely`) {
+		t.Fatalf("colliding row pin not removed cleanly:\n%s", droppedRaw)
+	}
+}

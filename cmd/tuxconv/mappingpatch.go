@@ -42,6 +42,7 @@ var (
 )
 
 const aiSuggestedMarker = "# ai-suggested — edit freely"
+const deterministicFallbackMarker = "# deterministic — edit freely (AI naming fallback)"
 
 // endpointRefKey is the join key a mapping endpoint answers to.
 func endpointRefKey(e plan.Endpoint) string {
@@ -103,13 +104,14 @@ func endpointForRef(m *plan.Mapping, b epBlock) (plan.Endpoint, bool) {
 
 // dbMethodState is one dbMethods line's provenance parsed from the yaml.
 type dbMethodState struct {
-	ID          string
-	Line        int
-	AISuggested bool
-	HasName     bool
-	HasRow      bool
-	Name        string
-	Row         string
+	ID            string
+	Line          int
+	AISuggested   bool
+	Deterministic bool
+	HasName       bool
+	HasRow        bool
+	Name          string
+	Row           string
 }
 
 // scanDBMethodLines parses the dbMethods block's existing entries and
@@ -132,9 +134,10 @@ func scanDBMethodLines(lines []string) map[string]dbMethodState {
 		}
 		content := m[3]
 		st := dbMethodState{
-			ID:          m[2],
-			Line:        i,
-			AISuggested: strings.Contains(line, "ai-suggested"),
+			ID:            m[2],
+			Line:          i,
+			AISuggested:   strings.Contains(line, "ai-suggested"),
+			Deterministic: strings.Contains(line, "deterministic"),
 		}
 		if loc := pinNameRe.FindString(content); loc != "" {
 			st.HasName = true
@@ -162,14 +165,15 @@ func patchMappingYAML(raw string, blocks []epBlock, suggestions map[string]aiSug
 		if !ok {
 			continue
 		}
+		marker := markerForSuggestion(sug.Deterministic)
 		if b.nameLine >= 0 && sug.Name != "" {
 			if f || !strings.Contains(lines[b.nameLine], "ai-suggested") {
-				lines[b.nameLine] = nameIndent(lines[b.nameLine]) + "name: " + strconv.Quote(sug.Name) + " " + aiSuggestedMarker
+				lines[b.nameLine] = nameIndent(lines[b.nameLine]) + "name: " + strconv.Quote(sug.Name) + " " + marker
 			}
 		}
 		if b.routeLine >= 0 && sug.Route != "" {
 			if f || !strings.Contains(lines[b.routeLine], "ai-suggested") {
-				lines[b.routeLine] = nameIndent(lines[b.routeLine]) + "route: " + strconv.Quote(sug.Route) + " " + aiSuggestedMarker
+				lines[b.routeLine] = nameIndent(lines[b.routeLine]) + "route: " + strconv.Quote(sug.Route) + " " + marker
 			}
 		}
 	}
@@ -178,6 +182,13 @@ func patchMappingYAML(raw string, blocks []epBlock, suggestions map[string]aiSug
 
 func forceFlag(force []bool) bool {
 	return len(force) > 0 && force[0]
+}
+
+func markerForSuggestion(deterministic bool) string {
+	if deterministic {
+		return deterministicFallbackMarker
+	}
+	return aiSuggestedMarker
 }
 
 // patchDBMethodLines applies the suggestions' method pins to the
@@ -250,7 +261,7 @@ func patchDBMethodLines(lines []string, suggestions map[string]aiSuggestion, for
 		if !touched {
 			continue
 		}
-		work[i] = m[1] + m[2] + ": {" + content + "}   " + aiSuggestedMarker
+		work[i] = m[1] + m[2] + ": {" + content + "}   " + markerForSuggestion(pin.Deterministic)
 	}
 
 	// Append entries the mapping did not previously carry for proposed pins.
@@ -270,7 +281,7 @@ func patchDBMethodLines(lines []string, suggestions map[string]aiSuggestion, for
 		if pin.Row != "" {
 			content += ", row: " + pin.Row
 		}
-		return indent + id + ": {" + content + "}   " + aiSuggestedMarker
+		return indent + id + ": {" + content + "}   " + markerForSuggestion(pin.Deterministic)
 	}
 	if dbHeader < 0 {
 		out := strings.Join(work, "\n")
@@ -296,6 +307,59 @@ func patchDBMethodLines(lines []string, suggestions map[string]aiSuggestion, for
 	out = append(out, add...)
 	out = append(out, work[pos:]...)
 	return strings.Join(out, "\n")
+}
+
+var (
+	pinRowCommaRe   = regexp.MustCompile(`[ \t]*,[ \t]*row:[ \t]*[A-Za-z0-9_]+`)
+	pinRowLeadingRe = regexp.MustCompile(`^[ \t]*row:[ \t]*[A-Za-z0-9_]+[ \t]*,[ \t]*`)
+	pinRowOnlyRe    = regexp.MustCompile(`^[ \t]*row:[ \t]*[A-Za-z0-9_]+[ \t]*$`)
+)
+
+// stripRowField removes a row pin from a dbMethods brace body while keeping
+// any other pinned fields intact.
+func stripRowField(content string) string {
+	t := strings.TrimSpace(content)
+	if pinRowOnlyRe.MatchString(t) {
+		return ""
+	}
+	if loc := pinRowLeadingRe.FindStringIndex(t); loc != nil {
+		t = t[loc[1]:]
+	}
+	if loc := pinRowCommaRe.FindStringIndex(t); loc != nil {
+		t = t[:loc[0]] + t[loc[1]:]
+	}
+	return strings.TrimSpace(t)
+}
+
+// stripRowPinsFromLines rewrites dbMethods lines for dropIDs, removing only
+// the row field and leaving names/comments/markers byte-for-byte.
+func stripRowPinsFromLines(lines []string, dropIDs map[string]bool) []string {
+	out := append([]string(nil), lines...)
+	inDB := false
+	for i, line := range out {
+		if topLevelKeyRe.MatchString(line) {
+			inDB = strings.HasPrefix(line, "dbMethods:")
+			continue
+		}
+		if !inDB {
+			continue
+		}
+		idx := dbMethodLineRe.FindStringSubmatchIndex(line)
+		if idx == nil {
+			continue
+		}
+		id := line[idx[4]:idx[5]]
+		if !dropIDs[id] {
+			continue
+		}
+		content := line[idx[6]:idx[7]]
+		newContent := stripRowField(content)
+		if newContent == content {
+			continue
+		}
+		out[i] = line[:idx[6]] + newContent + line[idx[7]:]
+	}
+	return out
 }
 
 // replacePinField rewrites one `field: value` inside a dbMethods brace

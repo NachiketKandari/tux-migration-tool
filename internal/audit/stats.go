@@ -146,15 +146,23 @@ func CollectRun(dir string) (*RunStats, error) {
 			u = &UnitStats{Kind: e.Kind, Name: e.Name, lastAttempt: -1}
 			r.Units[key] = u
 		}
-		u.PromptTokens += e.PromptTokens
-		u.CompletionTokens += e.CompletionTokens
-		u.TotalTokens += e.TotalTokens
-		u.ReasoningTokens += e.ReasoningTokens
-		u.CostUSD += e.CostUSD
-		if e.Origin == "replay" {
+		// Continuation exchanges are per-call evidence only: the accepted
+		// (base) exchange already aggregates every continuation call's
+		// usage/cost/reasoning, so summing continuations here would double
+		// count. Origin counts still include continuation calls (they were
+		// real/replayed calls).
+		if !e.Continuation {
+			u.PromptTokens += e.PromptTokens
+			u.CompletionTokens += e.CompletionTokens
+			u.TotalTokens += e.TotalTokens
+			u.ReasoningTokens += e.ReasoningTokens
+			u.CostUSD += e.CostUSD
+		}
+		switch e.Origin {
+		case "replay":
 			u.Replay++
 			r.Replay++
-		} else {
+		case "live", "":
 			u.Live++
 			r.Live++
 		}

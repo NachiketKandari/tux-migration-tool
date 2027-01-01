@@ -89,6 +89,15 @@ type SeamInput struct {
 	// unaffected.
 	MaxTokens int
 
+	// Model, Profile and the Endpoint* defaults carry the resolved profile
+	// request defaults into the seam. They populate requested_model/options
+	// provenance and keep replay keys stable even when replay serves a call
+	// offline with no live Client configured.
+	Model               string
+	Profile             string
+	EndpointMaxTokens   int
+	EndpointTemperature *float64
+
 	// Prompt builds this attempt's messages. prev is the prior attempt's
 	// gated payload ("" on the first attempt, and after chat/over-cap
 	// failures where there is nothing to patch); repair-mode callers send
@@ -132,12 +141,116 @@ type SeamInput struct {
 func Ptr[T any](v T) *T { return &v }
 
 type seamCall struct {
-	resp     Response
-	prompt   string
-	req      ChatRequest
-	archived string // text used for PromptSHA256
-	elapsed  time.Duration
-	origin   string
+	resp    Response
+	prompt  string
+	req     ChatRequest
+	elapsed time.Duration
+	origin  string
+}
+
+type endpointInfoProvider interface {
+	EndpointInfo() Endpoint
+}
+
+func endpointOf(c Client) (Endpoint, bool) {
+	if c == nil {
+		return Endpoint{}, false
+	}
+	if p, ok := c.(endpointInfoProvider); ok {
+		return p.EndpointInfo(), true
+	}
+	return Endpoint{}, false
+}
+
+// normalizeResponseUsage keeps the cost/reporting flags consistent across
+// clients (including test doubles) before limits/audit/replay see a response.
+func normalizeResponseUsage(resp Response) Response {
+	if resp.Usage.CostUSD == 0 && resp.CostUSD > 0 {
+		resp.Usage.CostUSD = resp.CostUSD
+	}
+	if resp.CostUSD == 0 && resp.Usage.CostUSD > 0 {
+		resp.CostUSD = resp.Usage.CostUSD
+	}
+	if resp.CostReported || resp.Usage.CostReported || resp.CostUSD > 0 || resp.Usage.CostUSD > 0 {
+		resp.CostReported = true
+		resp.Usage.CostReported = true
+	}
+	if resp.Usage.Provider == "" {
+		resp.Usage.Provider = resp.Provider
+	}
+	if resp.ProviderReported {
+		resp.Usage.ProviderReported = true
+	}
+	if resp.Usage.ServedModel == "" {
+		resp.Usage.ServedModel = resp.Model
+	}
+	if resp.ModelReported {
+		resp.Usage.ServedModelReported = true
+	}
+	if resp.Usage.TotalTokens == 0 && (resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0) {
+		resp.Usage.TotalTokens = resp.Usage.PromptTokens + resp.Usage.CompletionTokens
+	}
+	return resp
+}
+
+func responseCost(r Response) float64 {
+	if r.CostUSD != 0 {
+		return r.CostUSD
+	}
+	return r.Usage.CostUSD
+}
+
+func responseTotalTokens(r Response) int {
+	if r.Usage.TotalTokens > 0 {
+		return r.Usage.TotalTokens
+	}
+	return r.Usage.PromptTokens + r.Usage.CompletionTokens
+}
+
+// aggregateContinuationUsage folds every continuation call's usage,
+// cost and reasoning into the base response exactly once so the accepted
+// exchange (and audit stats) report the whole logical response without
+// double counting the per-call continuation artifacts.
+func aggregateContinuationUsage(base Response, conts []seamCall) Response {
+	if len(conts) == 0 {
+		return base
+	}
+	out := base
+	u := base.Usage
+	prompt := u.PromptTokens
+	completion := u.CompletionTokens
+	total := responseTotalTokens(base)
+	reasoningTokens := u.ReasoningTokens
+	cost := responseCost(base)
+	costReported := base.CostReported || base.Usage.CostReported || cost > 0
+	estimated := base.Usage.Estimated
+	reasoning := base.Reasoning
+	for _, cc := range conts {
+		r := cc.resp
+		prompt += r.Usage.PromptTokens
+		completion += r.Usage.CompletionTokens
+		total += responseTotalTokens(r)
+		reasoningTokens += r.Usage.ReasoningTokens
+		estimated = estimated || r.Usage.Estimated
+		c := responseCost(r)
+		cost += c
+		if r.CostReported || r.Usage.CostReported || c > 0 {
+			costReported = true
+		}
+		reasoning += r.Reasoning
+	}
+	u.PromptTokens = prompt
+	u.CompletionTokens = completion
+	u.TotalTokens = total
+	u.ReasoningTokens = reasoningTokens
+	u.CostUSD = cost
+	u.CostReported = costReported
+	u.Estimated = estimated
+	out.Usage = u
+	out.CostUSD = cost
+	out.CostReported = costReported
+	out.Reasoning = reasoning
+	return out
 }
 
 // RunSeam executes one bounded-retry LLM seam call. It returns the accepted
@@ -161,10 +274,20 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 			return "", 0, nil, lerr
 		}
 	}
+	ep, hasEp := endpointOf(in.Client)
 
 	makeReq := func(messages []Message, maxTokens int, reasoning *config.ReasoningOptions) ChatRequest {
+		model := in.Model
+		if model == "" {
+			model = ep.Model
+		}
+		profile := in.Profile
+		if profile == "" {
+			profile = ep.ProfileName
+		}
 		req := ChatRequest{
-			Model:     "",
+			Model:     model,
+			Profile:   profile,
 			Messages:  messages,
 			MaxTokens: maxTokens,
 			Reasoning: reasoning,
@@ -173,14 +296,43 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 			TopP:      in.TopP,
 			Extra:     in.Extra,
 		}
-		if in.TemperaturePtr != nil {
-			t := *in.TemperaturePtr
-			req.Temperature = t
-			req.TemperaturePtr = &t
-			req.TemperatureSet = true
-		} else if in.Temperature != 0 {
-			req.Temperature = in.Temperature
-			req.TemperatureSet = true
+		var temp float64
+		switch {
+		case in.TemperaturePtr != nil:
+			temp = *in.TemperaturePtr
+		case in.Temperature != 0:
+			temp = in.Temperature
+		case in.EndpointTemperature != nil:
+			temp = *in.EndpointTemperature
+		case hasEp:
+			temp = ep.Temperature
+		}
+		t := temp
+		req.Temperature = t
+		req.TemperaturePtr = &t
+		req.TemperatureSet = true
+		if req.MaxTokens == 0 {
+			switch {
+			case in.EndpointMaxTokens > 0:
+				req.MaxTokens = in.EndpointMaxTokens
+			case hasEp && ep.MaxTokens > 0:
+				req.MaxTokens = ep.MaxTokens
+			}
+		}
+		if req.Reasoning == nil && hasEp {
+			req.Reasoning = ep.Reasoning
+		}
+		if req.Provider == nil && hasEp {
+			req.Provider = ep.Provider
+		}
+		if req.Seed == nil && hasEp {
+			req.Seed = ep.Seed
+		}
+		if req.TopP == nil && hasEp {
+			req.TopP = ep.TopP
+		}
+		if len(req.Extra) == 0 && hasEp {
+			req.Extra = ep.Extra
 		}
 		return req
 	}
@@ -190,25 +342,33 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 			return
 		}
 		resp := c.resp
+		optsMap := RequestOptionsMap(c.req)
+		cost := resp.CostUSD
+		if cost == 0 {
+			cost = resp.Usage.CostUSD
+		}
+		costReported := resp.CostReported || resp.Usage.CostReported || cost > 0
 		e := audit.Exchange{
 			Unit: in.Unit, Kind: in.Kind, Name: in.Name, Attempt: attempt,
 			Template: in.Template, LLM: in.LLM, RetryRepair: in.Repair,
 			Prompt: c.prompt, Response: resp.Content, Errors: errs, Outcome: "ok",
-			FinishReason:    resp.FinishReason,
-			Provider:        resp.Provider,
-			RequestedModel:  c.req.Model,
-			ServedModel:     resp.Model,
-			RequestOptions:  RequestOptionsMap(c.req),
-			HTTPStatus:      resp.HTTPStatus,
-			ReasoningTokens: resp.Usage.ReasoningTokens,
-			ReasoningChars:  utf8.RuneCountInString(resp.Reasoning),
-			PromptSHA256:    HashPrompt(c.archived),
-			OptionsSHA256:   HashOptions(RequestOptionsMap(c.req)),
-			Continuation:    continuation,
-			Origin:          c.origin,
+			FinishReason:        resp.FinishReason,
+			Provider:            resp.Provider,
+			ProviderReported:    resp.ProviderReported,
+			RequestedModel:      c.req.Model,
+			ServedModel:         resp.Model,
+			ServedModelReported: resp.ModelReported,
+			RequestOptions:      optsMap,
+			HTTPStatus:          resp.HTTPStatus,
+			ReasoningTokens:     resp.Usage.ReasoningTokens,
+			ReasoningChars:      utf8.RuneCountInString(resp.Reasoning),
+			PromptSHA256:        HashMessages(c.req.Messages),
+			OptionsSHA256:       HashOptions(optsMap),
+			Continuation:        continuation,
+			Origin:              c.origin,
 		}
 		if e.Origin == "" {
-			e.Origin = "live"
+			e.Origin = "none"
 		}
 		if resp.Reasoning != "" {
 			r := resp.Reasoning
@@ -227,17 +387,14 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 			e.RawResponse = r
 			e.RawResponseTruncated = truncated
 		}
-		cost := resp.CostUSD
-		if cost == 0 {
-			cost = resp.Usage.CostUSD
-		}
 		e.CostUSD = cost
+		e.CostReported = costReported
 		elapsed := resp.Elapsed
 		if elapsed <= 0 {
 			elapsed = c.elapsed
 		}
 		e.ElapsedMS = elapsed.Milliseconds()
-		if resp.Usage.TotalTokens > 0 || resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0 || resp.Usage.ReasoningTokens > 0 {
+		if resp.Usage.TotalTokens > 0 || resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0 || resp.Usage.ReasoningTokens > 0 || resp.Usage.Estimated {
 			e.PromptTokens = resp.Usage.PromptTokens
 			e.CompletionTokens = resp.Usage.CompletionTokens
 			e.TotalTokens = resp.Usage.TotalTokens
@@ -252,28 +409,39 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 		}
 	}
 
-	// doCall executes one chat call, honoring replay and run limits.
-	doCall := func(callCtx context.Context, req ChatRequest, archivedForHash string) (Response, error, bool, time.Duration) {
+	replaySeq := map[string]int{}
+	// doCall executes one chat call, honoring replay and run limits. The
+	// returned origin is honest: live only after an actual Client.Chat call,
+	// replay on a store hit, replay_miss on a strict miss, none when no call
+	// was made (missing client / pre-exceeded limit).
+	doCall := func(callCtx context.Context, req ChatRequest) (Response, error, string, time.Duration) {
 		start := time.Now()
 		optsMap := RequestOptionsMap(req)
-		promptSHA := HashPrompt(archivedForHash)
+		promptSHA := HashMessages(req.Messages)
 		optSHA := HashOptions(optsMap)
 		if replay != nil {
-			if resp, _, ok := replay.Lookup(promptSHA, optSHA); ok {
+			key := ReplayKey(promptSHA, optSHA)
+			seq := replaySeq[key]
+			if resp, _, ok := replay.LookupAt(promptSHA, optSHA, seq); ok {
+				replaySeq[key] = seq + 1
 				calls++
+				resp = normalizeResponseUsage(resp)
+				if lerr := in.RunLimits.AddReplay(resp.Usage, 1); lerr != nil {
+					return resp, lerr, "replay", time.Since(start)
+				}
 				telemetry.Log(ctx).Info("llm replay hit",
-					"kind", in.Kind, "name", in.Name, "prompt_sha256", promptSHA)
-				return resp, nil, true, time.Since(start)
+					"kind", in.Kind, "name", in.Name, "prompt_sha256", promptSHA, "options_sha256", optSHA)
+				return resp, nil, "replay", time.Since(start)
 			}
 			if !in.AllowReplayMiss {
-				return Response{}, fmt.Errorf("%w: prompt=%s options=%s", ErrReplayMiss, promptSHA, optSHA), true, time.Since(start)
+				return Response{}, fmt.Errorf("%w: prompt=%s options=%s", ErrReplayMiss, promptSHA, optSHA), "replay_miss", time.Since(start)
 			}
 		}
 		if in.Client == nil {
-			return Response{}, fmt.Errorf("llm: no client configured for seam %s/%s", in.Kind, in.Name), false, time.Since(start)
+			return Response{}, fmt.Errorf("llm: no client configured for seam %s/%s", in.Kind, in.Name), "none", time.Since(start)
 		}
 		if lerr := in.RunLimits.Check(); lerr != nil {
-			return Response{}, lerr, false, time.Since(start)
+			return Response{}, lerr, "none", time.Since(start)
 		}
 		ctxAttempt := callCtx
 		var cancel context.CancelFunc
@@ -287,12 +455,19 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 		calls++
 		elapsed := time.Since(start)
 		if cerr != nil {
-			return resp, cerr, false, elapsed
+			return resp, cerr, "live", elapsed
+		}
+		resp = normalizeResponseUsage(resp)
+		if in.RunLimits != nil && in.RunLimits.CostCapConfigured() && !resp.Usage.CostReported && resp.CostUSD == 0 {
+			if in.RunLimits.NoteCostUnreported() {
+				telemetry.Log(ctx).Warn("llm: maxRunCostUSD configured but provider reported no cost — the cost cap cannot trigger",
+					"kind", in.Kind, "name", in.Name)
+			}
 		}
 		if lerr := in.RunLimits.Add(resp.Usage, 1); lerr != nil {
-			return resp, lerr, false, elapsed
+			return resp, lerr, "live", elapsed
 		}
-		return resp, nil, false, elapsed
+		return resp, nil, "live", elapsed
 	}
 
 	var lastErr error
@@ -336,18 +511,14 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 			maxTokens = cap
 		}
 		req := makeReq(messages, maxTokens, currentReasoning)
-		resp, cerr, replayHit, callElapsed := doCall(ctx, req, archived)
-		origin := "live"
-		if replayHit {
-			origin = "replay"
-		}
+		resp, cerr, origin, callElapsed := doCall(ctx, req)
 		if cerr != nil {
 			status := resp.HTTPStatus
 			if status == 0 {
 				status = HTTPStatusOf(cerr)
 			}
 			resp.HTTPStatus = status
-			c := seamCall{resp: resp, prompt: archived, req: req, archived: archived, elapsed: callElapsed, origin: origin}
+			c := seamCall{resp: resp, prompt: archived, req: req, elapsed: callElapsed, origin: origin}
 			recordCall(attempt, c, []string{cerr.Error()}, false, 0)
 			if errors.Is(cerr, ErrReplayMiss) || errors.Is(cerr, ErrLimitExceeded) {
 				return "", calls, notes, cerr
@@ -366,7 +537,7 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 		// Truncation handling: finish_reason "length" is a hard rejection
 		// unless a bounded continuation recovers a complete response.
 		if resp.FinishReason == "length" {
-			baseCall := seamCall{resp: resp, prompt: archived, req: req, archived: archived, elapsed: callElapsed, origin: origin}
+			baseCall := seamCall{resp: resp, prompt: archived, req: req, elapsed: callElapsed, origin: origin}
 			if strings.TrimSpace(resp.Content) == "" {
 				note := "response truncated (finish_reason length) — reasoning_exhausted: the token budget was consumed before any content was emitted"
 				if in.ReasoningFallback != nil {
@@ -398,12 +569,8 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 					)
 					contArchived := archived + fmt.Sprintf("\n\n[continuation %d] %s", contIndex, continuationPrompt)
 					contReq := makeReq(contMsgs, maxTokens, currentReasoning)
-					contResp, cerr2, replayHit2, contElapsed := doCall(ctx, contReq, contArchived)
-					contOrigin := "live"
-					if replayHit2 {
-						contOrigin = "replay"
-					}
-					cc := seamCall{resp: contResp, prompt: contArchived, req: contReq, archived: contArchived, elapsed: contElapsed, origin: contOrigin}
+					contResp, cerr2, contOrigin, contElapsed := doCall(ctx, contReq)
+					cc := seamCall{resp: contResp, prompt: contArchived, req: contReq, elapsed: contElapsed, origin: contOrigin}
 					if cerr2 != nil {
 						status := contResp.HTTPStatus
 						if status == 0 {
@@ -424,6 +591,7 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 				}
 				if contErr != nil {
 					errs := []string{contErr.Error()}
+					baseCall.resp = aggregateContinuationUsage(baseCall.resp, conts)
 					recordCall(attempt, baseCall, errs, false, 0)
 					for i, cc := range conts {
 						recordCall(attempt, cc, errs, true, i+1)
@@ -442,6 +610,7 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 				if finalResp.FinishReason == "length" {
 					note := "response truncated (finish_reason length) — continuation cap reached without a complete response"
 					lastErr = errors.New(note)
+					baseCall.resp = aggregateContinuationUsage(baseCall.resp, conts)
 					recordCall(attempt, baseCall, []string{note}, false, 0)
 					for i, cc := range conts {
 						recordCall(attempt, cc, nil, true, i+1)
@@ -450,23 +619,35 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 					notes = append(notes, note)
 					continue
 				}
-				// Merge usage/cost/reasoning into the accepted response.
-				accepted := resp
+				// Merge content/usage/cost/reasoning from the base and every
+				// continuation call into the accepted response exactly once.
+				accepted := aggregateContinuationUsage(resp, conts)
 				accepted.Content = merged
 				accepted.FinishReason = finalResp.FinishReason
-				accepted.Provider = firstNonEmpty(finalResp.Provider, resp.Provider)
-				accepted.Model = firstNonEmpty(finalResp.Model, resp.Model)
-				accepted.Reasoning = resp.Reasoning
-				accepted.CostUSD = resp.CostUSD
-				if len(conts) > 0 {
-					accepted.Reasoning += finalResp.Reasoning
-					accepted.CostUSD += finalResp.CostUSD
+				if finalResp.Provider != "" {
+					accepted.Provider = finalResp.Provider
+					accepted.ProviderReported = finalResp.ProviderReported || resp.ProviderReported
+				} else {
+					accepted.Provider = resp.Provider
+					accepted.ProviderReported = resp.ProviderReported
 				}
+				if finalResp.Model != "" {
+					accepted.Model = finalResp.Model
+					accepted.ModelReported = finalResp.ModelReported || resp.ModelReported
+				} else {
+					accepted.Model = resp.Model
+					accepted.ModelReported = resp.ModelReported
+				}
+				accepted.Usage.Provider = accepted.Provider
+				accepted.Usage.ProviderReported = accepted.ProviderReported
+				accepted.Usage.ServedModel = accepted.Model
+				accepted.Usage.ServedModelReported = accepted.ModelReported
 				if cap > 0 {
 					if berr := in.Budget.CheckOutputCap(merged, cap); berr != nil {
 						lastErr = berr
 						telemetry.Log(ctx).Warn("llm output over cap",
 							"name", in.Name, "attempt", attempt+1, "max", maxAttempts, "error", berr.Error())
+						baseCall.resp = aggregateContinuationUsage(baseCall.resp, conts)
 						recordCall(attempt, baseCall, []string{berr.Error()}, false, 0)
 						for i, cc := range conts {
 							recordCall(attempt, cc, nil, true, i+1)
@@ -489,6 +670,7 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 					telemetry.Log(ctx).Warn("llm attempt rejected — retrying",
 						"name", in.Name, "attempt", attempt+1, "max", maxAttempts,
 						"errors", len(gateErrs), "first", firstErrSummary(gateErrs))
+					baseCall.resp = aggregateContinuationUsage(baseCall.resp, conts)
 					recordCall(attempt, baseCall, gateErrs, false, 0)
 					for i, cc := range conts {
 						recordCall(attempt, cc, nil, true, i+1)
@@ -520,7 +702,7 @@ func RunSeam(ctx context.Context, in SeamInput) (payload string, calls int, note
 				"finish_reason", resp.FinishReason, "total_tokens", resp.Usage.TotalTokens)
 			notes = append(notes, "response truncated (finish_reason "+resp.FinishReason+") — the payload may be incomplete")
 		}
-		baseCall := seamCall{resp: resp, prompt: archived, req: req, archived: archived, elapsed: callElapsed, origin: origin}
+		baseCall := seamCall{resp: resp, prompt: archived, req: req, elapsed: callElapsed, origin: origin}
 		if cap > 0 {
 			if berr := in.Budget.CheckOutputCap(resp.Content, cap); berr != nil {
 				lastErr = berr

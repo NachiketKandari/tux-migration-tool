@@ -338,3 +338,26 @@ func TestNewFromConfigPopulatesExtendedEndpoint(t *testing.T) {
 		t.Fatalf("endpoint zero temp not sent: %v", fake.Requests[0]["temperature"])
 	}
 }
+
+func TestMissingUsageEstimatesPromptAndFallbackFlags(t *testing.T) {
+	fake := NewFakeServer(FakeResponse{Content: "abcdefgh"})
+	defer fake.Close()
+	cli := New(Endpoint{ProfileName: "p", Model: "m", APIBase: fake.URL, Temperature: 0.1, MaxTokens: 100})
+	prompt := "this prompt is long enough to estimate prompt tokens accurately"
+	resp, err := cli.Chat(context.Background(), ChatRequest{Messages: []Message{{Role: "system", Content: "sys"}, {Role: "user", Content: prompt}}})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if !resp.Usage.Estimated || resp.Usage.PromptTokens <= 0 || resp.Usage.CompletionTokens != 2 || resp.Usage.TotalTokens <= 0 {
+		t.Fatalf("estimated usage: %+v", resp.Usage)
+	}
+	if resp.CostReported || resp.Usage.CostReported || resp.CostUSD != 0 {
+		t.Fatalf("cost should be unreported: %+v", resp)
+	}
+	if resp.ProviderReported || resp.ModelReported || resp.Provider != "p" || resp.Model != "m" {
+		t.Fatalf("fallback provider/model must not claim reported: %+v", resp)
+	}
+	if !resp.Usage.ProviderReported && resp.Usage.ServedModelReported {
+		t.Fatalf("usage flags inconsistent: %+v", resp.Usage)
+	}
+}

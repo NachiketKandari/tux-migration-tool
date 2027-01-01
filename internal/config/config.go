@@ -60,11 +60,11 @@ func Default() *Config {
 			{
 				Name:     "onprem-vllm",
 				Provider: "openai-compatible",
-				// Office OpenAI-compatible gateway: POST
-				// https://ai.iseccorp.in/api/chat/completions with
-				// Authorization: Bearer <key>, model id exact.
-				Model:     "/opt/vllm/models/Qwen3.8-27B-FP8",
-				APIBase:   "https://ai.iseccorp.in/api",
+				// Provider-neutral placeholder: copy the example config and fill
+				// in your real OpenAI-compatible endpoint/model id. The client
+				// POSTs <apiBase>/chat/completions with Authorization: Bearer <key>.
+				Model:     "<model-id>",
+				APIBase:   "https://llm.example.invalid/v1",
 				APIKeyEnv: "VLLM_API_KEY",
 				Options:   RequestOptions{Temperature: ptr(0.1), MaxTokens: 32768, Stream: false, Timeout: Duration(120 * time.Second), Retries: 3},
 			},
@@ -74,7 +74,7 @@ func Default() *Config {
 				Model:     "<openrouter-model-id>", // fill in your local .tuxconv.yaml
 				APIBase:   "https://openrouter.ai/api/v1",
 				APIKeyEnv: "OPENROUTER_API_KEY",
-				Options:   RequestOptions{Temperature: ptr(0.1), MaxTokens: 4000, Stream: true},
+				Options:   RequestOptions{Temperature: ptr(0.1), MaxTokens: 4000, Stream: true, Timeout: Duration(120 * time.Second)},
 			},
 		},
 		Elision:     Elision{Mode: "safe"},
@@ -86,7 +86,7 @@ func Default() *Config {
 		Buffers:     DefaultBuffers(),
 		Paths:       DefaultPaths(),
 		Batchpy:     DefaultBatchpy(),
-		Convert:     Convert{FlowDraft: ptrb(true)},
+		Convert:     Convert{FlowDraft: ptrb(true), TxWrap: ptrb(true), RetryRepair: ptrb(false), AllowIncomplete: ptrb(false)},
 		Server:      DefaultServer(),
 	}
 }
@@ -418,7 +418,7 @@ type LLMConfig struct {
 
 // DefaultLLM returns the stock LLM runtime controls (all limits unset,
 // replay strict by default, continuation disabled).
-func DefaultLLM() LLMConfig { return LLMConfig{} }
+func DefaultLLM() LLMConfig { return LLMConfig{ReplayStrict: ptrb(true)} }
 
 // ResolvedOptions is the effective request shape for one profile + seam.
 // Temperature is a pointer so an explicit 0 (deterministic sampling) is
@@ -427,14 +427,20 @@ func DefaultLLM() LLMConfig { return LLMConfig{} }
 type ResolvedOptions struct {
 	Temperature *float64
 	MaxTokens   int
-	Stream      bool
-	Timeout     time.Duration
-	Retries     int
-	Reasoning   *ReasoningOptions
-	Provider    *ProviderOptions
-	Seed        *int
-	TopP        *float64
-	Extra       map[string]any
+	// SeamMaxTokens is the explicit requestOptions.seams[seam].maxTokens
+	// override (0 when the seam did not set one). It is separate from
+	// MaxTokens so callers can raise the per-call cap without disabling the
+	// dynamic output policy, which only yields when a seam explicitly
+	// overrides max_tokens.
+	SeamMaxTokens int
+	Stream        bool
+	Timeout       time.Duration
+	Retries       int
+	Reasoning     *ReasoningOptions
+	Provider      *ProviderOptions
+	Seed          *int
+	TopP          *float64
+	Extra         map[string]any
 }
 
 // RunLimitsConfig is the resolved config-facing view of the run-wide LLM
@@ -574,6 +580,7 @@ func (c *Config) ResolvedOptions(m *Model, seam string) ResolvedOptions {
 				}
 				if so.MaxTokens > 0 {
 					r.MaxTokens = so.MaxTokens
+					r.SeamMaxTokens = so.MaxTokens
 				}
 				if so.Reasoning != nil {
 					r.Reasoning = so.Reasoning
@@ -651,7 +658,9 @@ type Elision struct {
 }
 
 // Concurrency is the opt-in DB-unit worker count (pipeline-three-parts 2b)
-// plus the separate bounded LLM worker count.
+// plus the reserved LLM worker field. llmWorkers currently accepts only 1:
+// the pipeline has no parallel LLM execution path, and validation rejects
+// >1 rather than advertising a knob that does nothing.
 type Concurrency struct {
 	Workers    int `yaml:"workers"`
 	LLMWorkers int `yaml:"llmWorkers"`

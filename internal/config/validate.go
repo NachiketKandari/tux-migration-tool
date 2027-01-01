@@ -54,7 +54,7 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("run.tokenPolicy %q: only \"static\" or \"dynamic\"", c.Run.TokenPolicy)
 	}
-	if c.Run.Temperature < 0 || c.Run.Temperature > 2 {
+	if math.IsNaN(c.Run.Temperature) || math.IsInf(c.Run.Temperature, 0) || c.Run.Temperature < 0 || c.Run.Temperature > 2 {
 		return fmt.Errorf("run.temperature %v out of range [0,2]", c.Run.Temperature)
 	}
 
@@ -96,6 +96,9 @@ func (c *Config) Validate() error {
 		if m.Options.Retries < 0 {
 			return fmt.Errorf("models[%d].requestOptions.retries must not be negative", i)
 		}
+		if time.Duration(m.Options.Timeout) < 0 {
+			return fmt.Errorf("models[%d].requestOptions.timeout must not be negative", i)
+		}
 		if err := ValidateRequestOptions(&m.Options, fmt.Sprintf("models[%d].requestOptions", i)); err != nil {
 			return err
 		}
@@ -116,6 +119,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Concurrency.LLMWorkers < 1 {
 		return fmt.Errorf("concurrency.llmWorkers must be >= 1, got %d", c.Concurrency.LLMWorkers)
+	}
+	if c.Concurrency.LLMWorkers != 1 {
+		return fmt.Errorf("concurrency.llmWorkers is reserved: bounded parallel LLM execution is not implemented yet; set it to 1 (sequential), got %d", c.Concurrency.LLMWorkers)
 	}
 	if err := ValidateLLMConfig(c.LLM); err != nil {
 		return err
@@ -241,12 +247,10 @@ func ValidateServer(s ServerConfig) error {
 
 // AllowedSeams is the fixed per-seam override vocabulary.
 var AllowedSeams = map[string]bool{
-	"naming":        true,
-	"discover":      true,
+	"naming":        true, // discover/ainames naming passes
 	"controller":    true,
 	"helper":        true,
 	"stub":          true,
-	"test":          true,
 	"fn_stub_synth": true, // alias for stub
 }
 
@@ -279,7 +283,7 @@ func ValidateRequestOptions(o *RequestOptions, path string) error {
 	}
 	for seam, so := range o.Seams {
 		if !AllowedSeams[seam] {
-			return fmt.Errorf("%s.seams[%q]: unknown seam (allowed: naming, discover, controller, helper, stub, fn_stub_synth, test)", path, seam)
+			return fmt.Errorf("%s.seams[%q]: unknown seam (allowed: naming, controller, helper, stub, fn_stub_synth)", path, seam)
 		}
 		sp := fmt.Sprintf("%s.seams[%q]", path, seam)
 		if so.Temperature != nil && (*so.Temperature < 0 || *so.Temperature > 2 || math.IsNaN(*so.Temperature)) {
