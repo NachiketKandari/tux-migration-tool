@@ -13,9 +13,11 @@ import (
 	"tux-migration-tool/internal/budget"
 	"tux-migration-tool/internal/common"
 	"tux-migration-tool/internal/gen"
+	"tux-migration-tool/internal/goast"
 	"tux-migration-tool/internal/ir"
 	"tux-migration-tool/internal/plan"
 	"tux-migration-tool/internal/telemetry"
+	"tux-migration-tool/internal/validate"
 )
 
 // Deterministic no-llm bodies (gen.DeterministicControllerBody /
@@ -24,11 +26,35 @@ import (
 // the parse-level subset of the seam gates, and recorded as skipped (an
 // LLM-enabled resume upgrades exactly these marker-carrying methods).
 
+// detBodyError is a typed gate failure for a deterministic body so the
+// placeholder path can assign the right reason code (R-DET-GATE-FAILED rather
+// than R-NO-STORE-CALLS).
+type detBodyError struct {
+	Unit   string
+	Helper bool
+	Errors []string
+}
+
+func (e *detBodyError) Error() string {
+	if e.Helper {
+		return fmt.Sprintf("convert: deterministic helper %s failed its gates: %s", e.Unit, strings.Join(e.Errors, "; "))
+	}
+	return fmt.Sprintf("convert: deterministic body for %s failed its gates: %s", e.Unit, strings.Join(e.Errors, "; "))
+}
+
+// detNoStoreError marks a genuinely empty helper body (kept for the
+// R-NO-STORE-CALLS placeholder reason).
+type detNoStoreError struct{ Unit string }
+
+func (e *detNoStoreError) Error() string {
+	return fmt.Sprintf("convert: deterministic helper %s rendered no store calls", e.Unit)
+}
+
 // deterministicController renders and gates one endpoint's deterministic
 // body. Any error degrades to the legacy skip — a deterministic gap must
 // never fail a --no-llm run.
 func deterministicController(ctx context.Context, opts Options, svc *gen.Service, unitName string) (string, error) {
-	body, err := svc.DeterministicControllerBody(unitName, opts.Plan)
+	res, err := svc.DeterministicControllerRender(unitName, opts.Plan)
 	if err != nil {
 		return "", err
 	}
@@ -40,42 +66,251 @@ func deterministicController(ctx context.Context, opts Options, svc *gen.Service
 	if err != nil {
 		return "", err
 	}
-	if errs := detControllerGates(opts, body, c, calls); len(errs) > 0 {
+	if errs := detControllerGates(opts, res, c, calls); len(errs) > 0 {
 		telemetry.Log(ctx).Warn("deterministic controller failed its gates — leaving skipped",
 			"unit", unitName, "errors", strings.Join(errs, "; "))
-		return "", fmt.Errorf("convert: deterministic body for %s failed its gates: %s", unitName, strings.Join(errs, "; "))
+		return "", &detBodyError{Unit: unitName, Errors: errs}
 	}
-	return body, nil
+	return res.Body, nil
 }
 
 // detControllerGates runs the parse-level subset of the seam gates over a
-// deterministic body: parse/shape, required calls (from the resolved call
-// map, not a prompt view), tuxedo, tx, and the empty-if transparency gate.
-// The condition-census gate stays LLM-only (no draft is rendered here).
-func detControllerGates(opts Options, body string, c *ir.Condition, calls map[string]budget.DBCall) []string {
+// deterministic body: parse/shape, emitted call/helper contract, omitted-call
+// accounting, partition cross-check, tuxedo, emitted-only tx contract, and the
+// empty-if transparency gate. The LLM seam gates remain untouched.
+func detControllerGates(opts Options, res *gen.DeterministicRender, c *ir.Condition, calls map[string]budget.DBCall) []string {
 	var errs []string
+	body := ""
+	if res != nil {
+		body = res.Body
+	}
 	errs = append(errs, validateBody(opts, body)...)
+	if res == nil {
+		return append(errs, "accounting contract: deterministic render returned no contract")
+	}
 	receiver := receiverOf(opts)
-	for _, want := range detRequiredStoreCalls(calls, receiver) {
-		if !strings.Contains(body, want) {
-			errs = append(errs, "orchestration contract: "+strings.TrimSuffix(want, "(")+" missing from the deterministic body")
-		}
-	}
-	for _, want := range detRequiredHelpers(opts, c) {
-		if !strings.Contains(body, want) {
-			errs = append(errs, "orchestration contract: "+strings.TrimSuffix(want, "(")+" missing from the deterministic body")
-		}
-	}
+	errs = append(errs, detEmittedContractErrs(body, res, receiver)...)
+	errs = append(errs, detOmittedAccountingErrs(body, res.OmittedCalls, res.OmittedHelpers)...)
+	errs = append(errs, detPartitionErrs(res, calls)...)
 	errs = append(errs, controllerTuxedoErrs(body)...)
-	errs = append(errs, txGateErrs(body, calls)...)
+	emittedCalls := detEmittedCallsMap(calls, res.EmittedCalls)
+	errs = append(errs, txGateErrs(body, emittedCalls)...)
+	errs = append(errs, txCallsInsideExecTransaction(body, res.EmittedCalls, receiver)...)
 	errs = append(errs, emptyIfErrs(body)...)
+	return errs
+}
+
+// detEmittedContractErrs requires every emitted store call and helper to
+// appear in the rendered body.
+func detEmittedContractErrs(body string, res *gen.DeterministicRender, receiver string) []string {
+	var errs []string
+	for _, r := range res.EmittedCalls {
+		spell := detCallSpelling(r, receiver)
+		if !strings.Contains(body, spell+"(") {
+			errs = append(errs, "orchestration contract: "+spell+" missing from the deterministic body")
+		}
+	}
+	for _, h := range res.EmittedHelpers {
+		want := common.GoCtrlRecv + "." + h.GoName
+		if !strings.Contains(body, want+"(") {
+			errs = append(errs, "orchestration contract: "+want+" missing from the deterministic body")
+		}
+	}
+	return errs
+}
+
+func detCallSpelling(r gen.DetCallRef, receiver string) string {
+	recv := r.Receiver
+	if recv == "" {
+		recv = strings.TrimSuffix(receiver, ".")
+	}
+	if recv == "" {
+		return r.Name
+	}
+	return recv + "." + r.Name
+}
+
+// detOmittedAccountingErrs requires a reason-coded TODO naming every omitted
+// planned call/helper.
+func detOmittedAccountingErrs(body string, omittedCalls, omittedHelpers []gen.DetOmitted) []string {
+	var errs []string
+	all := make([]gen.DetOmitted, 0, len(omittedCalls)+len(omittedHelpers))
+	all = append(all, omittedCalls...)
+	all = append(all, omittedHelpers...)
+	for _, o := range all {
+		if detOmittedAccounted(body, o) {
+			continue
+		}
+		errs = append(errs, "orchestration contract: "+o.Name+" was planned but omitted without a reason-coded TODO")
+	}
+	return errs
+}
+
+func detOmittedAccounted(body string, o gen.DetOmitted) bool {
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.Contains(line, "tuxconv:TODO") || !strings.Contains(line, gen.CallNotRenderedMark) {
+			continue
+		}
+		if o.Kind == "helper" {
+			if strings.Contains(line, "helper "+o.Name+" at line") {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(line, "store call "+o.Name+" at line") {
+			return true
+		}
+	}
+	return false
+}
+
+// detPartitionErrs proves the renderer accounted for every planned store call
+// and helper exactly once across emitted+omitted.
+func detPartitionErrs(res *gen.DeterministicRender, calls map[string]budget.DBCall) []string {
+	var errs []string
+	planned := map[string]bool{}
+	for qid := range calls {
+		planned[qid] = true
+	}
+	covered := map[string]int{}
+	for _, r := range res.EmittedCalls {
+		covered[r.QueryID]++
+	}
+	for _, o := range res.OmittedCalls {
+		covered[o.QueryID]++
+	}
+	if len(covered) != len(planned) {
+		errs = append(errs, fmt.Sprintf("accounting contract: deterministic render covered %d store calls but the branch plans %d", len(covered), len(planned)))
+	}
+	for qid := range planned {
+		if covered[qid] != 1 {
+			errs = append(errs, fmt.Sprintf("accounting contract: planned store call %q appears %d times across emitted+omitted (want exactly 1)", qid, covered[qid]))
+		}
+	}
+	for qid := range covered {
+		if !planned[qid] {
+			errs = append(errs, fmt.Sprintf("accounting contract: rendered store call %q is not in the planned branch calls", qid))
+		}
+	}
+	if len(res.EmittedCalls)+len(res.OmittedCalls) != len(res.PlannedCalls) {
+		errs = append(errs, fmt.Sprintf("accounting contract: emitted(%d)+omitted(%d) != planned(%d) store calls", len(res.EmittedCalls), len(res.OmittedCalls), len(res.PlannedCalls)))
+	}
+	plannedH := map[string]int{}
+	for _, h := range res.PlannedHelpers {
+		plannedH[h.GoName]++
+	}
+	coveredH := map[string]int{}
+	for _, h := range res.EmittedHelpers {
+		coveredH[h.GoName]++
+	}
+	for _, h := range res.OmittedHelpers {
+		coveredH[h.Name]++
+	}
+	if len(res.EmittedHelpers)+len(res.OmittedHelpers) != len(res.PlannedHelpers) {
+		errs = append(errs, fmt.Sprintf("accounting contract: emitted(%d)+omitted(%d) != planned(%d) helpers", len(res.EmittedHelpers), len(res.OmittedHelpers), len(res.PlannedHelpers)))
+	}
+	for name, want := range plannedH {
+		if coveredH[name] != want {
+			errs = append(errs, fmt.Sprintf("accounting contract: planned helper %q accounted %d times (want %d)", name, coveredH[name], want))
+		}
+	}
+	for name := range coveredH {
+		if plannedH[name] == 0 {
+			errs = append(errs, fmt.Sprintf("accounting contract: rendered helper %q is not in the planned helpers", name))
+		}
+	}
+	return errs
+}
+
+// detEmittedCallsMap filters the branch call map down to calls the renderer
+// actually emitted.
+func detEmittedCallsMap(calls map[string]budget.DBCall, emitted []gen.DetCallRef) map[string]budget.DBCall {
+	out := map[string]budget.DBCall{}
+	for _, r := range emitted {
+		if c, ok := calls[r.QueryID]; ok {
+			out[r.QueryID] = c
+			continue
+		}
+		for qid, c := range calls {
+			if c.Name == r.Name {
+				out[qid] = c
+				break
+			}
+		}
+	}
+	return out
+}
+
+// txCallsInsideExecTransaction verifies each emitted tx-variant call occurs
+// inside an ExecTransaction FuncLit (not before/after the closure).
+func txCallsInsideExecTransaction(body string, emitted []gen.DetCallRef, receiver string) []string {
+	_, block, _, ok := parseBodyWrapped(body)
+	if !ok {
+		return nil
+	}
+	var lits []*ast.FuncLit
+	ast.Inspect(block, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "ExecTransaction" {
+			return true
+		}
+		for _, a := range call.Args {
+			if fl, ok := a.(*ast.FuncLit); ok {
+				lits = append(lits, fl)
+			}
+		}
+		return true
+	})
+	if len(lits) == 0 {
+		return nil // txGateErrs reports the missing wrapper
+	}
+	var errs []string
+	for _, r := range emitted {
+		if r.Tx == "" {
+			continue
+		}
+		recv := strings.TrimSuffix(r.Receiver, ".")
+		if recv == "" {
+			recv = strings.TrimSuffix(receiver, ".")
+		}
+		found := false
+		for _, fl := range lits {
+			ast.Inspect(fl.Body, func(n ast.Node) bool {
+				if found {
+					return false
+				}
+				ce, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := ce.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != r.Name || selectorBase(sel.X) != recv {
+					return true
+				}
+				for _, a := range ce.Args {
+					if id, ok := a.(*ast.Ident); ok && id.Name == r.Tx {
+						found = true
+						return false
+					}
+				}
+				return true
+			})
+		}
+		if !found {
+			errs = append(errs, fmt.Sprintf("transaction contract: %s must be called inside the ExecTransaction closure with the tx handle: %s.%s(%s, %s, ...)", r.Name, r.Receiver, r.Name, r.CtxName, r.Tx))
+		}
+	}
 	return errs
 }
 
 // deterministicFnHelper renders and gates one fn helper's deterministic
 // method. Any error degrades to the legacy skip.
 func deterministicFnHelper(ctx context.Context, opts Options, svc *gen.Service, goName string) (string, error) {
-	body, err := svc.DeterministicFnHelperBody(goName, opts.Plan)
+	res, err := svc.DeterministicFnHelperRender(goName, opts.Plan)
 	if err != nil {
 		return "", err
 	}
@@ -88,13 +323,47 @@ func deterministicFnHelper(ctx context.Context, opts Options, svc *gen.Service, 
 		return "", err
 	}
 	structName := common.LowerFirst(svc.Mapping.Service) + "Controller"
-	view := detSynthView(calls)
-	if errs := fnHelperGate(body, h, structName, view, receiverOf(opts)); len(errs) > 0 {
+	if errs := detFnHelperGate(res, h, structName, calls, receiverOf(opts), stubNames(opts)); len(errs) > 0 {
 		telemetry.Log(ctx).Warn("deterministic fn helper failed its gates — leaving skipped",
 			"unit", goName, "errors", strings.Join(errs, "; "))
-		return "", fmt.Errorf("convert: deterministic helper %s failed its gates: %s", goName, strings.Join(errs, "; "))
+		return "", &detBodyError{Unit: goName, Helper: true, Errors: errs}
 	}
-	return body, nil
+	return res.Body, nil
+}
+
+// detFnHelperGate is the deterministic fn-helper gate: the same signature,
+// declaration and parse contract as the LLM seam, emitted-only call contract,
+// omitted accounting, partition check, emitted-only tx contract, and
+// undeclared/unused identifier checks. fnHelperGate remains the LLM gate.
+func detFnHelperGate(res *gen.DeterministicRender, h plan.FnHelper, structName string, calls map[string]budget.DBCall, receiver string, allow map[string]bool) []string {
+	var errs []string
+	body := ""
+	if res != nil {
+		body = res.Body
+	}
+	sig := "func (" + common.GoCtrlRecv + " *" + structName + ") " + h.GoName + "("
+	if !strings.Contains(body, sig) {
+		errs = append(errs, "the method must be declared with the fixed receiver and name: "+sig+"...) — emit one complete Go method, nothing else")
+	} else if want := fnHelperDecl(h, structName); h.Fixed && (len(h.Params) > 0 || h.Return != "") {
+		if got, ok := parsedFnSignature(body); ok && got != normalizeSignature(want) {
+			errs = append(errs, "signature contract: the method must be declared exactly as "+want+" — callers are generated against this parameter list")
+		}
+	}
+	if _, ferr := goast.Emit("convert: fn helper", "package controller\n\n"+body); ferr != nil {
+		errs = append(errs, validate.TrimGoErrors(ferr.Error())...)
+	}
+	if res == nil {
+		return append(errs, "accounting contract: deterministic render returned no contract")
+	}
+	errs = append(errs, detEmittedContractErrs(body, res, receiver)...)
+	errs = append(errs, detOmittedAccountingErrs(body, res.OmittedCalls, res.OmittedHelpers)...)
+	errs = append(errs, detPartitionErrs(res, calls)...)
+	emittedCalls := detEmittedCallsMap(calls, res.EmittedCalls)
+	errs = append(errs, txGateErrs(body, emittedCalls)...)
+	errs = append(errs, txCallsInsideExecTransaction(body, res.EmittedCalls, receiver)...)
+	errs = append(errs, undeclaredIdentErrsFunc(body, allow)...)
+	errs = append(errs, unusedLocalErrsFunc(body)...)
+	return errs
 }
 
 // detHelperQueryIDs returns the plan unit's query IDs for a fn helper.

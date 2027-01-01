@@ -16,9 +16,12 @@ type detShapeCtx struct {
 	reqMap    map[string]string
 	producers map[string]detProducer
 	locals    map[string]detLocal
-	source    string
-	fn        string
-	main      *ir.File
+	// blockedLocals are host names owned by omitted helpers; they must not
+	// be resolved via the source-assignment fallback either.
+	blockedLocals map[string]bool
+	source        string
+	fn            string
+	main          *ir.File
 
 	assignBuilt bool
 	assigns     map[string][]detAssign
@@ -138,6 +141,9 @@ func (c *detShapeCtx) resolveValue(raw string, line, depth int, visited map[stri
 		if f := c.reqMap[host]; f != "" {
 			return "request." + f, true
 		}
+	}
+	if c.blockedLocals != nil && c.blockedLocals[host] {
+		return "", false
 	}
 	if c.locals != nil {
 		if loc, ok := c.locals[host]; ok && loc.goName != "" {

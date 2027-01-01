@@ -64,6 +64,11 @@ type Result struct {
 	Dir    string
 	Output string
 	Errors []string
+	// InjectedGetDB reports that the staged store stub had to synthesize
+	// GetDB() *sqlx.DB because the generated db/interface.go did not declare
+	// it (legacy tree). Generated stores now declare it themselves, so a
+	// fresh conversion reports false.
+	InjectedGetDB bool
 }
 
 // ForModule builds Options from a staged root and the plan mapping's Module
@@ -142,9 +147,11 @@ func Check(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if err := stageDBStub(srcServiceDir, destDB, modelsImport, controllerDir); err != nil {
+	injectedGetDB, err := stageDBStub(srcServiceDir, destDB, modelsImport, controllerDir)
+	if err != nil {
 		return Result{}, err
 	}
+	res.InjectedGetDB = injectedGetDB
 	if err := stageTargetStubs(tmp); err != nil {
 		return Result{}, err
 	}
@@ -289,22 +296,24 @@ func stageModels(srcServiceDir, destModels, modulePath, serviceDir string) (stri
 var storeFieldRe = regexp.MustCompile(`\bstore\s+db\.([A-Za-z_][A-Za-z0-9_]*)`)
 
 // stageDBStub writes a db package containing just the store interface
-// declarations extracted from the generated db/interface.go, with the
-// controller-expected GetDB() *sqlx.DB added when absent. The generated DB
-// implementation file is not compiled: this check owns the controller layer.
-func stageDBStub(srcServiceDir, destDB, modelsImport, controllerDir string) error {
+// declarations extracted from the generated db/interface.go. A generated
+// store declares GetDB() *sqlx.DB itself; a legacy/hand-written interface
+// that omits it still gets one injected as a compatibility fallback, and the
+// returned injected flag reports that regeneration is needed.
+func stageDBStub(srcServiceDir, destDB, modelsImport, controllerDir string) (bool, error) {
 	if err := os.MkdirAll(destDB, 0o755); err != nil {
-		return fmt.Errorf("ctlcheck: mkdir %s: %w", destDB, err)
+		return false, fmt.Errorf("ctlcheck: mkdir %s: %w", destDB, err)
 	}
 	srcIface := filepath.Join(srcServiceDir, "db", "interface.go")
 	var decls []string
 	importsByName := map[string]string{}
 	needed := map[string]bool{}
+	injected := false
 	if data, err := os.ReadFile(srcIface); err == nil {
 		fset := token.NewFileSet()
 		f, perr := parser.ParseFile(fset, srcIface, data, 0)
 		if perr != nil {
-			return fmt.Errorf("ctlcheck: parse %s: %w", srcIface, perr)
+			return false, fmt.Errorf("ctlcheck: parse %s: %w", srcIface, perr)
 		}
 		for _, imp := range f.Imports {
 			p, uerr := strconv.Unquote(imp.Path.Value)
@@ -350,12 +359,13 @@ func stageDBStub(srcServiceDir, destDB, modelsImport, controllerDir string) erro
 				var buf bytes.Buffer
 				gen := &ast.GenDecl{Tok: token.TYPE, Specs: []ast.Spec{ts}}
 				if perr := format.Node(&buf, fset, gen); perr != nil {
-					return fmt.Errorf("ctlcheck: render store interface %s: %w", ts.Name.Name, perr)
+					return false, fmt.Errorf("ctlcheck: render store interface %s: %w", ts.Name.Name, perr)
 				}
 				block := buf.String()
 				if !hasGetDB {
 					block = addInterfaceMethod(block, "GetDB() *sqlx.DB")
 					needed["sqlx"] = true
+					injected = true
 				}
 				decls = append(decls, block)
 			}
@@ -370,6 +380,7 @@ func stageDBStub(srcServiceDir, destDB, modelsImport, controllerDir string) erro
 		}
 		decls = append(decls, "type "+name+" interface {\n\tGetDB() *sqlx.DB\n}")
 		needed["sqlx"] = true
+		injected = true
 	}
 
 	stdOrKnown := map[string]string{
@@ -422,12 +433,12 @@ func stageDBStub(srcServiceDir, destDB, modelsImport, controllerDir string) erro
 	sb.WriteString("\n")
 	src, ferr := format.Source([]byte(sb.String()))
 	if ferr != nil {
-		return fmt.Errorf("ctlcheck: format db stub: %w\n%s", ferr, sb.String())
+		return false, fmt.Errorf("ctlcheck: format db stub: %w\n%s", ferr, sb.String())
 	}
 	if err := os.WriteFile(filepath.Join(destDB, "stub.go"), src, 0o644); err != nil {
-		return fmt.Errorf("ctlcheck: write db stub: %w", err)
+		return false, fmt.Errorf("ctlcheck: write db stub: %w", err)
 	}
-	return nil
+	return injected, nil
 }
 
 // addInterfaceMethod inserts a method line before the interface declaration's

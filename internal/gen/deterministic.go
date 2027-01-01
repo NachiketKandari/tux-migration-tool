@@ -56,6 +56,19 @@ const (
 	// R-RESPONSE-FIELD-UNRESOLVED, which is what P3C is for.
 	// Keep it in step with walkreport.ReasonResponseReadKept.
 	ResponseReadKeptMark = "R-RESPONSE-READ-KEPT"
+
+	// CallNotRenderedMark accounts for a planned store call or same-file
+	// helper the deterministic walk did not emit (for example because it
+	// sits inside an unrenderable branch/loop). Every omitted planned item
+	// carries one TODO naming it; nothing is silently dropped or hoisted.
+	// Keep it in step with walkreport.ReasonCallNotRendered.
+	CallNotRenderedMark = "R-CALL-NOT-RENDERED"
+
+	// DetGateFailedMark marks a deterministic placeholder emitted because the
+	// synthesized body failed its gates. R-NO-STORE-CALLS stays reserved for
+	// a genuinely empty helper body.
+	// Keep it in step with walkreport.ReasonDetGateFailed.
+	DetGateFailedMark = "R-DET-GATE-FAILED"
 )
 
 // IsDeterministicControllerMethod reports whether src carries a
@@ -115,21 +128,31 @@ type detProducer struct {
 // DeterministicControllerBody synthesizes one endpoint's controller body
 // (bare statements for the controller-method template) with zero LLM calls.
 func (s *Service) DeterministicControllerBody(endpoint string, p *plan.Plan) (string, error) {
+	res, err := s.DeterministicControllerRender(endpoint, p)
+	if err != nil {
+		return "", err
+	}
+	return res.Body, nil
+}
+
+// DeterministicControllerRender is DeterministicControllerBody plus the
+// emitted/omitted/planned call inventory the gates consume.
+func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (*DeterministicRender, error) {
 	e := s.endpointOf(endpoint)
 	if e == nil {
-		return "", fmt.Errorf("gen: no endpoint %s", endpoint)
+		return nil, fmt.Errorf("gen: no endpoint %s", endpoint)
 	}
 	c := s.conditionOf(*e)
 	if c == nil {
-		return "", fmt.Errorf("gen: no condition for endpoint %s", endpoint)
+		return nil, fmt.Errorf("gen: no condition for endpoint %s", endpoint)
 	}
 	queries, calls, err := s.BranchCalls(c, p)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	ordered, err := s.detOrderedCalls(queries, calls)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	reqFields := s.requestFields(*e, c)
 	respFields := contractFields(c.FmlOps, ir.FmlAdd)
@@ -138,70 +161,164 @@ func (s *Service) DeterministicControllerBody(endpoint string, p *plan.Plan) (st
 	byName := detFieldSet(reqFields)
 	reqMap := detFilterReqMap(detRequestMap(s, c), byName)
 	branchSrc := s.branchSource(c.StartLine, c.EndLine)
-
-	// Resolve every call's argument expressions in legacy order so later
-	// calls can reference earlier reads: request fields by host provenance
-	// or name, earlier row results for string params, zero literals
-	// otherwise (with a TODO trail for the LLM upgrade).
-	argTODOs := map[string][]string{}
-	producers := map[string]detProducer{}
-	for _, dc := range ordered {
-		dc.call.Args = detCallArgs(dc, reqMap, byName, producers, argTODOs)
-		detRegisterProducer(producers, dc)
-	}
-	helperRes := newDetResolver(reqMap, byName, producers, nil)
-	helpers := detHelperCallsFrom(p, branchSrc, c.StartLine, helperRes, argTODOs)
 	stubTODOs := detStubTODOs(p, branchSrc)
 	tpTODOs := detTpTODOs(p, c)
 
 	tree := s.treeFor()
-	condCtx := detCondCtx{
-		reqByHost: detFilterReqMap(detCondRequestMap(s, c, reqMap), byName),
-		byName:    byName,
-		producers: producers,
-		locals:    helperRes.locals,
+	var sc *flow.Scenario
+	if e.ScenarioRef != "" || e.ScenarioFilter != "" {
+		sc = s.scenarioOf(*e)
 	}
-	flowR := newDetFlowRenderer(s, detFlowController, tree, condCtx, ordered, helpers, endpoint)
+	lo, hi := 0, 1<<30
 	if tree != nil {
-		if e.ScenarioRef != "" || e.ScenarioFilter != "" {
-			elide, residual := detScenarioFoldScopes(s.scenarioOf(*e), tree)
-			flowR.setScenarioFold(elide, residual)
-		} else if scope := detConditionScopeNode(*e, c, tree); scope != nil {
-			flowR.setScopeRoot(scope)
-		}
+		lo, hi = c.StartLine, c.EndLine
 	}
-	var captureVars []string
+
+	allowedCalls := map[*detCall]bool{}
 	for _, dc := range ordered {
-		if dc.shape != "single" && dc.shape != "rows" && dc.shape != "scalar" {
+		allowedCalls[dc] = true
+	}
+	var allowedHelpers map[string]bool // nil = all
+	forceOmit := map[*detCall]bool{}
+
+	var (
+		argTODOs       map[string][]string
+		producers      map[string]detProducer
+		helperRes      *detResolver
+		helpers        []detHelper
+		filteredLocals map[string]detLocal
+		condCtx        detCondCtx
+		flowR          *detFlowRenderer
+		flowBody       string
+		flowTODOs      []string
+		helperPre      []string
+	)
+
+	configure := func(fr *detFlowRenderer) {
+		if tree != nil {
+			if e.ScenarioRef != "" || e.ScenarioFilter != "" {
+				elide, residual := detScenarioFoldScopes(sc, tree)
+				fr.setScenarioFold(elide, residual)
+			} else if scope := detConditionScopeNode(*e, c, tree); scope != nil {
+				fr.setScopeRoot(scope)
+			}
+		}
+		if sc != nil {
+			fr.setPreambleSpans(sc.Preamble)
+		}
+		fr.setSkipCalls(forceOmit)
+	}
+
+	for iter := 0; iter < 6; iter++ {
+		argTODOs = map[string][]string{}
+		producers = map[string]detProducer{}
+		for _, dc := range ordered {
+			dc.call.Args = detCallArgs(dc, reqMap, byName, producers, argTODOs)
+			if allowedCalls == nil || allowedCalls[dc] {
+				detRegisterProducer(producers, dc)
+			}
+		}
+		helperRes = newDetResolver(reqMap, byName, producers, nil)
+		helperRes.allowedHelpers = allowedHelpers
+		helpers = detHelperCallsFrom(p, branchSrc, c.StartLine, helperRes, argTODOs)
+		filteredLocals = detFilterLocals(helperRes.locals, helperRes.localOwners, allowedHelpers)
+		condCtx = detCondCtx{
+			reqByHost: detFilterReqMap(detCondRequestMap(s, c, reqMap), byName),
+			byName:    byName,
+			producers: producers,
+			locals:    filteredLocals,
+		}
+		flowR = newDetFlowRenderer(s, detFlowController, tree, condCtx, ordered, helpers, endpoint)
+		configure(flowR)
+		flowBody, flowTODOs, helperPre = flowR.render(lo, hi)
+
+		emitted := map[*detCall]bool{}
+		for _, dc := range ordered {
+			if flowR.emittedCalls[dc] {
+				emitted[dc] = true
+			}
+		}
+		emittedHelpers := detEmittedHelperNames(helpers, flowR.emittedHelpers)
+
+		// A nested capture with no renderable Go type cannot be declared;
+		// omit the call rather than emit an undeclared identifier.
+		changed := false
+		for _, dc := range ordered {
+			if emitted[dc] && flowR.emittedDepth[dc] > 0 && (dc.shape == "single" || dc.shape == "rows" || dc.shape == "scalar") && detCaptureType(dc) == "" {
+				if !forceOmit[dc] {
+					forceOmit[dc] = true
+					delete(emitted, dc)
+					changed = true
+				}
+			}
+		}
+		if changed {
+			allowedCalls = emitted
+			allowedHelpers = emittedHelpers
 			continue
 		}
-		if !detLineNested(tree, dc.line) {
+
+		wantHelpers := allowedHelpers
+		if wantHelpers == nil {
+			wantHelpers = detHelperNameSet(helpers)
+		}
+		helpersStable := detSameHelperNameSet(emittedHelpers, wantHelpers)
+		callsStable := detSameCallSet(emitted, ordered, allowedCalls)
+		if callsStable && helpersStable {
+			break
+		}
+		allowedCalls = emitted
+		allowedHelpers = emittedHelpers
+	}
+
+	// Compute method-scope capture predeclarations from the final emitted
+	// placement (nested or otherwise needing outer scope).
+	predecl := map[*detCall]bool{}
+	var captureVars []string
+	for _, dc := range ordered {
+		if !flowR.emittedCalls[dc] {
+			continue
+		}
+		if flowR.emittedDepth[dc] <= 0 {
 			continue
 		}
 		typ := detCaptureType(dc)
 		if typ == "" {
 			continue
 		}
-		flowR.predecl[dc] = true
+		predecl[dc] = true
 		captureVars = append(captureVars, "var "+dc.capture+" "+typ)
 	}
-	lo, hi := 0, 1<<30
-	if tree != nil {
-		lo, hi = c.StartLine, c.EndLine
+	if len(predecl) > 0 {
+		flowR2 := newDetFlowRenderer(s, detFlowController, tree, condCtx, ordered, helpers, endpoint)
+		configure(flowR2)
+		flowR2.predecl = predecl
+		flowBody, flowTODOs, helperPre = flowR2.render(lo, hi)
+		flowR = flowR2
 	}
-	flowBody, flowTODOs, helperPre := flowR.render(lo, hi)
 
+	emittedOrdered := detEmittedOrdered(ordered, flowR.emittedCalls)
+	blockedLocals := map[string]bool{}
+	for host := range helperRes.locals {
+		if _, ok := filteredLocals[host]; !ok {
+			blockedLocals[host] = true
+		}
+	}
 	shapeCtx := &detShapeCtx{
-		reqMap:    reqMap,
-		producers: producers,
-		locals:    helperRes.locals,
-		source:    s.source,
-		fn:        s.Main.Entry,
-		main:      s.Main,
+		reqMap:        reqMap,
+		producers:     producers,
+		locals:        filteredLocals,
+		blockedLocals: blockedLocals,
+		source:        s.source,
+		fn:            s.Main.Entry,
+		main:          s.Main,
 	}
 	inner := &strings.Builder{}
 	inner.WriteString(flowBody)
-	detEmitShapingTree(inner, ordered, adds, respFields, respType, detScope(ordered), tree, helperRes.locals, shapeCtx)
+	detEmitShapingTree(inner, emittedOrdered, adds, respFields, respType, detScope(emittedOrdered), tree, filteredLocals, shapeCtx)
+
+	omittedItems, omittedCalls, omittedHelpers := detCollectOmitted(flowR, ordered, helpers)
+	omittedItems = sortedOmittedItems(omittedItems)
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "// %s %s — no-llm best-effort body (store calls + row→response mapping); an LLM-enabled resume upgrades it\n",
@@ -229,6 +346,9 @@ func (s *Service) DeterministicControllerBody(endpoint string, p *plan.Plan) (st
 	for _, t := range flowTODOs {
 		sb.WriteString(t + "\n")
 	}
+	for _, o := range omittedItems {
+		sb.WriteString(detOmittedTodo(o.kind, o.name, o.line, o.detail) + "\n")
+	}
 	for _, v := range captureVars {
 		sb.WriteString(v + "\n")
 	}
@@ -236,18 +356,45 @@ func (s *Service) DeterministicControllerBody(endpoint string, p *plan.Plan) (st
 		sb.WriteString(v + "\n")
 	}
 
-	if !detHasTx(ordered) {
+	tx := detHasTx(emittedOrdered)
+	var body string
+	if !tx {
 		sb.WriteString(strings.TrimRight(inner.String(), "\n") + "\n")
 		sb.WriteString("return data, nil")
-		return sb.String(), nil
+		body = sb.String()
+	} else {
+		sb.WriteString("err = utils.ExecTransaction(" + common.GoCtx + ", " + common.GoStoreCallPrefix() + "GetDB(), func(" + common.GoTx + " *sqlx.Tx) error {\n")
+		for _, line := range strings.Split(strings.TrimRight(inner.String(), "\n"), "\n") {
+			sb.WriteString(detClosureLine(line) + "\n")
+		}
+		sb.WriteString("return nil\n})")
+		sb.WriteString("\nif err != nil {\n\treturn nil, err\n}\nreturn data, nil")
+		body = sb.String()
 	}
-	sb.WriteString("err = utils.ExecTransaction(" + common.GoCtx + ", " + common.GoStoreCallPrefix() + "GetDB(), func(" + common.GoTx + " *sqlx.Tx) error {\n")
-	for _, line := range strings.Split(strings.TrimRight(inner.String(), "\n"), "\n") {
-		sb.WriteString(detClosureLine(line) + "\n")
+
+	res := &DeterministicRender{
+		Body:           body,
+		OmittedCalls:   omittedCalls,
+		OmittedHelpers: omittedHelpers,
+		TxWrapped:      tx,
 	}
-	sb.WriteString("return nil\n})")
-	sb.WriteString("\nif err != nil {\n\treturn nil, err\n}\nreturn data, nil")
-	return sb.String(), nil
+	for _, dc := range ordered {
+		res.PlannedCalls = append(res.PlannedCalls, detCallRef(dc))
+	}
+	for _, dc := range emittedOrdered {
+		res.EmittedCalls = append(res.EmittedCalls, detCallRef(dc))
+	}
+	for _, h := range helpers {
+		res.PlannedHelpers = append(res.PlannedHelpers, detHelperRef(h))
+	}
+	for i := range helpers {
+		if flowR.emittedHelpers[&helpers[i]] {
+			res.EmittedHelpers = append(res.EmittedHelpers, detHelperRef(helpers[i]))
+		}
+	}
+	res.DeclaredNames = append(res.DeclaredNames, detDeclaredNames(captureVars)...)
+	res.DeclaredNames = append(res.DeclaredNames, detDeclaredNames(helperPre)...)
+	return res, nil
 }
 
 // detConditionScopeNode resolves the condition/conditionRef arm a controller
@@ -348,6 +495,16 @@ func detScenarioFoldScopes(sc *flow.Scenario, tree *flow.Tree) (map[*flow.Node]b
 // (declaration + body) with zero LLM calls. The signature matches the
 // prescribed helper contract so callers generated against it keep compiling.
 func (s *Service) DeterministicFnHelperBody(goName string, p *plan.Plan) (string, error) {
+	res, err := s.DeterministicFnHelperRender(goName, p)
+	if err != nil {
+		return "", err
+	}
+	return res.Body, nil
+}
+
+// DeterministicFnHelperRender is DeterministicFnHelperBody plus the
+// emitted/omitted/planned inventory the gates consume.
+func (s *Service) DeterministicFnHelperRender(goName string, p *plan.Plan) (*DeterministicRender, error) {
 	var h *plan.FnHelper
 	for i := range p.FnHelpers {
 		if p.FnHelpers[i].GoName == goName {
@@ -356,32 +513,19 @@ func (s *Service) DeterministicFnHelperBody(goName string, p *plan.Plan) (string
 		}
 	}
 	if h == nil {
-		return "", fmt.Errorf("gen: no fn helper %s", goName)
+		return nil, fmt.Errorf("gen: no fn helper %s", goName)
 	}
 	structName := common.LowerFirst(s.Mapping.Service) + "Controller"
 	ids := helperQueryIDs(p, goName)
 	calls, err := s.StoreCallsFor(ids, p)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	ordered, err := s.detFnCalls(ids, calls)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	fnSrc := s.branchSource(h.StartLine, h.EndLine)
-	argTODOs := map[string][]string{}
-	producers := map[string]detProducer{}
-	for _, dc := range ordered {
-		dc.call.Args = detFnCallArgs(dc, h.Params, producers, argTODOs)
-		detRegisterProducer(producers, dc)
-	}
-	var declared []string
-	for _, pr := range h.Params {
-		declared = append(declared, pr.Name)
-	}
-	nestedRes := newDetResolver(nil, nil, producers, declared)
-	nestedRes.todoKind = "param"
-	nested := detNestedHelperCallsFrom(p, fnSrc, h, nestedRes, argTODOs)
 	stubTODOs := detStubTODOs(p, fnSrc)
 
 	decl := "func (" + common.GoCtrlRecv + " *" + structName + ") " + h.GoName + "(" + common.GoCtx + " context.Context"
@@ -395,39 +539,130 @@ func (s *Service) DeterministicFnHelperBody(goName string, p *plan.Plan) (string
 	voidRet := h.Return == ""
 	outs := outParams(h.Params)
 
+	var declared []string
+	for _, pr := range h.Params {
+		declared = append(declared, pr.Name)
+	}
 	tree := s.helperFlowTree(h.Name)
-	tx := detHasTx(ordered)
-	condCtx := detCondCtx{
-		producers: producers,
-		declared:  h.Params,
-		locals:    nestedRes.locals,
-	}
-	flowR := newDetFlowRenderer(s, detFlowFnHelper, tree, condCtx, ordered, nested, goName)
-	flowR.setFnHelper(outs, voidRet, tx)
-	preErr := false
-	if len(ordered) > 0 && !tx {
-		flowR.errDecl = true
-		preErr = true
-	}
 	lo, hi := 0, 1<<30
 	if tree != nil {
 		lo, hi = h.StartLine, h.EndLine
 	}
-	flowBody, _, helperPre := flowR.render(lo, hi)
-	var emittedOrdered []*detCall
+
+	allowedCalls := map[*detCall]bool{}
 	for _, dc := range ordered {
-		if flowR.emittedCalls[dc] {
-			emittedOrdered = append(emittedOrdered, dc)
-		}
+		allowedCalls[dc] = true
 	}
-	var emittedNested []detHelper
-	for i := range nested {
-		if flowR.emittedHelpers[&nested[i]] {
-			emittedNested = append(emittedNested, nested[i])
+	var allowedHelpers map[string]bool // nil = all
+	forceOmit := map[*detCall]bool{}
+
+	var (
+		argTODOs       map[string][]string
+		producers      map[string]detProducer
+		nestedRes      *detResolver
+		nested         []detHelper
+		filteredLocals map[string]detLocal
+		condCtx        detCondCtx
+		flowR          *detFlowRenderer
+		flowBody       string
+		helperPre      []string
+	)
+
+	for iter := 0; iter < 6; iter++ {
+		argTODOs = map[string][]string{}
+		producers = map[string]detProducer{}
+		for _, dc := range ordered {
+			dc.call.Args = detFnCallArgs(dc, h.Params, producers, argTODOs)
+			if allowedCalls == nil || allowedCalls[dc] {
+				detRegisterProducer(producers, dc)
+			}
 		}
+		nestedRes = newDetResolver(nil, nil, producers, declared)
+		nestedRes.todoKind = "param"
+		nestedRes.allowedHelpers = allowedHelpers
+		nested = detNestedHelperCallsFrom(p, fnSrc, h, nestedRes, argTODOs)
+		filteredLocals = detFilterLocals(nestedRes.locals, nestedRes.localOwners, allowedHelpers)
+		condCtx = detCondCtx{
+			producers: producers,
+			declared:  h.Params,
+			locals:    filteredLocals,
+		}
+		flowR = newDetFlowRenderer(s, detFlowFnHelper, tree, condCtx, ordered, nested, goName)
+		flowR.setFnHelper(outs, voidRet, false)
+		flowR.errDecl = true
+		flowR.setSkipCalls(forceOmit)
+		flowBody, _, helperPre = flowR.render(lo, hi)
+
+		emitted := map[*detCall]bool{}
+		for _, dc := range ordered {
+			if flowR.emittedCalls[dc] {
+				emitted[dc] = true
+			}
+		}
+		emittedHelpers := detEmittedHelperNames(nested, flowR.emittedHelpers)
+		changed := false
+		for _, dc := range ordered {
+			if emitted[dc] && flowR.emittedDepth[dc] > 0 && (dc.shape == "single" || dc.shape == "rows" || dc.shape == "scalar") && detCaptureType(dc) == "" {
+				if !forceOmit[dc] {
+					forceOmit[dc] = true
+					delete(emitted, dc)
+					changed = true
+				}
+			}
+		}
+		if changed {
+			allowedCalls = emitted
+			allowedHelpers = emittedHelpers
+			continue
+		}
+		wantHelpers := allowedHelpers
+		if wantHelpers == nil {
+			wantHelpers = detHelperNameSet(nested)
+		}
+		helpersStable := detSameHelperNameSet(emittedHelpers, wantHelpers)
+		callsStable := detSameCallSet(emitted, ordered, allowedCalls)
+		if callsStable && helpersStable {
+			break
+		}
+		allowedCalls = emitted
+		allowedHelpers = emittedHelpers
 	}
+
+	emittedOrdered := detEmittedOrdered(ordered, flowR.emittedCalls)
+	emittedNested := detEmittedHelpersList(nested, flowR.emittedHelpers)
+	tx := detHasTx(emittedOrdered)
+
+	predecl := map[*detCall]bool{}
+	var captureVars []string
+	for _, dc := range emittedOrdered {
+		if flowR.emittedDepth[dc] <= 0 {
+			continue
+		}
+		typ := detCaptureType(dc)
+		if typ == "" {
+			continue
+		}
+		predecl[dc] = true
+		captureVars = append(captureVars, "var "+dc.capture+" "+typ)
+	}
+
+	// Final render with the concrete closure/err scope and capture
+	// predeclarations. Emission decisions do not depend on these flags, so
+	// the emitted set is identical to the discovery pass.
+	flowR2 := newDetFlowRenderer(s, detFlowFnHelper, tree, condCtx, ordered, nested, goName)
+	flowR2.setFnHelper(outs, voidRet, tx)
+	flowR2.errDecl = true
+	flowR2.setSkipCalls(forceOmit)
+	flowR2.predecl = predecl
+	flowBody, _, helperPre = flowR2.render(lo, hi)
+	flowR = flowR2
+	emittedOrdered = detEmittedOrdered(ordered, flowR.emittedCalls)
+	emittedNested = detEmittedHelpersList(nested, flowR.emittedHelpers)
+	tx = detHasTx(emittedOrdered)
+
+	omittedItems, omittedCalls, omittedHelpers := detCollectOmitted(flowR, ordered, nested)
+	omittedItems = sortedOmittedItems(omittedItems)
 	cfTODOs := s.detFnControlFlowRendered(h, ordered, nested, flowR.renderedLines, emittedOrdered, emittedNested).TODOs(goName)
-	needsErr := preErr && (strings.HasPrefix(flowBody, "err =") || strings.Contains(flowBody, "\nerr ="))
 
 	var sb strings.Builder
 	sb.WriteString(decl + " {\n")
@@ -446,73 +681,80 @@ func (s *Service) DeterministicFnHelperBody(goName string, p *plan.Plan) (string
 			sb.WriteString(t + "\n")
 		}
 	}
-	// Control-flow accounting (P2). Constructs the structured walker rendered
-	// are marked rendered; a construct it could not project stays a counted
-	// R-CONTROL-FLOW-NOT-RENDERED gap.
 	for _, t := range cfTODOs {
 		sb.WriteString(t + "\n")
 	}
-	// tpcall accounting (P4, Option A). The entry-scoped placeholder path
-	// never sees a helper's tpcalls, so without this the call into the other
-	// service reaches the emitted tree as nothing at all. Each site becomes
-	// a counted gap, and detFnTPCallTail below makes the helper return the
-	// failure status so the gap cannot be mistaken for a success.
 	tps := s.tpcallsFor(h.Name)
 	for _, t := range detFnTPCallTODOs(goName, tps) {
 		sb.WriteString(t + "\n")
 	}
-	if needsErr {
+	for _, o := range omittedItems {
+		sb.WriteString(detOmittedTodo(o.kind, o.name, o.line, o.detail) + "\n")
+	}
+	if !tx && len(emittedOrdered) > 0 {
 		sb.WriteString("var err error\n")
+	}
+	for _, v := range captureVars {
+		sb.WriteString(v + "\n")
 	}
 	for _, v := range helperPre {
 		sb.WriteString(v + "\n")
 	}
 
 	body := strings.TrimRight(flowBody, "\n")
-
-	// A helper whose body came out empty is a helper we understood and could
-	// not render. Say so, with a reason code, instead of emitting a bare
-	// `return 0` that reads like an intentional no-op.
-	//
-	// The common cause is a helper whose C body is FML plus tpcall and no
-	// SQL: helperQueryIDs finds nothing, so ordered is empty and
-	// detEmitFnEvents emits nothing. That is R-NO-STORE-CALLS, not a silent
-	// success — the census in internal/walkreport counts these, and a code
-	// the corpus can produce is the whole reason R-NO-STORE-CALLS exists.
-	//
-	// The emptiness test is on the RENDERED body, not on len(ordered), so a
-	// helper whose only content was an unresolvable call still gets the
-	// marker if it genuinely produced no statements.
-	if body == "" && len(stubTODOs) == 0 && len(argTODOs) == 0 {
+	if body == "" && len(stubTODOs) == 0 && len(argTODOs) == 0 && len(omittedItems) == 0 {
 		fmt.Fprintf(&sb, "// tuxconv:TODO %s: %s — the helper body rendered empty; "+
 			"its statements are not represented in this method\n",
 			NoStoreCallsMark, goName)
 	}
 
-	// The tail is where a skipped tpcall becomes a behavioural fact rather
-	// than only a comment. Callers test the legacy status convention, so a
-	// helper that did not make its inter-service call must not report the
-	// legacy success value — see detFnTPCallTail for why the alternative
-	// persists bad data.
 	tail := detFnTail(fnSrc, h)
 	if len(tps) > 0 {
 		tail = detFnTPCallTail(h)
 	}
 
+	var out string
 	if !tx {
 		sb.WriteString(body + "\n")
 		sb.WriteString(tail + "\n}")
-		return sb.String(), nil
+		out = sb.String()
+	} else {
+		sb.WriteString("err := utils.ExecTransaction(" + common.GoCtx + ", " + common.GoStoreCallPrefix() + "GetDB(), func(" + common.GoTx + " *sqlx.Tx) error {\n")
+		sb.WriteString("var err error\n")
+		for _, line := range strings.Split(strings.TrimRight(flowBody, "\n"), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			sb.WriteString(detClosureLineFn(line) + "\n")
+		}
+		sb.WriteString("return nil\n})")
+		sb.WriteString("\nif err != nil {\n")
+		sb.WriteString(detFnErrTail(h))
+		sb.WriteString("\n}\n" + tail + "\n}")
+		out = sb.String()
 	}
-	sb.WriteString("err := utils.ExecTransaction(" + common.GoCtx + ", " + common.GoStoreCallPrefix() + "GetDB(), func(" + common.GoTx + " *sqlx.Tx) error {\n")
-	for _, line := range strings.Split(strings.TrimRight(flowBody, "\n"), "\n") {
-		sb.WriteString(detClosureLineFn(line) + "\n")
+
+	res := &DeterministicRender{
+		Body:           out,
+		OmittedCalls:   omittedCalls,
+		OmittedHelpers: omittedHelpers,
+		TxWrapped:      tx,
 	}
-	sb.WriteString("return nil\n})")
-	sb.WriteString("\nif err != nil {\n")
-	sb.WriteString(detFnErrTail(h))
-	sb.WriteString("\n}\n" + tail + "\n}")
-	return sb.String(), nil
+	for _, dc := range ordered {
+		res.PlannedCalls = append(res.PlannedCalls, detCallRef(dc))
+	}
+	for _, dc := range emittedOrdered {
+		res.EmittedCalls = append(res.EmittedCalls, detCallRef(dc))
+	}
+	for _, nh := range nested {
+		res.PlannedHelpers = append(res.PlannedHelpers, detHelperRef(nh))
+	}
+	for _, nh := range emittedNested {
+		res.EmittedHelpers = append(res.EmittedHelpers, detHelperRef(nh))
+	}
+	res.DeclaredNames = append(res.DeclaredNames, detDeclaredNames(captureVars)...)
+	res.DeclaredNames = append(res.DeclaredNames, detDeclaredNames(helperPre)...)
+	return res, nil
 }
 
 // helperQueryIDs returns the plan unit's query IDs for a fn helper Go name.
@@ -1768,13 +2010,13 @@ func detEmitFnEvents(sb *strings.Builder, ordered []*detCall, nested []detHelper
 			detEmitFnHelper(sb, ev.h, outs, voidRet, inClosure)
 			continue
 		}
-		detEmitFnStoreCall(sb, ev.dc, outs, voidRet, inClosure, &errDecl)
+		detEmitFnStoreCall(sb, ev.dc, outs, voidRet, inClosure, &errDecl, false)
 	}
 }
 
 // detEmitFnStoreCall renders one checked store call under the int-status
 // contract (no named err in scope — the first error-only call declares it).
-func detEmitFnStoreCall(sb *strings.Builder, dc *detCall, outs []plan.FnParam, voidRet, inClosure bool, errDecl *bool) {
+func detEmitFnStoreCall(sb *strings.Builder, dc *detCall, outs []plan.FnParam, voidRet, inClosure bool, errDecl *bool, capturePredeclared bool) {
 	call := detCallLine(dc)
 	if dc.shape == "error" {
 		if *errDecl {
@@ -1788,7 +2030,11 @@ func detEmitFnStoreCall(sb *strings.Builder, dc *detCall, outs []plan.FnParam, v
 		sb.WriteString(detFnErrReturn(voidRet, inClosure, "\t") + "\n}")
 		return
 	}
-	sb.WriteString(dc.capture + ", err := " + call + "\n")
+	if capturePredeclared {
+		sb.WriteString(dc.capture + ", err = " + call + "\n")
+	} else {
+		sb.WriteString(dc.capture + ", err := " + call + "\n")
+	}
 	*errDecl = true
 	sb.WriteString("if err != nil {\n")
 	sb.WriteString(detZeroOuts(outs, "\t"))

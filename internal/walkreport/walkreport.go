@@ -161,6 +161,17 @@ const (
 	// the remaining R-RESPONSE-FIELD-UNRESOLVED count means what it says.
 	ReasonResponseReadKept = "R-RESPONSE-READ-KEPT"
 
+	// ReasonCallNotRendered is a planned store call or same-file helper the
+	// deterministic renderer did not emit (for example because it is guarded
+	// by an unrenderable branch/loop). It is never hoisted out of its guard;
+	// the emitted body carries one TODO naming the omitted call/helper.
+	ReasonCallNotRendered = "R-CALL-NOT-RENDERED"
+
+	// ReasonDetGateFailed marks a deterministic placeholder emitted because
+	// the synthesized body failed its gates. R-NO-STORE-CALLS is reserved for
+	// a genuinely empty helper body.
+	ReasonDetGateFailed = "R-DET-GATE-FAILED"
+
 	// ReasonUnclassified is the escape hatch, and it is deliberately not a
 	// bucket to make the total come out even. A TODO whose shape matches no
 	// registered pattern lands here, so adding a new emitter gap without
@@ -214,6 +225,8 @@ var AllReasons = []string{
 	ReasonTPCallNotRendered,
 	ReasonNoStoreCalls,
 	ReasonResponseReadKept,
+	ReasonCallNotRendered,
+	ReasonDetGateFailed,
 	ReasonErrorPolicyUnclassified,
 	ReasonNoRowsPolarityMismatch,
 	ReasonUnclassified,
@@ -295,6 +308,14 @@ var (
 	// the prose after the colon can be reworded without moving the count.
 	responseReadKeptRe = regexp.MustCompile(`^` + ReasonResponseReadKept + `\b`)
 
+	// callNotRenderedRe matches gen's "R-CALL-NOT-RENDERED: store call
+	// c.store.GetTA at line 42 — …" / "helper FnFillUsr at line 51 — …".
+	callNotRenderedRe = regexp.MustCompile(`^` + ReasonCallNotRendered + `\b`)
+
+	// detGateFailedRe matches the placeholder marker emitted when a
+	// deterministic body fails its gates.
+	detGateFailedRe = regexp.MustCompile(`^` + ReasonDetGateFailed + `\b`)
+
 	// errorPolicyUnclassifiedRe matches the marker a target emits for a
 	// SQLCODE guard whose polarity could not be read. The guard's legacy line
 	// and its raw condition ride in the message so a non-zero count names the
@@ -318,6 +339,8 @@ var patterns = map[string][]*regexp.Regexp{
 	ReasonResponseFieldUnresolved:   {rowSourceRe, responseRoleRe},
 	ReasonNoStoreCalls:              {noStoreCallsRe},
 	ReasonResponseReadKept:          {responseReadKeptRe},
+	ReasonCallNotRendered:           {callNotRenderedRe},
+	ReasonDetGateFailed:             {detGateFailedRe},
 	ReasonNestedHelperArgUnresolved: {nestedHelperArgRe},
 	ReasonControlFlowNotRendered:    {controlFlowRe},
 	ReasonCallOutsideItsGuard:       {callOutsideGuardRe},

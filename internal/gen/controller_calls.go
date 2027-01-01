@@ -25,6 +25,13 @@ type detResolver struct {
 	producers map[string]detProducer
 	declared  []string
 	locals    map[string]detLocal
+	// localOwners records which helper(s) declared each local host var, so
+	// an omitted helper's out-param local is never reused or referenced by
+	// an emitted helper/shaping/condition path.
+	localOwners map[string]map[string]bool
+	// allowedHelpers, when non-nil, restricts reuse of pre-existing locals
+	// to helpers that are emitted (plus the current helper). nil = all.
+	allowedHelpers map[string]bool
 	// keepNames are the helper's kept legacy parameter names, so a
 	// middleware-looking call argument is only dropped when the helper
 	// signature actually did not keep it.
@@ -37,12 +44,50 @@ type detResolver struct {
 
 func newDetResolver(reqMap, byName map[string]string, producers map[string]detProducer, declared []string) *detResolver {
 	return &detResolver{
-		reqByHost: reqMap,
-		byName:    byName,
-		producers: producers,
-		declared:  declared,
-		locals:    map[string]detLocal{},
+		reqByHost:   reqMap,
+		byName:      byName,
+		producers:   producers,
+		declared:    declared,
+		locals:      map[string]detLocal{},
+		localOwners: map[string]map[string]bool{},
 	}
+}
+
+// ownerAllowed reports whether an existing local may be reused in this
+// resolver pass: either it belongs to the current helper or its owners
+// include an emitted helper.
+func (r *detResolver) ownerAllowed(host string) bool {
+	if r.allowedHelpers == nil {
+		return true
+	}
+	owners := r.localOwners[host]
+	if len(owners) == 0 {
+		return true
+	}
+	if r.goName != "" && owners[r.goName] {
+		return true
+	}
+	for owner := range owners {
+		if r.allowedHelpers[owner] {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *detResolver) setLocal(host, name, typ, owner string) {
+	r.locals[host] = detLocal{goName: name, typ: typ, declared: true}
+	if r.localOwners[host] == nil {
+		r.localOwners[host] = map[string]bool{}
+	}
+	if owner != "" {
+		r.localOwners[host][owner] = true
+	}
+}
+
+func (r *detResolver) dropLocal(host string) {
+	delete(r.locals, host)
+	delete(r.localOwners, host)
 }
 
 // detMiddlewareArgNames mirrors the convert package's session-argument scrub.
@@ -417,7 +462,12 @@ func (r *detResolver) arg(raw string, pr plan.FnParam, pre *[]string, todos map[
 	if parts.addr && parts.root != "" {
 		host := normHost(parts.root)
 		if loc, ok := r.locals[host]; ok {
-			return "&" + loc.goName
+			if r.ownerAllowed(host) {
+				return "&" + loc.goName
+			}
+			// Owned only by a helper that will not be emitted: declare a
+			// fresh local for this helper instead of referencing a dead one.
+			r.dropLocal(host)
 		}
 		if strings.HasPrefix(pr.Type, "*") {
 			elem := strings.TrimSpace(strings.TrimPrefix(pr.Type, "*"))
@@ -434,7 +484,7 @@ func (r *detResolver) arg(raw string, pr plan.FnParam, pre *[]string, todos map[
 				}
 			}
 			*pre = append(*pre, decl)
-			r.locals[host] = detLocal{goName: name, typ: elem, declared: true}
+			r.setLocal(host, name, elem, r.goName)
 			return "&" + name
 		}
 		// The C declaration was `char*` and the helper signature flattened
@@ -478,7 +528,7 @@ func (r *detResolver) resolvePlain(root string, pr plan.FnParam) (string, bool) 
 	if f := r.byName[strings.ToLower(root)]; f != "" {
 		return "request." + f, true
 	}
-	if loc, ok := r.locals[host]; ok {
+	if loc, ok := r.locals[host]; ok && r.ownerAllowed(host) {
 		return loc.goName, true
 	}
 	if name := detMatchIdent(root, r.declared); name != "" {

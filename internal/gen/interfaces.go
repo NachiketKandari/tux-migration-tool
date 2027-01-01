@@ -172,8 +172,16 @@ func (s *Service) AccumulateDBInterface(path, signature string) error {
 			return fmt.Errorf("gen: write %s: %w", path, err)
 		}
 	}
-	_, err := goast.AccumulateInterface(path, "db", s.If+"Store", signature)
-	return err
+	if _, err := goast.AccumulateInterface(path, "db", s.If+"Store", signature); err != nil {
+		return err
+	}
+	// The transaction wrapper calls c.store.GetDB(); converge older partial
+	// interface files by ensuring the method is declared exactly once. The
+	// skeleton already carries it, so this is a no-op for fresh files.
+	if _, err := goast.AccumulateInterface(path, "db", s.If+"Store", "GetDB() *sqlx.DB"); err != nil {
+		return err
+	}
+	return goast.AddImports(path, "github.com/jmoiron/sqlx")
 }
 
 func (s *Service) DBInterfaceSkeleton() (string, error) {

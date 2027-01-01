@@ -10,6 +10,7 @@ package convert
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -1197,11 +1198,19 @@ func appendPlaceholderController(ctx context.Context, opts Options, res *Result,
 // placeholder: a deterministic marker (upgrade signal), the reason-coded
 // TODO, the cause, and an error return matching the controller method's
 // (data []*Response, err error) shape.
+func placeholderReason(cause error) string {
+	var ns *detNoStoreError
+	if errors.As(cause, &ns) {
+		return gen.NoStoreCallsMark
+	}
+	return gen.DetGateFailedMark
+}
+
 func placeholderControllerBody(endpoint string, cause error) string {
 	var b strings.Builder
 	b.WriteString("// " + gen.DeterministicControllerMark + " " + endpoint +
 		" — deterministic body failed its gates; placeholder upgrades on LLM resume\n")
-	b.WriteString("// tuxconv:TODO " + gen.NoStoreCallsMark + ": " + endpoint +
+	b.WriteString("// tuxconv:TODO " + placeholderReason(cause) + ": " + endpoint +
 		" — the deterministic controller body failed its gates and was not emitted.\n")
 	b.WriteString("// Reason: " + oneLine(cause.Error()) + "\n")
 	b.WriteString("return nil, errors.New(\"tuxconv: deterministic controller " + endpoint + " failed its gates\")")
@@ -1224,7 +1233,7 @@ func placeholderFnHelperMethod(h plan.FnHelper, structName string, cause error) 
 	// instead of short-circuiting on the existing live method.
 	b.WriteString("\t// " + gen.DeterministicFnHelperMark + " " + h.GoName +
 		" — deterministic body failed its gates; placeholder upgrades on LLM resume\n")
-	b.WriteString("\t// tuxconv:TODO " + gen.NoStoreCallsMark + ": " + h.GoName +
+	b.WriteString("\t// tuxconv:TODO " + placeholderReason(cause) + ": " + h.GoName +
 		" — the deterministic body failed its gates and was not emitted.\n")
 	// The reason is a goast parse error, so it is already newline-free by
 	// construction — but oneLine keeps that a property of the renderer
@@ -1866,9 +1875,13 @@ var tuxedoRefRe = regexp.MustCompile(`(?i)(EXEC\s+SQL|FBFR32|SQLCODE|SQLCA|SETNU
 // spelling must never reach the body. One note per category keeps retry
 // feedback compact.
 func controllerTuxedoErrs(body string) []string {
+	// Scan code tokens only: comments (including deterministic gap comments
+	// that echo legacy condition text) and string literals are not calls and
+	// must not trip the gate. Real tuxedo spellings in code still match.
+	code := stripGoCommentsAndStrings(body)
 	seenCall := map[string]bool{}
 	var calls []string
-	for _, m := range tuxedoCallRe.FindAllStringSubmatch(body, -1) {
+	for _, m := range tuxedoCallRe.FindAllStringSubmatch(code, -1) {
 		name := strings.ToLower(m[1])
 		if !seenCall[name] {
 			seenCall[name] = true
@@ -1877,7 +1890,7 @@ func controllerTuxedoErrs(body string) []string {
 	}
 	seenRef := map[string]bool{}
 	var refs []string
-	for _, m := range tuxedoRefRe.FindAllString(body, -1) {
+	for _, m := range tuxedoRefRe.FindAllString(code, -1) {
 		key := strings.ToLower(strings.Join(strings.Fields(m), " "))
 		if !seenRef[key] {
 			seenRef[key] = true

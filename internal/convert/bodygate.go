@@ -461,6 +461,91 @@ func undeclaredIdentErrs(body string, allow map[string]bool) []string {
 	return errs
 }
 
+// undeclaredIdentErrsFunc is the complete-method counterpart of
+// undeclaredIdentErrs: it parses a full fn-helper method so its parameters
+// and receiver are in scope, and reports unresolved identifiers.
+func undeclaredIdentErrsFunc(body string, allow map[string]bool) []string {
+	src := "package controller\n\n" + body
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "helper.go", src, 0)
+	if err != nil {
+		return nil
+	}
+	var block *ast.BlockStmt
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv != nil && fd.Body != nil {
+			block = fd.Body
+			break
+		}
+	}
+	if block == nil {
+		return nil
+	}
+	skip := map[*ast.Ident]bool{}
+	ast.Inspect(block, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.SelectorExpr:
+			skip[x.Sel] = true
+		case *ast.KeyValueExpr:
+			if id, ok := x.Key.(*ast.Ident); ok {
+				skip[id] = true
+			}
+		case *ast.LabeledStmt:
+			skip[x.Label] = true
+		case *ast.BranchStmt:
+			if x.Label != nil {
+				skip[x.Label] = true
+			}
+		}
+		return true
+	})
+	const offset = 2 // package clause + blank line
+	var errs []string
+	seen := map[string]bool{}
+	ast.Inspect(block, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok || id.Obj != nil || skip[id] || id.Name == "_" || seen[id.Name] {
+			return true
+		}
+		seen[id.Name] = true
+		if identAllowed(id.Name, allow) {
+			return true
+		}
+		errs = append(errs, fmt.Sprintf("line %d: undefined identifier %q — legacy C names do not exist here; read request.<Field> or declare a local",
+			fset.Position(id.Pos()).Line-offset, id.Name))
+		return true
+	})
+	return errs
+}
+
+// unusedLocalErrsFunc is the complete-method counterpart of unusedLocalErrs.
+func unusedLocalErrsFunc(body string) []string {
+	src := "package controller\n\n" + body
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "helper.go", src, 0)
+	if err != nil {
+		return nil
+	}
+	const offset = 2
+	var errs []string
+	conf := types.Config{
+		Importer: importer.Default(),
+		Error: func(err error) {
+			var terr types.Error
+			if !errors.As(err, &terr) || !strings.Contains(terr.Msg, "declared and not used") {
+				return
+			}
+			line := fset.Position(terr.Pos).Line
+			if line > offset {
+				line -= offset
+			}
+			errs = append(errs, fmt.Sprintf("line %d: %s", line, terr.Msg))
+		},
+	}
+	_, _ = conf.Check("controller", fset, []*ast.File{f}, nil)
+	return errs
+}
+
 // identAllowed is the identifier allowlist for the body wrap: predeclared
 // names plus the packages the controller file assembly can import (context,
 // models, logger, errors, fmt, time, sqlx, utils) and the receiver.

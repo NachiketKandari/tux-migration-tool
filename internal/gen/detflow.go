@@ -97,23 +97,46 @@ type detFlowRenderer struct {
 	emittedCalls   map[*detCall]bool
 	emittedHelpers map[*detHelper]bool
 	renderedBodies int
+
+	// emittedDepth records the flow nesting depth at which each emitted call
+	// or helper landed (0 = method/closure root, >0 = inside a branch/loop).
+	emittedDepth       map[*detCall]int
+	emittedHelperDepth map[*detHelper]int
+
+	// preambleSpans are source [start,end] pairs from the scenario slice's
+	// shared preamble. Events on those lines are root-level method-scope
+	// events; they are never relocated into a later arm.
+	preambleSpans [][2]int
+
+	// droppedEvents are events that could not be attached to any kept flow
+	// node or preamble span. They stay omitted (accounted in the omitted
+	// inventory) rather than being hoisted unguarded.
+	droppedEvents map[*detEvent]bool
+
+	// skipCalls are planned calls force-omitted because they cannot be
+	// safely declared (e.g. a nested read with no capture type).
+	skipCalls map[*detCall]bool
 }
 
 func newDetFlowRenderer(s *Service, mode detFlowMode, tree *flow.Tree, ctx detCondCtx, ordered []*detCall, helpers []detHelper, methodName string) *detFlowRenderer {
 	r := &detFlowRenderer{
-		s:              s,
-		mode:           mode,
-		tree:           tree,
-		cond:           ctx,
-		hints:          map[int]flow.HintKind{},
-		sqlCovered:     map[*flow.Node]bool{},
-		captureByQID:   map[string]string{},
-		methodName:     methodName,
-		predecl:        map[*detCall]bool{},
-		preSeen:        map[string]bool{},
-		renderedLines:  map[int]bool{},
-		emittedCalls:   map[*detCall]bool{},
-		emittedHelpers: map[*detHelper]bool{},
+		s:                  s,
+		mode:               mode,
+		tree:               tree,
+		cond:               ctx,
+		hints:              map[int]flow.HintKind{},
+		sqlCovered:         map[*flow.Node]bool{},
+		captureByQID:       map[string]string{},
+		methodName:         methodName,
+		predecl:            map[*detCall]bool{},
+		preSeen:            map[string]bool{},
+		renderedLines:      map[int]bool{},
+		emittedCalls:       map[*detCall]bool{},
+		emittedHelpers:     map[*detHelper]bool{},
+		emittedDepth:       map[*detCall]int{},
+		emittedHelperDepth: map[*detHelper]int{},
+		droppedEvents:      map[*detEvent]bool{},
+		skipCalls:          map[*detCall]bool{},
 	}
 	if tree != nil {
 		for _, h := range flow.Match(tree) {
@@ -208,6 +231,65 @@ func (r *detFlowRenderer) setScenarioFold(elide map[*flow.Node]bool, residual ma
 	r.scenarioResidual = residual
 }
 
+// setPreambleSpans records the scenario slice's shared preamble line spans
+// (flattened [start,end] pairs). Events on these lines render at method scope
+// before the body, in source order.
+func (r *detFlowRenderer) setPreambleSpans(spans []int) {
+	for i := 0; i+1 < len(spans); i += 2 {
+		r.preambleSpans = append(r.preambleSpans, [2]int{spans[i], spans[i+1]})
+	}
+}
+
+// setSkipCalls marks planned calls the renderer must not emit.
+func (r *detFlowRenderer) setSkipCalls(skip map[*detCall]bool) {
+	if skip == nil {
+		return
+	}
+	for dc := range skip {
+		r.skipCalls[dc] = true
+	}
+}
+
+func (r *detFlowRenderer) inPreamble(line int) bool {
+	for _, sp := range r.preambleSpans {
+		if line >= sp[0] && line <= sp[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// omittedDetail renders the stable detail clause for one omitted call/helper,
+// citing the nearest unrenderable flow gap when one exists.
+func (r *detFlowRenderer) omittedDetail(line int) string {
+	var best *detFlowGap
+	bestLine := -1
+	for i := range r.gaps {
+		g := &r.gaps[i]
+		if g.line <= line && g.line > bestLine {
+			best, bestLine = g, g.line
+		}
+	}
+	if best == nil {
+		// Fall back to the closest gap after the call, if any.
+		bestDist := 1 << 30
+		for i := range r.gaps {
+			g := &r.gaps[i]
+			d := g.line - line
+			if d < 0 {
+				d = -d
+			}
+			if d < bestDist {
+				best, bestDist = g, d
+			}
+		}
+	}
+	if best != nil {
+		return fmt.Sprintf("guarded by an unrendered branch/loop at line %d; call not emitted (not hoisted)", best.line)
+	}
+	return "not projected by the deterministic walk; call not emitted (not hoisted)"
+}
+
 // render produces the structured body for the span [lo, hi] and returns the
 // rendered text plus the flow-gap TODOs and hoisted pre declarations.
 func (r *detFlowRenderer) render(lo, hi int) (body string, todos []string, pre []string) {
@@ -248,7 +330,10 @@ func (r *detFlowRenderer) buildItems(nodes []*flow.Node, evs []*detEvent, lo, hi
 	assigned := map[*flow.Node][]*detEvent{}
 	var eventOnly []*detEvent
 	for _, ev := range evs {
-		if ev.line < lo || ev.line > hi {
+		if r.droppedEvents[ev] {
+			continue
+		}
+		if ev.line < lo || ev.line > hi || r.inPreamble(ev.line) {
 			eventOnly = append(eventOnly, ev)
 			continue
 		}
@@ -320,7 +405,15 @@ func (r *detFlowRenderer) relocateEvents(lo, hi int) {
 		if ev.line >= lo && ev.line <= hi {
 			continue
 		}
+		// Scenario preamble events stay at root, ordered by their original
+		// source line; they are never relocated into a later arm.
+		if r.inPreamble(ev.line) {
+			continue
+		}
 		if ev.dc == nil {
+			// A helper event outside the retained span with no preamble home
+			// cannot be placed without hoisting it out of its guard.
+			r.droppedEvents[ev] = true
 			continue
 		}
 		matched := false
@@ -340,16 +433,11 @@ func (r *detFlowRenderer) relocateEvents(lo, hi int) {
 				break
 			}
 		}
-		if matched {
-			continue
-		}
-		for _, n := range sqlNodes {
-			if used[n] {
-				continue
-			}
-			ev.line = n.Line
-			used[n] = true
-			break
+		if !matched {
+			// No kept node to attach to: account it as omitted rather than
+			// guessing an arbitrary arm (which may be unreachable under the
+			// scenario assumption).
+			r.droppedEvents[ev] = true
 		}
 	}
 }
@@ -708,12 +796,14 @@ func (r *detFlowRenderer) emitEvent(sb *strings.Builder, ev *detEvent, indent st
 	if ev == nil {
 		return
 	}
+	depth := strings.Count(indent, "\t")
 	var b strings.Builder
 	if ev.kind == 1 {
 		if ev.h == nil {
 			return
 		}
 		r.emittedHelpers[ev.h] = true
+		r.emittedHelperDepth[ev.h] = depth
 		r.recordPre(ev.h.pre)
 		h2 := *ev.h
 		h2.pre = nil
@@ -727,12 +817,16 @@ func (r *detFlowRenderer) emitEvent(sb *strings.Builder, ev *detEvent, indent st
 		if ev.dc == nil {
 			return
 		}
+		if r.skipCalls[ev.dc] {
+			return
+		}
 		r.emittedCalls[ev.dc] = true
+		r.emittedDepth[ev.dc] = depth
 		switch r.mode {
 		case detFlowController:
 			detEmitControllerStoreCall(&b, ev.dc, r.predecl[ev.dc])
 		default:
-			detEmitFnStoreCall(&b, ev.dc, r.outs, r.voidRet, r.inClosure, &r.errDecl)
+			detEmitFnStoreCall(&b, ev.dc, r.outs, r.voidRet, r.inClosure, &r.errDecl, r.predecl[ev.dc])
 		}
 	}
 	writeIndented(sb, b.String(), indent)
@@ -883,26 +977,28 @@ func detCaptureType(dc *detCall) string {
 // control flow is finished work, and skipped events are not guard leaks.
 func (s *Service) detFnControlFlowRendered(h *plan.FnHelper, ordered []*detCall, nested []detHelper, rendered map[int]bool, emittedOrdered []*detCall, emittedNested []detHelper) fnControlFlowReport {
 	rep := s.detFnControlFlow(h, ordered, nested)
-	if len(rendered) == 0 {
-		return rep
-	}
-	for i := range rep.items {
-		if rendered[rep.items[i].line] {
-			rep.items[i].verdict = "rendered as Go control flow"
-			rep.items[i].rendered = true
+	if len(rendered) > 0 {
+		for i := range rep.items {
+			if rendered[rep.items[i].line] {
+				rep.items[i].verdict = "rendered as Go control flow"
+				rep.items[i].rendered = true
+			}
+		}
+		rep.rendered, rep.elided, rep.missing = 0, 0, 0
+		for i := range rep.items {
+			switch {
+			case rep.items[i].rendered:
+				rep.rendered++
+			case rep.items[i].verdict == verdictNotRendered:
+				rep.missing++
+			default:
+				rep.elided++
+			}
 		}
 	}
-	rep.rendered, rep.elided, rep.missing = 0, 0, 0
-	for i := range rep.items {
-		switch {
-		case rep.items[i].rendered:
-			rep.rendered++
-		case rep.items[i].verdict == verdictNotRendered:
-			rep.missing++
-		default:
-			rep.elided++
-		}
-	}
+	// Leaks are about calls that were actually emitted; an omitted call is
+	// accounted by R-CALL-NOT-RENDERED, never as an unconditionally hoisted
+	// call.
 	rep.leaks = fnFindGuardLeaks(rep.items, emittedOrdered, emittedNested)
 	return rep
 }

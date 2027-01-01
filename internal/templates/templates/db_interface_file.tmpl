@@ -18,6 +18,7 @@ type {{.StoreType}} struct {
 }
 
 type {{.IfaceName}} interface {
+	GetDB() *sqlx.DB
 {{- range .Methods}}
 	{{.}}
 {{- end}}
@@ -25,4 +26,8 @@ type {{.IfaceName}} interface {
 
 func {{.CtorName}}({{.DBParams}}) {{.IfaceName}} {
 	return &{{.StoreType}}{ {{.DBFields}} }
+}
+
+func (s *{{.StoreType}}) GetDB() *sqlx.DB {
+	return s.db
 }
