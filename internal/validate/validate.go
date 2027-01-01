@@ -210,7 +210,32 @@ func (v *Validator) CompileAll(ctx context.Context) Result {
 	// Target module path when anchored by paths.mainGo.
 	if v.opts.MainGo != "" {
 		if root, err := ResolveModuleRoot(v.opts.MainGo); err == nil {
-			return v.compileTarget(ctx, root)
+			tr := v.compileTarget(ctx, root)
+			// When the staged BaseDir lives outside the target module root,
+			// the target build cannot see it: validate the staged tree with
+			// the offline gate too rather than leaving it unvalidated.
+			if v.opts.BaseDir != "" && v.generatedTreePresent() && !pathWithin(v.opts.BaseDir, root) {
+				gr := CompileGeneratedOpts(ctx, v.opts.BaseDir, v.opts.Mapping, v.opts.WithGorm)
+				stagedFailed := gr.DegradeReason == ""
+				if gr.DegradeReason != "" {
+					if v.opts.Compile == "always" {
+						stagedFailed = true
+						gr.OK = false
+						gr.Summary = "validate.compile is \"always\" but staged tree compile degraded: " + gr.DegradeReason
+					}
+				}
+				if stagedFailed && !gr.OK {
+					tr.OK = false
+					tr.CompileOK = false
+					tr.Errors = append(tr.Errors, gr.Errors...)
+					if tr.Summary == "" {
+						tr.Summary = gr.Summary
+					} else {
+						tr.Summary += "; staged tree: " + gr.Summary
+					}
+				}
+			}
+			return tr
 		} else if v.opts.Compile == "always" && !v.generatedTreePresent() {
 			res.Errors = append(res.Errors, err.Error())
 			res.Summary = "module resolution failed"
@@ -247,6 +272,21 @@ func (v *Validator) CompileAll(ctx context.Context) Result {
 		res.Summary = "compile target missing"
 	}
 	return res
+}
+
+// pathWithin reports whether path p is the same directory as root or lives
+// beneath it (both resolved to absolute cleaned paths).
+func pathWithin(p, root string) bool {
+	ap, err1 := filepath.Abs(p)
+	ar, err2 := filepath.Abs(root)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(ar, ap)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 // compileTarget runs build/vet/test against the resolved target module.

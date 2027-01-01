@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -43,7 +44,7 @@ func runConvert(ctx context.Context, args []string) error {
 	noInline := fs.Bool("no-inline-fns", false, "Do not materialize cross-file fn_* helpers into their caller (directory mode only; they keep the legacy stub/TODO handling)")
 	retryRepair := fs.Bool("retry-repair", false, "Retry methodology A/B: rejected LLM attempts are sent back as an assistant turn for patching instead of regenerated (default off)")
 	templatesDir := fs.String("templates", "", "Directory of <template_id>.tmpl overrides (flag > templates.dir config; missing ids keep the embedded set)")
-	allowIncomplete := fs.Bool("allow-incomplete", false, "Exit 0 even when units failed, planned methods are missing, or the generated compile gate failed (summary/ledger still record every gap)")
+	allowIncomplete := fs.Bool("allow-incomplete", false, "Exit 0 even when units failed, placeholders/gaps remain, planned methods are missing, or the compile gate failed (summary/ledger still record every gap)")
 	summaryJSON := fs.String("summary-json", "", "Write the structured per-service convert summary JSON to this path")
 
 	flagArgs, positional := reorderArgs(args)
@@ -80,10 +81,13 @@ func runConvert(ctx context.Context, args []string) error {
 		return err
 	}
 	v := validate.New(validate.Options{MainGo: cfg.Paths.MainGo, Compile: cfg.ValidateCfg.Compile, RunSmoke: cfg.ValidateCfg.Run})
-	client := resolveLLMClient(ctx, cfg, *noLLM, "controller bodies")
+	client, clientErr := resolveLLMClientChecked(ctx, cfg, *noLLM, "controller bodies")
 	replayActive := wiring.llm != nil && wiring.llm.replay != nil && !*noLLM && cfg.Run.LLM
 	if replayActive && client == nil {
 		telemetry.Log(ctx).Info("llm replay mode active — serving recorded exchanges without a live client", "replay_dir", wiring.llm.replay.Dir())
+	}
+	if clientErr != nil && !replayActive {
+		return clientErr
 	}
 	w := &convertWiring{
 		cfg: wiring.cfg, budget: wiring.budget, validator: v, client: client,
@@ -221,9 +225,12 @@ func runConvertFnLib(ctx context.Context, w *convertWiring, main *ir.File, baseR
 	}
 	if _, werr := w.audit.WriteJSON(svcName+"_ledger.json", led); werr != nil {
 		log.Warn("audit archive write failed", "error", werr)
+		err = errors.Join(err, fmt.Errorf("convert: audit archive write failed: %w", werr))
 	}
 	summary := buildServiceSummary(svcName, base, degrade, res, led)
-	writeServiceImplSummary(w, summary)
+	if werr := writeServiceImplSummary(w, summary); werr != nil {
+		err = errors.Join(err, werr)
+	}
 	log.Info("convert fn library completed",
 		"service", svcName, "base", base,
 		"files", len(res.Files), "llm_calls", res.LLMCalls,
@@ -268,8 +275,10 @@ func (w *convertWiring) llmSettings() *convert.LLMRunSettings {
 
 // writeServiceImplSummary archives the per-service summary in audit and, in
 // single-service mode, writes -summary-json when configured. Fan-out mode
-// writes its summaries once all services finish (convert_dir.go).
-func writeServiceImplSummary(w *convertWiring, summary ServiceSummary) {
+// writes its summaries once all services finish (convert_dir.go). Any write
+// failure is returned so the command fails closed instead of silently
+// dropping the requested summary/audit record.
+func writeServiceImplSummary(w *convertWiring, summary ServiceSummary) error {
 	path := ""
 	if w != nil && w.summaryPath != "" && !w.fanout {
 		path = w.summaryPath
@@ -278,7 +287,10 @@ func writeServiceImplSummary(w *convertWiring, summary ServiceSummary) {
 	if w != nil {
 		rec = w.audit
 	}
-	_ = writeConvertSummary(rec, summary, path)
+	if err := writeConvertSummary(rec, summary, path); err != nil {
+		return err
+	}
+	return nil
 }
 
 // draftAndStop is convert's no-mapping fallback (draft, then stop): the
@@ -287,7 +299,10 @@ func writeServiceImplSummary(w *convertWiring, summary ServiceSummary) {
 // otherwise — and the run exits before generating anything, so the user's
 // review is a free re-run (no tree cleanup, no half-converted state).
 func draftAndStop(ctx context.Context, target string, cfg *config.Config, noLLM bool) error {
-	client := resolveLLMClient(ctx, cfg, noLLM, "endpoint naming")
+	client, cerr := resolveLLMClientChecked(ctx, cfg, noLLM, "endpoint naming")
+	if cerr != nil {
+		return cerr
+	}
 	bd := runBudget(cfg.Run)
 	n, err := discoverCore(ctx, target, discoverOutDir(""), false, cfg, client, bd)
 	if err != nil {
@@ -366,13 +381,23 @@ func convertOneService(ctx context.Context, w *convertWiring, main *ir.File, fil
 	if res == nil {
 		return nil, nil, err
 	}
+	// Mocks are generated before the summary is assembled so the summary's
+	// file list/count includes them when they actually land in the tree.
+	for _, mp := range runMocks(ctx, base, p) {
+		if _, serr := os.Stat(mp); serr == nil {
+			if !containsResultFile(res.Files, mp) {
+				res.Files = append(res.Files, mp)
+			}
+		}
+	}
 	if _, werr := w.audit.WriteJSON(mapping.Service+"_ledger.json", led); werr != nil {
 		log.Warn("audit archive write failed", "error", werr)
+		err = errors.Join(err, fmt.Errorf("convert: audit archive write failed: %w", werr))
 	}
 	summary := buildServiceSummary(mapping.Service, base, degrade, res, led)
-	writeServiceImplSummary(w, summary)
-
-	runMocks(ctx, base, p)
+	if werr := writeServiceImplSummary(w, summary); werr != nil {
+		err = errors.Join(err, werr)
+	}
 	log.Info("convert service completed",
 		"service", mapping.Service, "base", base,
 		"files", len(res.Files), "llm_calls", res.LLMCalls,
@@ -386,12 +411,18 @@ func convertOneService(ctx context.Context, w *convertWiring, main *ir.File, fil
 // agree.
 func printServiceSummary(w io.Writer, service string, res *convert.Result, led *ledger.Ledger, base, degrade string) {
 	appended, failed, _, skipped, placeholders, deviated := led.Counts()
-	synthesized, declined := 0, 0
+	synthesized, declined, typed := 0, 0, 0
 	if res != nil {
-		synthesized, declined = res.SynthesizedStubs, res.DeclinedStubs
+		synthesized, declined, typed = res.SynthesizedStubs, res.DeclinedStubs, res.TypedStubs
 	}
-	fmt.Fprintf(w, "%s: %d files written under %s — units: %d appended, %d failed, %d skipped, %d placeholders, %d stubbed fns (%d synthesized, %d declined), %d sql deviations, %d llm calls, %d aliased columns, %d condition gaps\n",
-		service, len(res.Files), base, appended, failed, skipped, placeholders, len(res.Stubs), synthesized, declined, deviated, res.LLMCalls, res.AliasedColumns, len(res.ConditionGaps))
+	// Prefer the embedded reconcile inventory when present so console,
+	// summary JSON and reconcile report the same stub/typed-seam counts.
+	if res != nil && res.Reconcile != nil && res.Reconcile.Stubs != nil {
+		st := res.Reconcile.Stubs
+		synthesized, declined, typed = st.Synthesized, st.Declined, st.Typed
+	}
+	fmt.Fprintf(w, "%s: %d files written under %s — units: %d appended, %d failed, %d skipped, %d placeholders, %d stubbed fns (%d synthesized, %d declined, %d typed seams), %d sql deviations, %d llm calls, %d aliased columns, %d condition gaps\n",
+		service, len(res.Files), base, appended, failed, skipped, placeholders, len(res.Stubs), synthesized, declined, typed, deviated, res.LLMCalls, res.AliasedColumns, len(res.ConditionGaps))
 	if degrade != "" {
 		fmt.Fprintln(w, "  note:", degrade)
 	}
@@ -425,7 +456,8 @@ func printServiceSummary(w io.Writer, service string, res *convert.Result, led *
 		fmt.Fprintf(w, "  reconcile: %d missing controllers, %d missing helpers, %d missing db methods, %d placeholder methods",
 			len(rec.MissingControllers), len(rec.MissingHelpers), len(rec.MissingDBMethods), len(rec.PlaceholderMethods))
 		if rec.Stubs != nil {
-			fmt.Fprintf(w, ", stubs: %d panic/%d synthesized/%d declined", rec.Stubs.Panic, rec.Stubs.Synthesized, rec.Stubs.Declined)
+			fmt.Fprintf(w, ", stubs: %d planned/%d synthesized/%d declined/%d typed seams/%d tpcall typed/%d panic",
+				rec.Stubs.Planned, rec.Stubs.Synthesized, rec.Stubs.Declined, rec.Stubs.Typed, rec.Stubs.TPCallTyped, rec.Stubs.Panic)
 		}
 		if len(rec.OrphanQueries) > 0 {
 			fmt.Fprintf(w, ", orphan queries: %d", len(rec.OrphanQueries))
@@ -448,7 +480,11 @@ func printServiceSummary(w io.Writer, service string, res *convert.Result, led *
 		fmt.Fprintln(w, "  condition gap:", g)
 	}
 	for _, st := range res.Stubs {
-		fmt.Fprintln(w, "  stubbed fn (panics until implemented):", st)
+		if strings.Contains(st, "(synthesized)") {
+			fmt.Fprintln(w, "  stubbed fn (synthesized):", st)
+		} else {
+			fmt.Fprintln(w, "  stubbed fn (typed explicit-failure seam until implemented):", st)
+		}
 	}
 	for _, cw := range res.Warnings {
 		fmt.Fprintln(w, "  coverage:", cw)
@@ -460,7 +496,7 @@ func printServiceSummary(w io.Writer, service string, res *convert.Result, led *
 // never a run failure (plan-conversion §4.7). The runner lives in
 // internal/gen (shared with `gentest`, PRD-2026-09-09 GT-D7); this wrapper
 // computes the plan's two interface targets.
-func runMocks(ctx context.Context, base string, p *plan.Plan) {
+func runMocks(ctx context.Context, base string, p *plan.Plan) []string {
 	targets := gomockgen.MockTargetsFor(base, p.Service)
 	for i := range targets {
 		// The plan's unit target paths may override the conventional
@@ -473,6 +509,25 @@ func runMocks(ctx context.Context, base string, p *plan.Plan) {
 		targets[i].Dest = filepath.Join(base, mockRel(p, folder, filepath.Base(targets[i].Dest)))
 	}
 	gomockgen.RunMocks(ctx, targets)
+	var generated []string
+	for _, t := range targets {
+		if _, err := os.Stat(t.Dest); err == nil {
+			generated = append(generated, t.Dest)
+		}
+	}
+	return generated
+}
+
+// containsResultFile reports whether path is already recorded (cleaned)
+// in files, so mock generation cannot double-count a file.
+func containsResultFile(files []string, path string) bool {
+	clean := filepath.Clean(path)
+	for _, f := range files {
+		if filepath.Clean(f) == clean {
+			return true
+		}
+	}
+	return false
 }
 
 func mockRel(p *plan.Plan, folder, file string) string {

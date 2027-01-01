@@ -304,46 +304,56 @@ func TestValidatorAlwaysErrorsWhenToolchainUnavailable(t *testing.T) {
 	}
 }
 
+func TestCompileGeneratedEmptyTreeFails(t *testing.T) {
+	base := t.TempDir()
+	res := CompileGenerated(context.Background(), base, testMapping())
+	if res.OK || res.CompileOK {
+		t.Fatalf("empty tree must not pass the generated compile gate: %+v", res)
+	}
+	if len(res.Errors) == 0 {
+		t.Fatalf("expected setup error for empty generated tree")
+	}
+}
+
+func TestValidatorAlwaysRunsGeneratedTreeOffline(t *testing.T) {
+	base := stagedTree(t)
+	v := New(Options{Compile: "always"}).WithGeneratedTarget(base, testMapping(), false)
+	res := v.CompileAll(context.Background())
+	if !res.OK || !res.CompileOK || res.DegradeReason != "" {
+		t.Fatalf("offline always with generated tree should run the gate green: %+v", res)
+	}
+	// Break the tree: always must fail, not degrade.
+	writeFile(t, base, "svc/controller/svc.go", "package controller\n")
+	res = v.CompileAll(context.Background())
+	if res.OK || res.CompileOK {
+		t.Fatalf("always broken generated tree must fail: %+v", res)
+	}
+}
+
+func TestValidatorTargetModuleStillValidatesStagedBaseDirOutsideRoot(t *testing.T) {
+	target := t.TempDir()
+	writeFile(t, target, "go.mod", "module target\n\ngo 1.21\n")
+	writeFile(t, target, "main.go", "package main\n\nfunc main() {}\n")
+	base := stagedTree(t)
+	v := New(Options{MainGo: filepath.Join(target, "main.go"), Compile: "auto"}).WithGeneratedTarget(base, testMapping(), false)
+	res := v.CompileAll(context.Background())
+	if !res.OK || !res.CompileOK {
+		t.Fatalf("target + healthy staged tree should pass: %+v", res)
+	}
+	// Break the staged tree outside the target module: the target build is
+	// still green, but the staged BaseDir must be validated too.
+	writeFile(t, base, "svc/controller/svc.go", "package controller\n")
+	res = v.CompileAll(context.Background())
+	if res.OK {
+		t.Fatalf("broken staged tree outside target module must fail validation: %+v", res)
+	}
+	if len(res.Errors) == 0 {
+		t.Fatalf("expected staged compile errors: %+v", res)
+	}
+}
+
 func TestCompileGeneratedWithGomockMock(t *testing.T) {
 	base := stagedTree(t)
-	writeFile(t, base, "svc/db/mock_store.go", `package db
-
-import (
-	reflect "reflect"
-
-	gomock "go.uber.org/mock/gomock"
-)
-
-type MockSvcStore struct {
-	ctrl     *gomock.Controller
-	recorder *MockSvcStoreMockRecorder
-}
-
-type MockSvcStoreMockRecorder struct {
-	mock *MockSvcStore
-}
-
-func NewMockSvcStore(ctrl *gomock.Controller) *MockSvcStore {
-	mock := &MockSvcStore{ctrl: ctrl}
-	mock.recorder = &MockSvcStoreMockRecorder{mock}
-	return mock
-}
-
-func (m *MockSvcStore) EXPECT() *MockSvcStoreMockRecorder { return m.recorder }
-
-func (m *MockSvcStore) GetOne(arg0 context.Context, arg1 string) (*models.Response, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetOne", arg0, arg1)
-	ret0, _ := ret[0].(*models.Response)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-func (mr *MockSvcStoreMockRecorder) GetOne(arg0, arg1 any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetOne", reflect.TypeOf((*MockSvcStore)(nil).GetOne), arg0, arg1)
-}
-`)
 	// add imports context/models that the mock snippet references
 	writeFile(t, base, "svc/db/mock_store.go", `package db
 

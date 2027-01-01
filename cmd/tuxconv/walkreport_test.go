@@ -116,3 +116,58 @@ endpoints:
 		t.Fatalf("strict walkreport reconcile on complete tree should pass: %v", err)
 	}
 }
+
+func TestWalkreportRejectsNonexistentControllerPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	src := writeTestFile(t, dir, "src.pc", walkreportSource)
+	missing := filepath.Join(dir, "does-not-exist")
+	err := runWalkreport(context.Background(), []string{src, "-controller", missing})
+	if err == nil {
+		t.Fatal("explicit nonexistent -controller path must error, not reconcile against cwd")
+	}
+	if !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestWalkreportStrictFailsFailedPlaceholderUnits(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	src := writeTestFile(t, dir, "src.pc", walkreportSource)
+	tree := filepath.Join(dir, "tree")
+	writeTestFile(t, tree, "controller/svc.go", `package controller
+
+import (
+	"context"
+	"errors"
+)
+
+// tuxconv:TODO R-LLM-FAILED: GetA — failed validation
+func (c *svcController) GetA(ctx context.Context) error { return errors.New("rejected") }
+
+func (c *svcController) Other() {}
+`)
+	ledgerPath := writeTestFile(t, dir, "svc.ledger.json", `{
+  "service": "svc",
+  "units": {
+    "u01": {"id": "u01", "kind": "controller_method", "name": "GetA", "status": "failed", "placeholder": true}
+  },
+  "map": []
+}`)
+	err := runWalkreport(context.Background(), []string{src, "-controller", tree, "-ledger", ledgerPath, "-strict"})
+	if err == nil {
+		t.Fatal("strict walkreport must fail on failed+placeholder unit/method")
+	}
+	if !strings.Contains(err.Error(), "failed-unit:GetA") &&
+		!strings.Contains(err.Error(), "placeholder-unit:GetA") &&
+		!strings.Contains(err.Error(), "placeholder-method:GetA") {
+		t.Fatalf("unexpected strict error: %v", err)
+	}
+	if err := runWalkreport(context.Background(), []string{
+		src, "-controller", tree, "-ledger", ledgerPath, "-strict",
+		"-waive", "failed-unit,placeholder-unit,placeholder-method",
+	}); err != nil {
+		t.Fatalf("waivers should suppress failed/placeholder strict findings: %v", err)
+	}
+}

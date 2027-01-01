@@ -108,10 +108,8 @@ func runWalkreport(ctx context.Context, args []string) error {
 		}
 		if strings.HasPrefix(f, "census is empty") {
 			// A complete tree legitimately carries no gaps; keep the
-			// non-strict warning but do not fail strict CI on it.
-			if waivesAny(waivers, "empty-census", "census-empty") {
-				continue
-			}
+			// non-strict warning but do not fail strict CI on it. (No
+			// waiver is needed or consulted for this advisory.)
 			continue
 		}
 		if strings.Contains(f, "matched no registered reason code") && waivesAny(waivers, "unclassified-todo", "unclassified", walkreport.ReasonUnclassified) {
@@ -165,14 +163,16 @@ func waivesAny(waive []string, tokens ...string) bool {
 // attachReconcile builds the plan/ledger/tree reconciliation report when a
 // mapping is given or a ledger exists (explicit -ledger or paths.ledger).
 func attachReconcile(ctx context.Context, target string, cfg *config.Config, report *walkreport.WalkReport, irFiles []*ir.File, controllerFlag, mappingFlag, ledgerFlag string) error {
-	log := telemetry.Log(ctx)
 	tree := controllerFlag
 	if tree == "" {
 		tree = defaultStagedController(cfg)
 	}
 	if tree != "" {
 		if _, err := os.Stat(tree); err != nil {
-			tree = ""
+			if controllerFlag != "" {
+				return fmt.Errorf("walkreport: -controller tree %s does not exist: %w", controllerFlag, err)
+			}
+			tree = "" // conventional default is optional; explicit flag is not
 		}
 	}
 	mappingPath := mappingFlag
@@ -203,11 +203,11 @@ func attachReconcile(ctx context.Context, target string, cfg *config.Config, rep
 	}
 	var p *plan.Plan
 	if mapping != nil {
-		if built, err := buildWalkPlan(ctx, target, cfg, mapping, irFiles); err == nil {
-			p = built
-		} else {
-			log.Warn("walkreport plan build failed — reconciling without planned units", "error", err)
+		built, err := buildWalkPlan(ctx, target, cfg, mapping, irFiles)
+		if err != nil {
+			return fmt.Errorf("walkreport: build plan for reconciliation: %w", err)
 		}
+		p = built
 	}
 	// Ledger: explicit flag, else paths.ledger when present.
 	service := ""
@@ -427,6 +427,7 @@ func walkreportCorpusWithIR(ctx context.Context, target string, cfg *config.Conf
 	}
 
 	tree := controller
+	explicitTree := controller != ""
 	if tree == "" {
 		tree = defaultStagedController(cfg)
 	}
@@ -434,6 +435,9 @@ func walkreportCorpusWithIR(ctx context.Context, target string, cfg *config.Conf
 		return report, irFiles, nil
 	}
 	if _, err := os.Stat(tree); err != nil {
+		if explicitTree {
+			return nil, nil, fmt.Errorf("walkreport: -controller tree %s does not exist: %w", tree, err)
+		}
 		log.Info("no emitted controller tree to census", "path", tree,
 			"hint", "run `tuxconv convertgo <target> -no-llm` first")
 		return report, irFiles, nil

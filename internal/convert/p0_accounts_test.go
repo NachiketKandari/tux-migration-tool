@@ -52,13 +52,13 @@ func p0RunFixture(t *testing.T, src string, m *plan.Mapping) (Options, *ledger.L
 }
 
 func TestConvertNoLLMAccountingAndCompileGate(t *testing.T) {
-	m := &plan.Mapping{Service: "gate", Module: "app/gate",
-		Endpoints: []plan.Endpoint{{Condition: 1, Name: "GateA", Route: "/gate/a"}}}
-	opts, led, base := p0RunFixture(t, detGateUnrenderableSrc, m)
+	m := &plan.Mapping{Service: "gets", Module: "app/gets",
+		Endpoints: []plan.Endpoint{{Condition: 1, Name: "GetA", Route: "/gets/a"}}}
+	opts, led, base := p0RunFixture(t, p0SelectSrc, m)
 	opts.SkipLLM = true
 	res, err := Run(context.Background(), opts)
 	if err != nil {
-		t.Fatalf("no-llm deterministic run should not be incomplete: %v", err)
+		t.Fatalf("clean no-llm deterministic run should not be incomplete: %v", err)
 	}
 	if res == nil {
 		t.Fatal("nil result")
@@ -80,13 +80,83 @@ func TestConvertNoLLMAccountingAndCompileGate(t *testing.T) {
 	if res.TierB == nil || !res.TierB.OK || !res.TierB.CompileOK || !res.CompileOK {
 		t.Fatalf("generated compile gate should pass: %+v", res.TierB)
 	}
-	if res.PlaceholderControllers != 0 && res.PlaceholderControllers != 1 {
-		t.Fatalf("unexpected placeholder controller count %d", res.PlaceholderControllers)
+	if res.PlaceholderControllers != 0 || res.PlaceholderHelpers != 0 || len(res.Placeholders) != 0 {
+		t.Fatalf("clean deterministic fixture should have no placeholders: %+v", res)
+	}
+	if _, failed, _, _, placeholders, _ := led.Counts(); failed != 0 || placeholders != 0 {
+		t.Fatalf("clean ledger should have no failed/placeholder units: failed=%d placeholders=%d", failed, placeholders)
 	}
 	if err := led.Save(); err != nil {
 		t.Fatal(err)
 	}
 	_ = base
+}
+
+// TestDeterministicFailureFailsClosedWithPlaceholder forces a deterministic
+// controller failure (the rendered body's planned store unit is removed so
+// the deterministic render/gate contract fails). The run must emit a marked
+// placeholder, record placeholder+gate-failure accounting in the ledger and
+// result, and fail closed unless AllowIncomplete is set.
+func TestDeterministicFailureFailsClosedWithPlaceholder(t *testing.T) {
+	m := &plan.Mapping{Service: "gets", Module: "app/gets",
+		Endpoints: []plan.Endpoint{{Condition: 1, Name: "GetA", Route: "/gets/a"}}}
+	opts, led, base := p0RunFixture(t, p0SelectSrc, m)
+	opts.SkipLLM = true
+	// Drop the DB method units so StoreCallsFor cannot resolve the branch's
+	// query: deterministicController returns an error and the placeholder
+	// branch runs.
+	var kept []plan.Unit
+	for _, u := range opts.Plan.Units {
+		if u.Kind == plan.KindDBMethod {
+			continue
+		}
+		kept = append(kept, u)
+	}
+	opts.Plan.Units = kept
+	res, err := Run(context.Background(), opts)
+	if err == nil {
+		t.Fatalf("deterministic failure must fail closed, got nil error: %+v", res)
+	}
+	if !strings.Contains(err.Error(), "placeholder") {
+		t.Fatalf("incomplete error should name placeholder gap: %v", err)
+	}
+	if res == nil {
+		t.Fatal("expected non-nil result alongside incomplete error")
+	}
+	if res.GateFailures == 0 {
+		t.Fatalf("expected GateFailures > 0: %+v", res)
+	}
+	if res.PlaceholderControllers != 1 || len(res.Placeholders) != 1 || res.Placeholders[0] != "GetA" {
+		t.Fatalf("placeholder accounting wrong: %+v", res)
+	}
+	uid := unitIDOf(opts.Plan, plan.KindControllerMethod)
+	e := led.Units[uid]
+	if e == nil || e.Status != ledger.StatusPlaceholder || !e.Placeholder || e.Error == "" {
+		t.Fatalf("expected ledger placeholder entry with flag+error, got %+v", e)
+	}
+	if _, failed, _, _, placeholders, _ := led.Counts(); failed != 0 || placeholders != 1 {
+		t.Fatalf("ledger counts wrong: failed=%d placeholders=%d", failed, placeholders)
+	}
+	if res.Reconcile == nil || len(res.Reconcile.PlaceholderUnits) != 1 || len(res.Reconcile.PlaceholderMethods) != 1 {
+		t.Fatalf("reconcile placeholder accounting wrong: %+v", res.Reconcile)
+	}
+	ctrl := filepath.Join(base, "gets", "controller", "gets.go")
+	data, rerr := os.ReadFile(ctrl)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if !strings.Contains(string(data), "func (c *getsController) GetA(") || !strings.Contains(string(data), "R-DET-GATE-FAILED") {
+		t.Fatalf("deterministic placeholder missing or unmarked:\n%s", data)
+	}
+	// AllowIncomplete accepts the gap with exit 0 while keeping accounting.
+	opts.AllowIncomplete = true
+	res2, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("allow-incomplete should suppress the fail-closed error: %v", err)
+	}
+	if res2 == nil || res2.PlaceholderControllers != 1 {
+		t.Fatalf("accounting still required under allow-incomplete: %+v", res2)
+	}
 }
 
 func TestConvertLLMFailureEmitsPlaceholderAndFailsClosed(t *testing.T) {
@@ -116,8 +186,14 @@ func TestConvertLLMFailureEmitsPlaceholderAndFailsClosed(t *testing.T) {
 	if len(res.MissingUnits) != 0 {
 		t.Fatalf("placeholder method satisfies the interface; missing=%v", res.MissingUnits)
 	}
-	if got := led.Units[unitIDOf(opts.Plan, plan.KindControllerMethod)]; got == nil || got.Status != ledger.StatusFailed || got.Error == "" || len(got.Targets) == 0 {
-		t.Fatalf("expected ledger failed entry with error+target, got %+v", got)
+	if got := led.Units[unitIDOf(opts.Plan, plan.KindControllerMethod)]; got == nil || got.Status != ledger.StatusFailed || !got.Placeholder || got.Error == "" || len(got.Targets) == 0 {
+		t.Fatalf("expected ledger failed+placeholder entry with error+target, got %+v", got)
+	}
+	if _, failed, _, _, placeholders, _ := led.Counts(); failed != 1 || placeholders != 1 {
+		t.Fatalf("failed+placeholder ledger must count both: failed=%d placeholders=%d", failed, placeholders)
+	}
+	if res.Reconcile == nil || len(res.Reconcile.FailedUnits) != 1 || len(res.Reconcile.PlaceholderUnits) != 1 || len(res.Reconcile.PlaceholderMethods) != 1 {
+		t.Fatalf("reconcile failed/placeholder accounting wrong: %+v", res.Reconcile)
 	}
 	// Placeholder method must be live and compile.
 	ctrl := filepath.Join(base, "gate", "controller", "gate.go")
@@ -265,8 +341,8 @@ func TestAllowIncompleteSuppressesFailClosedButKeepsAccounting(t *testing.T) {
 	if res == nil || len(res.Failed) != 1 || res.PlaceholderControllers != 1 {
 		t.Fatalf("accounting still required under allow-incomplete: %+v", res)
 	}
-	if e := led.Units[unitIDOf(opts.Plan, plan.KindControllerMethod)]; e == nil || e.Status != ledger.StatusFailed {
-		t.Fatalf("ledger status should stay failed: %+v", e)
+	if e := led.Units[unitIDOf(opts.Plan, plan.KindControllerMethod)]; e == nil || e.Status != ledger.StatusFailed || !e.Placeholder {
+		t.Fatalf("ledger status should stay failed+placeholder: %+v", e)
 	}
 }
 
@@ -310,5 +386,24 @@ func TestMissingUnitsAndOrphanQueriesDetected(t *testing.T) {
 	orphans := orphanQueries(opts)
 	if len(orphans) != 1 || orphans[0] != "q_orphan" {
 		t.Fatalf("expected q_orphan orphan, got %v", orphans)
+	}
+}
+
+func TestAlwaysCompileDegradeFailsClosed(t *testing.T) {
+	m := &plan.Mapping{Service: "gets", Module: "app/gets",
+		Endpoints: []plan.Endpoint{{Condition: 1, Name: "GetA", Route: "/gets/a"}}}
+	opts, _, _ := p0RunFixture(t, p0SelectSrc, m)
+	opts.SkipLLM = true
+	opts.Validator = validate.New(validate.Options{Compile: "always"})
+	t.Setenv("PATH", "")
+	res, err := Run(context.Background(), opts)
+	if err == nil {
+		t.Fatalf("compile: always degradation must fail closed: %+v", res)
+	}
+	if !strings.Contains(err.Error(), "compile") && !strings.Contains(err.Error(), "toolchain") && !strings.Contains(err.Error(), "always") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res == nil || res.TierB == nil || res.TierB.OK || res.TierB.DegradeReason == "" {
+		t.Fatalf("expected degraded non-OK tier B result: %+v", res)
 	}
 }

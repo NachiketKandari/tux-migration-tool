@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"tux-migration-tool/internal/audit"
 	"tux-migration-tool/internal/convert"
@@ -23,6 +24,7 @@ type ServiceSummary struct {
 	Base                   string                      `json:"base"`
 	Degrade                string                      `json:"degrade,omitempty"`
 	Files                  int                         `json:"files"`
+	GoFiles                int                         `json:"go_files"`
 	FilePaths              []string                    `json:"file_paths,omitempty"`
 	LLMCalls               int                         `json:"llm_calls"`
 	Units                  UnitCounts                  `json:"units"`
@@ -36,6 +38,8 @@ type ServiceSummary struct {
 	StubCount              int                         `json:"stub_count"`
 	SynthesizedStubs       int                         `json:"synthesized_stubs"`
 	DeclinedStubs          int                         `json:"declined_stubs"`
+	TypedStubs             int                         `json:"typed_stubs"`
+	PanicStubs             int                         `json:"panic_stubs"`
 	PlaceholderControllers int                         `json:"placeholder_controllers"`
 	PlaceholderHelpers     int                         `json:"placeholder_helpers"`
 	PreLLMFailures         int                         `json:"pre_llm_failures"`
@@ -70,6 +74,11 @@ func buildServiceSummary(service, base, degrade string, res *convert.Result, led
 	if res != nil {
 		s.Files = len(res.Files)
 		s.FilePaths = append([]string(nil), res.Files...)
+		for _, f := range res.Files {
+			if strings.HasSuffix(f, ".go") {
+				s.GoFiles++
+			}
+		}
 		s.LLMCalls = res.LLMCalls
 		s.Failed = append([]string(nil), res.Failed...)
 		s.Skipped = append([]string(nil), res.Skipped...)
@@ -81,6 +90,8 @@ func buildServiceSummary(service, base, degrade string, res *convert.Result, led
 		s.StubCount = len(res.Stubs)
 		s.SynthesizedStubs = res.SynthesizedStubs
 		s.DeclinedStubs = res.DeclinedStubs
+		s.TypedStubs = res.TypedStubs
+		s.PanicStubs = res.PanicStubs
 		s.PlaceholderControllers = res.PlaceholderControllers
 		s.PlaceholderHelpers = res.PlaceholderHelpers
 		s.PreLLMFailures = res.PreLLMFailures
@@ -89,6 +100,20 @@ func buildServiceSummary(service, base, degrade string, res *convert.Result, led
 		s.MissingUnits = append([]string(nil), res.MissingUnits...)
 		s.OrphanQueries = append([]string(nil), res.OrphanQueries...)
 		s.Reconcile = res.Reconcile
+		if res.Reconcile != nil {
+			// Keep the top-level arrays consistent with the embedded
+			// reconcile view when both are present.
+			s.Failed = append([]string(nil), res.Reconcile.FailedUnits...)
+			s.Placeholders = append([]string(nil), res.Reconcile.PlaceholderUnits...)
+		}
+		if res.Reconcile != nil && res.Reconcile.Stubs != nil {
+			st := res.Reconcile.Stubs
+			s.StubCount = st.Planned
+			s.SynthesizedStubs = st.Synthesized
+			s.DeclinedStubs = st.Declined
+			s.TypedStubs = st.Typed
+			s.PanicStubs = st.Panic
+		}
 		s.AliasedColumns = res.AliasedColumns
 		if res.TierB != nil {
 			tb := *res.TierB
@@ -129,8 +154,7 @@ func marshalSummary(s any) ([]byte, error) {
 func writeConvertSummary(rec *audit.Recorder, summary ServiceSummary, path string) error {
 	if rec != nil {
 		if _, err := rec.WriteJSON(summary.Service+"_convert_summary.json", summary); err != nil {
-			// audit failures are non-fatal warnings elsewhere; keep parity
-			_ = err
+			return fmt.Errorf("convert summary: audit write: %w", err)
 		}
 	}
 	if path == "" {

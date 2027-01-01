@@ -299,17 +299,30 @@ func stemOf(name string) string {
 // deterministic" for the caller's seam; the availability WARN keeps the
 // degrade visible. Never log the key value itself.
 func resolveLLMClient(ctx context.Context, cfg *config.Config, noLLM bool, purpose string) llm.Client {
-	log := telemetry.Log(ctx)
-	if !cfg.Run.LLM || noLLM {
-		log.Info("llm disabled — deterministic-only run", "purpose", purpose)
-		return nil
-	}
-	c, err := llm.NewFromConfig(ctx, cfg, "")
+	c, err := resolveLLMClientChecked(ctx, cfg, noLLM, purpose)
 	if err != nil {
-		log.Warn("llm client unavailable — falling back to deterministic behavior", "purpose", purpose, "error", err)
 		return nil
 	}
 	return c
+}
+
+// resolveLLMClientChecked is resolveLLMClient with the unavailable-LLM error
+// surfaced to callers that must fail closed: when run.llm is explicitly
+// requested and -no-llm was not passed, a missing key/unroutable profile is
+// an error instead of a silent deterministic fallback. An intentional
+// -no-llm or run.llm: false still yields (nil, nil).
+func resolveLLMClientChecked(ctx context.Context, cfg *config.Config, noLLM bool, purpose string) (llm.Client, error) {
+	log := telemetry.Log(ctx)
+	if !cfg.Run.LLM || noLLM {
+		log.Info("llm disabled — deterministic-only run", "purpose", purpose)
+		return nil, nil
+	}
+	c, err := llm.NewFromConfig(ctx, cfg, "")
+	if err != nil {
+		log.Warn("llm client unavailable", "purpose", purpose, "error", err)
+		return nil, fmt.Errorf("llm client unavailable for %s (run.llm is true): %w — configure the model API key or pass -no-llm", purpose, err)
+	}
+	return c, nil
 }
 
 // logConfigRouting proves the yaml routing seam end to end: which profile

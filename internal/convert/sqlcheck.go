@@ -128,18 +128,20 @@ func deviationDetails(devs []sqlchk.Deviation) string {
 	return strings.Join(parts, "; ")
 }
 
-func writeAuditJSON(ctx context.Context, opts Options, name string, v any) {
+func writeAuditJSON(ctx context.Context, opts Options, name string, v any) error {
 	if opts.Audit == nil {
-		return
+		return nil
 	}
 	data, err := json.Marshal(v)
 	if err != nil {
-		return
+		return fmt.Errorf("audit marshal %s: %w", name, err)
 	}
 	if _, err := opts.Audit.Write(name, func(w io.Writer) error {
 		_, err := w.Write(data)
 		return err
 	}); err != nil {
 		telemetry.Log(ctx).Warn("audit record failed", "file", name, "error", err)
+		return fmt.Errorf("audit write %s: %w", name, err)
 	}
+	return nil
 }
