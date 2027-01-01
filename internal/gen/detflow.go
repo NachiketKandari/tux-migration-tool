@@ -60,6 +60,20 @@ type detFlowRenderer struct {
 	captureByQID map[string]string
 	softRoot     *flow.Node
 
+	// scopeRoot is the condition arm this controller method already
+	// represents (condition / conditionRef endpoints). Its own guard is
+	// endpoint selection, not body logic, so render only its children.
+	scopeRoot *flow.Node
+	// scenarioElide marks dispatch-arm branches the scenario fold proved
+	// true under the scenario assumption. Their guards are also endpoint
+	// selection; their children render in place, without the predicate.
+	scenarioElide map[*flow.Node]bool
+	// scenarioResidual replaces a mixed folded branch predicate with the
+	// business residual (axis terms removed) rather than the full legacy
+	// condition, so a real inner check survives while the dispatch predicate
+	// stays out of the rendered controller.
+	scenarioResidual map[*flow.Node]string
+
 	methodName string
 	outs       []plan.FnParam
 	voidRet    bool
@@ -180,10 +194,24 @@ func (r *detFlowRenderer) markSQLCodeCovered(nodes []*flow.Node, callLines map[i
 	}
 }
 
+// setScopeRoot configures a controller endpoint already selected to one
+// condition/conditionRef arm: only that arm's inner body is rendered, never
+// its own dispatch guard.
+func (r *detFlowRenderer) setScopeRoot(n *flow.Node) {
+	r.scopeRoot = n
+}
+
+// setScenarioFold configures scenario-satisfied branch guards to elide and
+// mixed folded predicates to replace with their business residual.
+func (r *detFlowRenderer) setScenarioFold(elide map[*flow.Node]bool, residual map[*flow.Node]string) {
+	r.scenarioElide = elide
+	r.scenarioResidual = residual
+}
+
 // render produces the structured body for the span [lo, hi] and returns the
 // rendered text plus the flow-gap TODOs and hoisted pre declarations.
 func (r *detFlowRenderer) render(lo, hi int) (body string, todos []string, pre []string) {
-	if r.mode == detFlowController && r.tree != nil && r.softRoot == nil {
+	if r.mode == detFlowController && r.tree != nil && r.scopeRoot == nil && r.softRoot == nil {
 		for _, n := range r.tree.Root {
 			if n.Kind == flow.KindBranch && n.Line == lo && n.EndLine == hi {
 				r.softRoot = n
@@ -195,6 +223,11 @@ func (r *detFlowRenderer) render(lo, hi int) (body string, todos []string, pre [
 	var sb strings.Builder
 	if r.tree == nil {
 		items := r.buildItems(nil, r.allEvents, lo, hi)
+		sb.WriteString(r.renderItems(items, ""))
+	} else if r.scopeRoot != nil {
+		// The selected arm's header is the endpoint selection, not body
+		// logic: start inside it so no ancestor/sibling guard re-emits.
+		items := r.buildItems(r.scopeRoot.Children, r.allEvents, r.scopeRoot.Line, r.scopeRoot.EndLine)
 		sb.WriteString(r.renderItems(items, ""))
 	} else {
 		items := r.buildItems(r.tree.Root, r.allEvents, lo, hi)
@@ -377,6 +410,10 @@ func (r *detFlowRenderer) branchCond(n *flow.Node, chainRoot bool) (string, bool
 	if n == nil {
 		return "", false
 	}
+	if residual, ok := r.scenarioResidual[n]; ok && strings.TrimSpace(residual) != "" {
+		e := parseDetCond(residual)
+		return detGoCond(&e, r.cond)
+	}
 	if n.Sub == "else" {
 		if !chainRoot {
 			return "", true
@@ -450,9 +487,33 @@ func findPrevChainBranches(nodes []*flow.Node, target *flow.Node) ([]*flow.Node,
 func (r *detFlowRenderer) renderBranchChain(chain []*detItem, indent string) string {
 	var sb strings.Builder
 	open := false
+	taken := false
 	for _, it := range chain {
 		n := it.node
 		r.total++
+		if taken {
+			// A satisfied scenario arm makes every later sibling in the
+			// chain unreachable under the scenario assumption.
+			r.rendered++
+			r.renderedLines[n.Line] = true
+			continue
+		}
+		if r.scenarioElide[n] {
+			taken = true
+			body := r.renderItems(it.children, indent)
+			if body != "" {
+				if open {
+					sb.WriteString(indent + "} else {\n")
+				}
+				sb.WriteString(body)
+			}
+			r.rendered++
+			r.renderedLines[n.Line] = true
+			if strings.TrimSpace(body) != "" {
+				r.renderedBodies++
+			}
+			continue
+		}
 		if r.hints[n.Line] != "" && elidableHints[r.hints[n.Line]] {
 			r.elided++
 			continue

@@ -162,6 +162,14 @@ func (s *Service) DeterministicControllerBody(endpoint string, p *plan.Plan) (st
 		locals:    helperRes.locals,
 	}
 	flowR := newDetFlowRenderer(s, detFlowController, tree, condCtx, ordered, helpers, endpoint)
+	if tree != nil {
+		if e.ScenarioRef != "" || e.ScenarioFilter != "" {
+			elide, residual := detScenarioFoldScopes(s.scenarioOf(*e), tree)
+			flowR.setScenarioFold(elide, residual)
+		} else if scope := detConditionScopeNode(*e, c, tree); scope != nil {
+			flowR.setScopeRoot(scope)
+		}
+	}
 	var captureVars []string
 	for _, dc := range ordered {
 		if dc.shape != "single" && dc.shape != "rows" && dc.shape != "scalar" {
@@ -240,6 +248,100 @@ func (s *Service) DeterministicControllerBody(endpoint string, p *plan.Plan) (st
 	sb.WriteString("return nil\n})")
 	sb.WriteString("\nif err != nil {\n\treturn nil, err\n}\nreturn data, nil")
 	return sb.String(), nil
+}
+
+// detConditionScopeNode resolves the condition/conditionRef arm a controller
+// endpoint already represents. Starting the renderer inside that arm is what
+// keeps the dispatch predicate from wrapping the method body; whole-body
+// endpoints have no selected arm and keep their top-level guards.
+func detConditionScopeNode(e plan.Endpoint, c *ir.Condition, tree *flow.Tree) *flow.Node {
+	if tree == nil || c == nil {
+		return nil
+	}
+	if e.ConditionRef == flow.WholeBodyRef {
+		return nil
+	}
+	if e.Condition <= 0 && e.ConditionRef == "" {
+		return nil
+	}
+	var exact, lineOnly *flow.Node
+	var walk func(nodes []*flow.Node)
+	walk = func(nodes []*flow.Node) {
+		for _, n := range nodes {
+			if n.Kind == flow.KindBranch {
+				if n.Line == c.StartLine && n.EndLine == c.EndLine && exact == nil {
+					exact = n
+				}
+				if n.Line == c.StartLine && lineOnly == nil {
+					lineOnly = n
+				}
+			}
+			walk(n.Children)
+		}
+	}
+	walk(tree.Root)
+	if exact != nil {
+		return exact
+	}
+	return lineOnly
+}
+
+// detScenarioFoldScopes maps the scenario fold's decisions back onto the
+// entry flow tree: satisfied dispatch predicates are endpoint selection and
+// get elided, mixed predicates keep only their business residual, and a
+// default scenario's else arm is inlined as the selected body.
+func detScenarioFoldScopes(sc *flow.Scenario, tree *flow.Tree) (map[*flow.Node]bool, map[*flow.Node]string) {
+	if sc == nil || tree == nil {
+		return nil, nil
+	}
+	elide := map[*flow.Node]bool{}
+	residual := map[*flow.Node]string{}
+	find := func(line, end int) *flow.Node {
+		var out *flow.Node
+		var walk func(nodes []*flow.Node)
+		walk = func(nodes []*flow.Node) {
+			for _, n := range nodes {
+				if out != nil {
+					return
+				}
+				if n.Kind == flow.KindBranch && n.Line == line && n.EndLine == end {
+					out = n
+					return
+				}
+				walk(n.Children)
+			}
+		}
+		walk(tree.Root)
+		return out
+	}
+	var walk func(nodes []*flow.SliceNode, root bool)
+	walk = func(nodes []*flow.SliceNode, root bool) {
+		for _, sn := range nodes {
+			if sn.Kind == flow.KindBranch {
+				switch sn.Fold {
+				case flow.FoldSatisfied:
+					if n := find(sn.Line, sn.EndLine); n != nil {
+						elide[n] = true
+					}
+				case flow.FoldKept:
+					if root && sc.Default && sn.Sub == "else" {
+						if n := find(sn.Line, sn.EndLine); n != nil {
+							elide[n] = true
+						}
+					}
+				case flow.FoldMixed:
+					if strings.TrimSpace(sn.FoldedCond) != "" {
+						if n := find(sn.Line, sn.EndLine); n != nil {
+							residual[n] = sn.FoldedCond
+						}
+					}
+				}
+			}
+			walk(sn.Children, false)
+		}
+	}
+	walk(sc.Body, true)
+	return elide, residual
 }
 
 // DeterministicFnHelperBody synthesizes one fn helper's complete Go method
