@@ -2,6 +2,7 @@ package main
 
 import (
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -22,6 +23,7 @@ type epBlock struct {
 	nameLine  int    // 0-based index, -1 when absent
 	routeLine int
 	aiNamed   bool // the name line already carries an ai-suggested marker
+	aiRouted  bool // the route line already carries an ai-suggested marker
 }
 
 // refKey is the join key against plan.Endpoint (endpointRefKey).
@@ -82,6 +84,7 @@ func endpointBlocks(lines []string) []epBlock {
 		}
 		if epRouteLineRe.MatchString(line) && out[cur].routeLine < 0 {
 			out[cur].routeLine = i
+			out[cur].aiRouted = strings.Contains(line, "ai-suggested")
 		}
 	}
 	return out
@@ -98,43 +101,22 @@ func endpointForRef(m *plan.Mapping, b epBlock) (plan.Endpoint, bool) {
 	return plan.Endpoint{}, false
 }
 
-// patchMappingYAML rewrites the yaml text: every endpoint block with a
-// suggestion gets its name/route values and marker replaced; dbMethods
-// pins named by the suggestions' Methods update in place. All other
-// lines pass through byte-for-byte.
-func patchMappingYAML(raw string, blocks []epBlock, suggestions map[string]aiSuggestion) string {
-	lines := strings.Split(raw, "\n")
-	for _, b := range blocks {
-		sug, ok := suggestions[b.refKey()]
-		if !ok {
-			continue
-		}
-		if b.nameLine >= 0 && sug.Name != "" {
-			lines[b.nameLine] = nameIndent(lines[b.nameLine]) + "name: " + strconv.Quote(sug.Name) + " " + aiSuggestedMarker
-		}
-		if b.routeLine >= 0 && sug.Route != "" {
-			lines[b.routeLine] = nameIndent(lines[b.routeLine]) + "route: " + strconv.Quote(sug.Route) + " " + aiSuggestedMarker
-		}
-	}
-	return patchDBMethodLines(lines, suggestions)
+// dbMethodState is one dbMethods line's provenance parsed from the yaml.
+type dbMethodState struct {
+	ID          string
+	Line        int
+	AISuggested bool
+	HasName     bool
+	HasRow      bool
+	Name        string
+	Row         string
 }
 
-// patchDBMethodLines applies the suggestions' method pins to the
-// dbMethods block: `{name: X, row: Y}` values update in place, the marker
-// flips to ai-suggested, and untouched entries (queries of pruned
-// endpoints, fn-library pins) pass through untouched.
-func patchDBMethodLines(lines []string, suggestions map[string]aiSuggestion) string {
-	pins := map[string]methodPinSuggestion{}
-	for _, sug := range suggestions {
-		for id, m := range sug.Methods {
-			if _, dup := pins[id]; !dup {
-				pins[id] = m
-			}
-		}
-	}
-	if len(pins) == 0 {
-		return strings.Join(lines, "\n")
-	}
+// scanDBMethodLines parses the dbMethods block's existing entries and
+// per-line ai-suggested markers. Callers use it to skip existing AI pins
+// unless --force and to report coverage.
+func scanDBMethodLines(lines []string) map[string]dbMethodState {
+	out := map[string]dbMethodState{}
 	inDB := false
 	for i, line := range lines {
 		if topLevelKeyRe.MatchString(line) {
@@ -148,33 +130,177 @@ func patchDBMethodLines(lines []string, suggestions map[string]aiSuggestion) str
 		if m == nil {
 			continue
 		}
-		pin, ok := pins[m[2]]
+		content := m[3]
+		st := dbMethodState{
+			ID:          m[2],
+			Line:        i,
+			AISuggested: strings.Contains(line, "ai-suggested"),
+		}
+		if loc := pinNameRe.FindString(content); loc != "" {
+			st.HasName = true
+			st.Name = strings.TrimSpace(strings.TrimPrefix(loc, "name:"))
+		}
+		if loc := pinRowRe.FindString(content); loc != "" {
+			st.HasRow = true
+			st.Row = strings.TrimSpace(strings.TrimPrefix(loc, "row:"))
+		}
+		out[st.ID] = st
+	}
+	return out
+}
+
+// patchMappingYAML rewrites the yaml text: every endpoint block with a
+// suggestion gets its name/route values and marker replaced; dbMethods
+// pins named by the suggestions' Methods update in place. Existing
+// ai-suggested endpoint name/route lines and dbMethod lines are skipped
+// unless force is true. All other lines pass through byte-for-byte.
+func patchMappingYAML(raw string, blocks []epBlock, suggestions map[string]aiSuggestion, force ...bool) string {
+	f := forceFlag(force)
+	lines := strings.Split(raw, "\n")
+	for _, b := range blocks {
+		sug, ok := suggestions[b.refKey()]
 		if !ok {
 			continue
 		}
-		content := m[3]
-		changed := false
-		if pin.Name != "" {
-			content, changed = replacePinField(content, pinNameRe, "name", pin.Name, changed)
-		}
-		if pin.Row != "" {
-			if pinRowRe.MatchString(content) {
-				content, changed = replacePinField(content, pinRowRe, "row", pin.Row, changed)
-			} else {
-				content = strings.TrimSpace(content + ", row: " + pin.Row)
-				changed = true
+		if b.nameLine >= 0 && sug.Name != "" {
+			if f || !strings.Contains(lines[b.nameLine], "ai-suggested") {
+				lines[b.nameLine] = nameIndent(lines[b.nameLine]) + "name: " + strconv.Quote(sug.Name) + " " + aiSuggestedMarker
 			}
 		}
-		if !changed {
+		if b.routeLine >= 0 && sug.Route != "" {
+			if f || !strings.Contains(lines[b.routeLine], "ai-suggested") {
+				lines[b.routeLine] = nameIndent(lines[b.routeLine]) + "route: " + strconv.Quote(sug.Route) + " " + aiSuggestedMarker
+			}
+		}
+	}
+	return patchDBMethodLines(lines, suggestions, f)
+}
+
+func forceFlag(force []bool) bool {
+	return len(force) > 0 && force[0]
+}
+
+// patchDBMethodLines applies the suggestions' method pins to the
+// dbMethods block: `{name: X, row: Y}` values update in place, the marker
+// flips to ai-suggested, and untouched entries (queries of pruned
+// endpoints, fn-library pins) pass through untouched. An entry already
+// carrying an ai-suggested marker is skipped unless force is true. Missing
+// entries for proposed pins are appended to the dbMethods block. Existing
+// row pins are preserved unless force is true.
+func patchDBMethodLines(lines []string, suggestions map[string]aiSuggestion, force ...bool) string {
+	f := forceFlag(force)
+	pins := collectMethodPins(suggestions)
+	if len(pins) == 0 {
+		return strings.Join(lines, "\n")
+	}
+	inDB := false
+	dbHeader := -1
+	lastEntry := -1
+	indent := "  "
+	seen := map[string]bool{}
+	// Work on a copy so callers can reuse their line slice.
+	work := append([]string(nil), lines...)
+	for i, line := range work {
+		if topLevelKeyRe.MatchString(line) {
+			inDB = strings.HasPrefix(line, "dbMethods:")
+			if inDB && dbHeader < 0 {
+				dbHeader = i
+			}
 			continue
 		}
-		lines[i] = m[1] + m[2] + ": {" + content + "}   " + aiSuggestedMarker
+		if !inDB {
+			continue
+		}
+		m := dbMethodLineRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		id := m[2]
+		seen[id] = true
+		lastEntry = i
+		if indent == "  " && m[1] != "" {
+			indent = m[1]
+		}
+		pin, ok := pins[id]
+		if !ok {
+			continue
+		}
+		// Never overwrite an existing ai-suggested db pin unless force.
+		if !f && strings.Contains(line, "ai-suggested") {
+			continue
+		}
+		content := m[3]
+		hadRow := pinRowRe.MatchString(content)
+		touched := false
+		if pin.Name != "" {
+			content, _ = replacePinField(content, pinNameRe, "name", pin.Name, false)
+			touched = true
+		}
+		if pin.Row != "" {
+			if hadRow && !f {
+				// Keep existing user/deterministic row pins intact.
+			} else if hadRow {
+				content, _ = replacePinField(content, pinRowRe, "row", pin.Row, false)
+				touched = true
+			} else {
+				content = strings.TrimSpace(content + ", row: " + pin.Row)
+				touched = true
+			}
+		}
+		if !touched {
+			continue
+		}
+		work[i] = m[1] + m[2] + ": {" + content + "}   " + aiSuggestedMarker
 	}
-	return strings.Join(lines, "\n")
+
+	// Append entries the mapping did not previously carry for proposed pins.
+	var missing []string
+	for id, pin := range pins {
+		if seen[id] || pin.Name == "" {
+			continue
+		}
+		missing = append(missing, id)
+	}
+	sort.Strings(missing)
+	if len(missing) == 0 {
+		return strings.Join(work, "\n")
+	}
+	entry := func(id string, pin methodPinSuggestion) string {
+		content := "name: " + pin.Name
+		if pin.Row != "" {
+			content += ", row: " + pin.Row
+		}
+		return indent + id + ": {" + content + "}   " + aiSuggestedMarker
+	}
+	if dbHeader < 0 {
+		out := strings.Join(work, "\n")
+		if out != "" && !strings.HasSuffix(out, "\n") {
+			out += "\n"
+		}
+		out += "dbMethods:\n"
+		for _, id := range missing {
+			out += entry(id, pins[id]) + "\n"
+		}
+		return out
+	}
+	pos := dbHeader + 1
+	if lastEntry >= 0 {
+		pos = lastEntry + 1
+	}
+	add := make([]string, 0, len(missing))
+	for _, id := range missing {
+		add = append(add, entry(id, pins[id]))
+	}
+	out := make([]string, 0, len(work)+len(add))
+	out = append(out, work[:pos]...)
+	out = append(out, add...)
+	out = append(out, work[pos:]...)
+	return strings.Join(out, "\n")
 }
 
 // replacePinField rewrites one `field: value` inside a dbMethods brace
-// body, reporting whether anything changed.
+// body (appending the field when absent), reporting whether a rewrite
+// happened.
 func replacePinField(content string, re *regexp.Regexp, field, value string, changed bool) (string, bool) {
 	replacement := field + ": " + value
 	if re.MatchString(content) {
@@ -183,7 +309,11 @@ func replacePinField(content string, re *regexp.Regexp, field, value string, cha
 		}
 		return re.ReplaceAllString(content, replacement), true
 	}
-	return content, changed
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return replacement, true
+	}
+	return trimmed + ", " + replacement, true
 }
 
 // nameIndent preserves the block's indentation from the original line.

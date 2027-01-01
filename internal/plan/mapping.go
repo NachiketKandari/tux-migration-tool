@@ -185,6 +185,7 @@ func (m *Mapping) Validate() error {
 	scens := map[string]bool{}
 	filters := map[string]bool{}
 	names := map[string]bool{}
+	routes := map[string]int{}
 	for i, e := range m.Endpoints {
 		set := 0
 		if e.Condition >= 1 {
@@ -243,13 +244,41 @@ func (m *Mapping) Validate() error {
 			return fmt.Errorf("endpoints[%d]: endpoint name %q used twice", i, e.Name)
 		}
 		names[e.Name] = true
-		if !strings.HasPrefix(e.Route, "/") {
-			return fmt.Errorf("endpoints[%d].route %q must start with /", i, e.Route)
+		if err := ValidRoute(e.Route); err != nil {
+			return fmt.Errorf("endpoints[%d].route %q %v", i, e.Route, err)
 		}
+		if prev, dup := routes[e.Route]; dup {
+			return fmt.Errorf("endpoints[%d]: route %q used twice (also endpoints[%d])", i, e.Route, prev)
+		}
+		routes[e.Route] = i
 	}
 	for qid, pin := range m.DBMethods {
 		if !token.IsIdentifier(pin.Name) {
 			return fmt.Errorf("dbMethods[%q].name %q is not a valid Go identifier", qid, pin.Name)
+		}
+		if pin.Row != "" && !token.IsIdentifier(pin.Row) {
+			return fmt.Errorf("dbMethods[%q].row %q is not a valid Go identifier", qid, pin.Row)
+		}
+	}
+	return nil
+}
+
+// ValidRoute validates an endpoint route path: non-empty, rooted at '/',
+// no whitespace or control characters. Routes stay the loader-legal paths the
+// router emits; uniqueness across endpoints is enforced by Validate.
+func ValidRoute(route string) error {
+	if route == "" {
+		return fmt.Errorf("must not be empty")
+	}
+	if !strings.HasPrefix(route, "/") {
+		return fmt.Errorf("must start with /")
+	}
+	if len(route) < 2 {
+		return fmt.Errorf("must name a path after /")
+	}
+	for _, r := range route {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("must not contain whitespace or control characters")
 		}
 	}
 	return nil

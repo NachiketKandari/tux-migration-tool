@@ -35,6 +35,7 @@ func runDiscover(ctx context.Context, args []string) error {
 	outDir := fs.String("out", "", "Directory for the draft yamls (default: mappings/)")
 	stdout := fs.Bool("stdout", false, "Print the draft(s) instead of writing files")
 	noLLM := fs.Bool("no-llm", false, "Deterministic-only run: skip AI naming (overrides run.llm)")
+	rowPins := fs.Bool("row-pins", false, "Accept AI-proposed row struct names in the draft (validated with the generator row-shape signature); off by default")
 	configPath := fs.String("config", "", "Path to .tuxconv.yaml (default: ./.tuxconv.yaml when present, else defaults)")
 	target := fs.String("target", "", "Draft dialect: go (default) or cs — the .NET Core mapping schema")
 	listAxes := fs.Bool("list-axes", false, "Print each entry's ranked dispatch-axis registry (the scenarioFilter variables) — read-only, no drafts/artifacts")
@@ -95,8 +96,14 @@ func runDiscover(ctx context.Context, args []string) error {
 	}
 	bd := newWiring(ctx, cfg).budget
 
-	_, err = discoverCore(ctx, path, discoverOutDir(*outDir), *stdout, cfg, client, bd)
+	_, err = discoverCoreWithOptions(ctx, path, discoverOutDir(*outDir), *stdout, cfg, client, bd, discoverOptions{rowPins: *rowPins})
 	return err
+}
+
+// discoverOptions carries the discover naming toggles; discoverCore keeps
+// the zero-value default (AI row pins off) for convert's draft-and-stop path.
+type discoverOptions struct {
+	rowPins bool
 }
 
 // discoverCore is the scan-then-tag engine shared by `tuxconv discover` and
@@ -106,6 +113,10 @@ func runDiscover(ctx context.Context, args []string) error {
 // picker fills any gaps. Drafts never clobber — existing ones stay and the
 // fresh draft lands alongside as a numbered sibling.
 func discoverCore(ctx context.Context, target, out string, stdout bool, cfg *config.Config, client llm.Client, bd budget.Budget) (int, error) {
+	return discoverCoreWithOptions(ctx, target, out, stdout, cfg, client, bd, discoverOptions{})
+}
+
+func discoverCoreWithOptions(ctx context.Context, target, out string, stdout bool, cfg *config.Config, client llm.Client, bd budget.Budget, opts discoverOptions) (int, error) {
 	log := telemetry.Log(ctx)
 
 	fi, err := os.Stat(target)
@@ -175,7 +186,8 @@ func discoverCore(ctx context.Context, target, out string, stdout bool, cfg *con
 			if qualifying == 0 {
 				fmt.Printf("- %s: axis %s — no scenario carries FML traffic (reads or writes); map manually if you know better\n", f.Entry, axis)
 			} else {
-				aiNames := aiNameScenarios(ctx, log, client, bd, f, scens, diff, src, rec)
+				aiNames := aiNameScenariosWithOptions(ctx, log, client, bd, f, scens, diff, src, rec,
+					nameOptions{rowPins: opts.rowPins, mapping: &plan.Mapping{Service: svc}})
 				draft = renderScenarioDraft(f, axis, scens, diff, aiNames, dirMode, tree, axes, svc)
 			}
 			if !stdout {
@@ -210,7 +222,8 @@ func discoverCore(ctx context.Context, target, out string, stdout bool, cfg *con
 				fmt.Printf("- %s: no dispatch axis — condition-based discovery\n", f.Entry)
 			}
 			printReturnCrossCheck(tree, facts, f)
-			aiNames := aiNameEndpoints(ctx, log, client, bd, f, tree, candidates, src, rec)
+			aiNames := aiNameEndpointsWithOptions(ctx, log, client, bd, f, tree, candidates, src, rec,
+				nameOptions{rowPins: opts.rowPins, mapping: &plan.Mapping{Service: svc}})
 			draft = renderDraft(f, candidates, dirMode, aiNames, svc)
 			printDiscoverSummary(f, tree, candidates)
 		}
@@ -442,15 +455,7 @@ func renderDraft(f *ir.File, candidates []flow.Candidate, dirMode bool, aiNames 
 	// dbMethods: every unique query's method name pre-filled — the exact
 	// name the plan derives when the mapping leaves it unpinned. AI-proposed
 	// pins override where the AI proposed them; a user edit wins over both.
-	pins := map[string]methodPinSuggestion{}
-	for _, sug := range aiNames {
-		for id, m := range sug.Methods {
-			if _, dup := pins[id]; !dup {
-				pins[id] = m
-			}
-		}
-	}
-	writeDBMethods(&sb, f, pins)
+	writeDBMethods(&sb, f, collectMethodPins(aiNames))
 	return sb.String()
 }
 
@@ -552,15 +557,7 @@ func renderScenarioDraft(f *ir.File, axis *flow.DispatchAxis, scens []*flow.Scen
 	writeFilterExamples(&sb, tree, axes)
 	// dbMethods: the same pre-filled block as the candidate draft — AI
 	// proposals override where the AI offered them.
-	pins := map[string]methodPinSuggestion{}
-	for _, sug := range aiNames {
-		for id, m := range sug.Methods {
-			if _, dup := pins[id]; !dup {
-				pins[id] = m
-			}
-		}
-	}
-	writeDBMethods(&sb, f, pins)
+	writeDBMethods(&sb, f, collectMethodPins(aiNames))
 	return sb.String()
 }
 
