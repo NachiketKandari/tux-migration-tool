@@ -422,21 +422,43 @@ error. Tokens are never logged.
 |---|---|---|
 | `GET` | `/healthz` | liveness (unauthenticated): `{"status":"ok","version":"..."}` |
 | `GET` | `/api/v1/version` | service/engine version, `allow_llm`, configured limits |
-| `POST` | `/api/v1/jobs` | upload multipart → `202` queued job JSON (`id`, `status`, …) |
+| `POST` | `/api/v1/jobs` | upload multipart → `202` queued job JSON (`id`, `status`, …); `mode=draft` starts the two-phase draft workflow |
 | `POST` | `/api/v1/convert` | sync shortcut: `?format=zip` (default) returns the zip when done, else `202` job after `syncTimeoutSeconds`; `?format=json` returns job JSON |
-| `GET` | `/api/v1/jobs/{id}` | poll job: `status` (`queued\|running\|done\|failed\|cancelled`), phase, LLM requested/effective/calls, files, mappings, artifacts, notes |
-| `GET` | `/api/v1/jobs/{id}/logs?tail=N` | captured child stdout/stderr tail (text/plain) |
-| `GET` | `/api/v1/jobs/{id}/archive` | zip download when done (`409` otherwise) |
-| `DELETE` | `/api/v1/jobs/{id}` | cancel if running, clean workspace, remove job |
+| `GET` | `/api/v1/jobs/{id}` | poll job: `status` (`queued\|running\|drafted\|done\|failed\|cancelled`), phase, mode, LLM/stages, scenarios, converted metadata, artifacts, notes |
+| `POST` | `/api/v1/jobs/{id}/convert` | draft jobs only: start async conversion using current mappings (`{"useLLM":false}` optional) → `202`; `409 job_busy` if active |
+| `GET` | `/api/v1/jobs/{id}/mappings` | list mapping files (`path`, `size`, `sha256`, `updated_at`) |
+| `GET` | `/api/v1/jobs/{id}/mappings/{path}` | read mapping content + revision hash |
+| `PUT` | `/api/v1/jobs/{id}/mappings/{path}` | save/upsert mapping YAML (`{"content":"…","base_sha256":"…"}`; optional base hash → `409 mapping_conflict`; invalid YAML → `422 invalid_mapping`) |
+| `GET` | `/api/v1/jobs/{id}/scenarios` | scenario stage status, axes preview text, artifact list (`slice\|shared\|qreuse\|axes\|other`), notes |
+| `GET` | `/api/v1/jobs/{id}/scenarios/{path}` | read a scenario artifact (JSON wrapper; `?raw=1` returns raw bytes); read-only |
+| `GET` | `/api/v1/jobs/{id}/files` | list generated output files when conversion succeeded |
+| `GET` | `/api/v1/jobs/{id}/files/{path}` | read a generated output file (JSON wrapper; `?raw=1` raw); `409 not_converted` before success |
+| `GET` | `/api/v1/jobs/{id}/logs?tail=N` | captured child stdout/stderr tail across all stages (text/plain) |
+| `GET` | `/api/v1/jobs/{id}/archive` | full zip when done (`409 job_not_done` otherwise); `?scope=draft` returns the draft bundle (mapping + scenarios + summary) |
+| `DELETE` | `/api/v1/jobs/{id}` | cancel active operation, clean workspace, remove job |
 
 Multipart upload fields: repeated `files` (`.pc`/`.pcf`/`.spz`/`.spc`) or a
 single `archive` (`.zip`), repeated `mapping` (`.yaml`/`.yml`), optional
-`target` (`go|py|cs`, default `go`) and `useLLM` (`true|false`, default
-`false`). Uploads/zip entries are streamed under configured caps; unsafe
-names, dotfiles, traversal, symlinks and config/template files are rejected.
+`target` (`go|py|cs`, default `go`), `mode` (`auto|draft`, default `auto`), and
+`useLLM` (`true|false`, default `false`). Draft mode is rejected for `py`.
+Uploads/zip entries are streamed under configured caps; unsafe names, dotfiles,
+traversal, symlinks and config/template files are rejected.
+
+**Two-phase draft → edit → convert:** create a job with `mode=draft`; the
+draft stage runs `discover` (and for Go writes scenario/slice artifacts under
+`scenarios/`). If mappings were uploaded, discover is skipped and Go scenario
+artifacts are generated with `flow -scenarios` plus `discover -list-axes`.
+Poll until `status=drafted`, read/edit mappings through the mappings API, then
+`POST /jobs/{id}/convert` to run `convertgo`/`convertcs` against the edited
+mapping files. Scenario files are display/validation artifacts only — the CLI
+evaluates mapping `scenarioRef`/`scenarioFilter` from source + mapping, so
+scenario edits are not part of conversion. After a failed conversion the draft
+survives for retry (`PUT` mapping, `POST /convert` again); reconverting a done
+job replaces the output tree. Per-stage status/LLM details live in
+`stages.draft`, `stages.scenarios`, `stages.convert` plus `converted`.
 
 ```bash
-# async: upload, poll, fetch logs/archive
+# async one-shot: upload, poll, fetch logs/archive
 JOB=$(curl -fsS -F files=@SVC_MIN_DML.pc -F mapping=@svc_dml.yaml \
   http://127.0.0.1:8080/api/v1/jobs)
 ID=$(printf '%s' "$JOB" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -444,16 +466,41 @@ curl -fsS http://127.0.0.1:8080/api/v1/jobs/$ID
 curl -fsS "http://127.0.0.1:8080/api/v1/jobs/$ID/logs?tail=50"
 curl -fsS http://127.0.0.1:8080/api/v1/jobs/$ID/archive -o job.zip
 
+# two-phase: draft, edit mapping, convert, download
+JOB=$(curl -fsS -F mode=draft -F files=@SVC_MIN_DML.pc \
+  http://127.0.0.1:8080/api/v1/jobs)
+ID=$(printf '%s' "$JOB" | jq -r .id)
+curl -fsS http://127.0.0.1:8080/api/v1/jobs/$ID/mappings
+M=$(curl -fsS http://127.0.0.1:8080/api/v1/jobs/$ID/mappings/SVC_MIN_DML.mapping.yaml)
+SHA=$(printf '%s' "$M" | jq -r .sha256)
+jq -n --arg c "$(printf '%s' "$M" | jq -r .content | sed 's/GetAccId/EditedAccId/')" \
+  --arg h "$SHA" '{content:$c, base_sha256:$h}' |
+  curl -fsS -X PUT -H 'Content-Type: application/json' --data-binary @- \
+  http://127.0.0.1:8080/api/v1/jobs/$ID/mappings/SVC_MIN_DML.mapping.yaml
+curl -fsS -X POST -H 'Content-Type: application/json' -d '{"useLLM":false}' \
+  http://127.0.0.1:8080/api/v1/jobs/$ID/convert
+curl -fsS http://127.0.0.1:8080/api/v1/jobs/$ID/files
+curl -fsS "http://127.0.0.1:8080/api/v1/jobs/$ID/files/svc_min_dml/handler/svc_min_dml.go?raw=1"
+curl -fsS http://127.0.0.1:8080/api/v1/jobs/$ID/archive -o out.zip
+
 # sync: conversion result as a zip
 curl -fsS -F files=@SVC_MIN_DML.pc -F mapping=@svc_dml.yaml \
   "http://127.0.0.1:8080/api/v1/convert?format=zip" -o out.zip
 ```
 
 Downloaded/sync archives contain `converted/<generated files>`,
-`mapping/<mapping files>` and `summary.json`; raw logs, audit snapshots and
-uploaded inputs are excluded. Structured server logs cover server start/stop,
-requests, auth failures, job lifecycle, and engine command start/finish
-(exit code/duration), alongside per-job captured logs at the endpoint above.
+`mapping/<mapping files>`, `scenarios/...` when present, and `summary.json`
+(adds `mode`, `stages`, `converted_files`, `scenario_count`); raw logs, audit
+snapshots and uploaded inputs are excluded. `?scope=draft` archives
+`mapping/`, `scenarios/` and `summary.json` without `converted/`. Artifact
+paths are confined under each job stage root (traversal, dotfiles, symlinks,
+oversized files and edits during active operations are rejected), mapping
+writes are atomic `0600` with SHA-256 revisions, and mapping/scenario/file
+contents are never written to server logs. Structured server logs cover
+server start/stop, requests, auth failures, job lifecycle/phases, mapping
+edits (path/size/hash only), draft/scenario/convert stages, and engine command
+start/finish (exit code/duration/LLM call count), alongside per-job captured
+logs at the endpoint above.
 
 ## Run configuration (.tuxconv.yaml)
 

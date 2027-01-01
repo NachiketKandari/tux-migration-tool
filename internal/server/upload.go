@@ -17,6 +17,7 @@ import (
 
 type uploadSpec struct {
 	target   string
+	mode     string
 	useLLM   bool
 	files    []string // source paths relative to <job>/input, slash-separated
 	mappings []string // mapping paths relative to <job>/mappings, slash-separated
@@ -27,7 +28,7 @@ var (
 	errZipTooLarge  = errors.New("zip uncompressed bytes exceed limit")
 )
 
-func (s *Server) parseUpload(w http.ResponseWriter, r *http.Request, jobDir string) (*uploadSpec, *apiError) {
+func (s *Server) parseUpload(w http.ResponseWriter, r *http.Request, jobDir string, allowDraft bool) (*uploadSpec, *apiError) {
 	c := s.cfg.Server
 	if r.Body == nil {
 		return nil, errAPI(http.StatusBadRequest, "invalid_upload", "multipart body is required")
@@ -49,8 +50,9 @@ func (s *Server) parseUpload(w http.ResponseWriter, r *http.Request, jobDir stri
 	var files, mappings []string
 
 	targetRaw := ""
+	modeRaw := ""
 	useLLMRaw := ""
-	targetSet, useLLMSet := false, false
+	targetSet, modeSet, useLLMSet := false, false, false
 	archivePath := ""
 	archiveCount := 0
 	fileParts := 0
@@ -67,7 +69,7 @@ func (s *Server) parseUpload(w http.ResponseWriter, r *http.Request, jobDir stri
 		filename := rawPartFilename(part)
 
 		switch name {
-		case "target", "useLLM":
+		case "target", "useLLM", "mode":
 			if filename != "" {
 				_ = part.Close()
 				return nil, errAPI(http.StatusBadRequest, "invalid_upload", "form field must not be a file")
@@ -77,13 +79,20 @@ func (s *Server) parseUpload(w http.ResponseWriter, r *http.Request, jobDir stri
 			if rerr != nil {
 				return nil, multipartReadError(rerr)
 			}
-			if name == "target" {
+			switch name {
+			case "target":
 				if targetSet {
 					return nil, errAPI(http.StatusBadRequest, "invalid_upload", "duplicate target field")
 				}
 				targetSet = true
 				targetRaw = val
-			} else {
+			case "mode":
+				if modeSet {
+					return nil, errAPI(http.StatusBadRequest, "invalid_upload", "duplicate mode field")
+				}
+				modeSet = true
+				modeRaw = val
+			default:
 				if useLLMSet {
 					return nil, errAPI(http.StatusBadRequest, "invalid_upload", "duplicate useLLM field")
 				}
@@ -202,9 +211,26 @@ func (s *Server) parseUpload(w http.ResponseWriter, r *http.Request, jobDir stri
 		return nil, errAPI(http.StatusBadRequest, "llm_not_allowed", "useLLM is disabled on this server")
 	}
 
+	mode := strings.ToLower(strings.TrimSpace(modeRaw))
+	if mode == "" {
+		mode = modeAuto
+	}
+	switch mode {
+	case modeAuto:
+	case modeDraft:
+		if !allowDraft {
+			return nil, errAPI(http.StatusBadRequest, "invalid_mode", "draft mode is not supported on this endpoint")
+		}
+		if target == "py" {
+			return nil, errAPI(http.StatusBadRequest, "invalid_mode", "draft mode is not supported for target py")
+		}
+	default:
+		return nil, errAPI(http.StatusBadRequest, "invalid_mode", "mode must be auto or draft")
+	}
+
 	sort.Strings(files)
 	sort.Strings(mappings)
-	return &uploadSpec{target: target, useLLM: useLLM, files: files, mappings: mappings}, nil
+	return &uploadSpec{target: target, mode: mode, useLLM: useLLM, files: files, mappings: mappings}, nil
 }
 
 func rawPartFilename(part *multipart.Part) string {

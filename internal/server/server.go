@@ -222,8 +222,8 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 }
 
-// Shutdown gracefully stops the HTTP listener and cancels any active jobs,
-// waiting for their subprocess cleanup to complete until ctx expires.
+// Shutdown gracefully stops the HTTP listener and cancels any active job
+// operations, waiting for subprocess cleanup to complete until ctx expires.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	srv := s.httpSrv
@@ -233,24 +233,29 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 
+	var ops []*jobOp
+	for _, j := range jobs {
+		if op := j.closeAndCancelActive(); op != nil {
+			ops = append(ops, op)
+		}
+	}
+
 	var err error
 	if srv != nil {
 		err = srv.Shutdown(ctx)
 	}
-	for _, j := range jobs {
-		j.cancel()
+	for _, op := range ops {
+		select {
+		case <-op.done:
+		case <-ctx.Done():
+			if err == nil {
+				err = ctx.Err()
+			}
+			return err
+		}
 	}
 	for _, j := range jobs {
-		if !j.isDone() {
-			select {
-			case <-j.done:
-			case <-ctx.Done():
-				if err == nil {
-					err = ctx.Err()
-				}
-				return err
-			}
-		}
+		j.closeCollector()
 	}
 	if s.ephemeralWorkRoot {
 		if remErr := os.RemoveAll(s.workRoot); remErr != nil && err == nil {

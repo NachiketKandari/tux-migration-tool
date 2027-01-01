@@ -116,6 +116,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	sw := &statusWriter{ResponseWriter: w}
 	sw.Header().Set("X-Request-Id", reqID)
+	sw.Header().Set("X-Content-Type-Options", "nosniff")
 
 	defer func() {
 		attrs := []any{
@@ -203,14 +204,24 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, meta *reqMeta) {
 		return
 	case strings.HasPrefix(p, "/api/v1/jobs/"):
 		rest := strings.TrimPrefix(p, "/api/v1/jobs/")
-		parts := strings.Split(rest, "/")
-		if len(parts) == 0 || parts[0] == "" {
+		if rest == "" {
 			writeAPIError(w, http.StatusNotFound, "not_found", "route not found")
 			return
 		}
-		id := parts[0]
+		id := rest
+		sub := ""
+		hadSlash := false
+		if i := strings.IndexByte(rest, '/'); i >= 0 {
+			id = rest[:i]
+			sub = rest[i+1:]
+			hadSlash = true
+		}
+		if id == "" || (hadSlash && sub == "") {
+			writeAPIError(w, http.StatusNotFound, "not_found", "route not found")
+			return
+		}
 		switch {
-		case len(parts) == 1:
+		case sub == "":
 			switch r.Method {
 			case http.MethodGet:
 				s.handleGetJob(w, r, meta, id)
@@ -220,19 +231,72 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, meta *reqMeta) {
 				methodNotAllowed(w, http.MethodGet+", "+http.MethodDelete)
 			}
 			return
-		case len(parts) == 2 && parts[1] == "logs":
+		case sub == "logs":
 			if r.Method != http.MethodGet {
 				methodNotAllowed(w, http.MethodGet)
 				return
 			}
 			s.handleJobLogs(w, r, meta, id)
 			return
-		case len(parts) == 2 && parts[1] == "archive":
+		case sub == "archive":
 			if r.Method != http.MethodGet {
 				methodNotAllowed(w, http.MethodGet)
 				return
 			}
 			s.handleJobArchive(w, r, meta, id)
+			return
+		case sub == "convert":
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w, http.MethodPost)
+				return
+			}
+			s.handleConvertJob(w, r, meta, id)
+			return
+		case sub == "mappings":
+			if r.Method != http.MethodGet {
+				methodNotAllowed(w, http.MethodGet)
+				return
+			}
+			s.handleListMappings(w, r, meta, id)
+			return
+		case strings.HasPrefix(sub, "mappings/"):
+			rel := strings.TrimPrefix(sub, "mappings/")
+			switch r.Method {
+			case http.MethodGet:
+				s.handleGetMapping(w, r, meta, id, rel)
+			case http.MethodPut:
+				s.handlePutMapping(w, r, meta, id, rel)
+			default:
+				methodNotAllowed(w, http.MethodGet+", "+http.MethodPut)
+			}
+			return
+		case sub == "scenarios":
+			if r.Method != http.MethodGet {
+				methodNotAllowed(w, http.MethodGet)
+				return
+			}
+			s.handleListScenarios(w, r, meta, id)
+			return
+		case strings.HasPrefix(sub, "scenarios/"):
+			if r.Method != http.MethodGet {
+				methodNotAllowed(w, http.MethodGet)
+				return
+			}
+			s.handleGetScenario(w, r, meta, id, strings.TrimPrefix(sub, "scenarios/"))
+			return
+		case sub == "files":
+			if r.Method != http.MethodGet {
+				methodNotAllowed(w, http.MethodGet)
+				return
+			}
+			s.handleListFiles(w, r, meta, id)
+			return
+		case strings.HasPrefix(sub, "files/"):
+			if r.Method != http.MethodGet {
+				methodNotAllowed(w, http.MethodGet)
+				return
+			}
+			s.handleGetFile(w, r, meta, id, strings.TrimPrefix(sub, "files/"))
 			return
 		}
 	}
@@ -276,7 +340,7 @@ func (s *Server) handleVersion(w http.ResponseWriter) {
 }
 
 func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, meta *reqMeta) {
-	j, snap, aerr := s.createJobFromUpload(w, r, meta)
+	j, _, snap, aerr := s.createJobFromUpload(w, r, meta, true)
 	if aerr != nil {
 		if aerr.Status >= 500 {
 			s.logger.Error("job creation failed", "status", aerr.Status, "code", aerr.Code, "request_id", meta.requestID)
@@ -299,7 +363,7 @@ func (s *Server) handleConvert(w http.ResponseWriter, r *http.Request, meta *req
 		return
 	}
 
-	j, _, aerr := s.createJobFromUpload(w, r, meta)
+	j, op, _, aerr := s.createJobFromUpload(w, r, meta, false)
 	if aerr != nil {
 		if aerr.Status >= 500 {
 			s.logger.Error("job creation failed", "status", aerr.Status, "code", aerr.Code, "request_id", meta.requestID)
@@ -312,7 +376,7 @@ func (s *Server) handleConvert(w http.ResponseWriter, r *http.Request, meta *req
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case <-j.done:
+	case <-op.done:
 	case <-timer.C:
 		s.logger.Info("sync convert timed out; job continues asynchronously",
 			"job_id", j.id, "request_id", meta.requestID, "sync_timeout_seconds", s.cfg.Server.SyncTimeoutSeconds)
@@ -342,7 +406,140 @@ func (s *Server) handleConvert(w http.ResponseWriter, r *http.Request, meta *req
 		writeJSON(w, http.StatusOK, snap)
 		return
 	}
-	s.serveJobArchive(w, r, j)
+	s.serveJobArchive(w, r, j, "full")
+}
+
+func (s *Server) handleConvertJob(w http.ResponseWriter, r *http.Request, meta *reqMeta, id string) {
+	j := s.lookupJob(id)
+	if j == nil {
+		writeAPIError(w, http.StatusNotFound, "job_not_found", "job not found")
+		return
+	}
+	meta.setJobID(id)
+
+	if j.mode != modeDraft {
+		writeAPIError(w, http.StatusConflict, "invalid_state", "only draft-mode jobs support staged conversion")
+		return
+	}
+	if j.target != "go" && j.target != "cs" {
+		writeAPIError(w, http.StatusConflict, "invalid_state", "target does not support staged conversion")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	var req struct {
+		UseLLM bool `json:"useLLM"`
+	}
+	var decErr error
+	decErr = dec.Decode(&req)
+	if decErr != nil && !errors.Is(decErr, io.EOF) {
+		var mbe *http.MaxBytesError
+		if errors.As(decErr, &mbe) {
+			s.logRejectStatus(meta, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds size limit")
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds size limit")
+			return
+		}
+		s.logRejectStatus(meta, http.StatusBadRequest, "invalid_json", "request body must be JSON with optional useLLM")
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", "request body must be JSON with optional useLLM")
+		return
+	}
+	if decErr == nil {
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			s.logRejectStatus(meta, http.StatusBadRequest, "invalid_json", "request body must contain a single JSON object")
+			writeAPIError(w, http.StatusBadRequest, "invalid_json", "request body must contain a single JSON object")
+			return
+		}
+	}
+	if req.UseLLM && !s.cfg.Server.AllowLLM {
+		s.logReject(meta, "llm_not_allowed", "useLLM is disabled on this server")
+		writeAPIError(w, http.StatusBadRequest, "llm_not_allowed", "useLLM is disabled on this server")
+		return
+	}
+
+	op, ok := s.prepareConvertOp(j, req.UseLLM)
+	if !ok {
+		j.mu.Lock()
+		busy := j.op != nil || j.closed
+		status := j.status
+		draftStatus := j.draftStage.status
+		mappingCount := len(j.mappings)
+		j.mu.Unlock()
+		if busy || status == statusQueued || status == statusRunning {
+			writeAPIError(w, http.StatusConflict, "job_busy", "job already has an active operation")
+			return
+		}
+		if status == statusCancelled {
+			writeAPIError(w, http.StatusConflict, "invalid_state", "job was cancelled")
+			return
+		}
+		if draftStatus == stageFailed && mappingCount == 0 {
+			writeAPIError(w, http.StatusConflict, "invalid_state", "draft stage failed and no mappings are available")
+			return
+		}
+		if draftStatus == stageNotRun || draftStatus == stageRunning || draftStatus == stageQueued {
+			writeAPIError(w, http.StatusConflict, "invalid_state", "job has not completed drafting")
+			return
+		}
+		writeAPIError(w, http.StatusConflict, "invalid_state", "job cannot be converted in its current state")
+		return
+	}
+
+	snap := j.snapshot()
+	s.logger.Info("conversion requested", "job_id", id, "target", j.target, "use_llm", req.UseLLM, "request_id", meta.requestID)
+	s.logger.Info("job queued", "job_id", id, "target", j.target, "phase", "converting")
+	go s.runOp(j, op)
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+// prepareConvertOp atomically validates job state and starts a convert
+// operation, returning the operation to launch.
+func (s *Server) prepareConvertOp(j *job, useLLM bool) (*jobOp, bool) {
+	j.mappingMu.Lock()
+	defer j.mappingMu.Unlock()
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.closed || j.op != nil {
+		return nil, false
+	}
+	if j.mode != modeDraft || (j.target != "go" && j.target != "cs") {
+		return nil, false
+	}
+	if j.status == statusQueued || j.status == statusRunning || j.status == statusCancelled {
+		return nil, false
+	}
+	draftOK := j.draftStage.status == stageDone || j.draftStage.status == stageSkipped ||
+		(j.draftStage.status == stageFailed && len(j.mappings) > 0)
+	if !draftOK {
+		return nil, false
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	op := &jobOp{
+		job:    j,
+		kind:   opKindConvert,
+		useLLM: useLLM,
+		ctx:    ctx,
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	j.op = op
+	j.status = statusQueued
+	j.phase = "converting"
+	j.errMsg = ""
+	j.completedAt = time.Time{}
+	j.useLLM = useLLM
+	j.llmCalls = 0
+	j.llmEffective = false
+	now := time.Now()
+	j.convertStage = stageState{status: stageQueued, requested: useLLM, startedAt: now}
+	j.converted = convertedState{
+		status: stageQueued,
+		target: j.target,
+		files:  []string{},
+	}
+	return op, true
 }
 
 func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, meta *reqMeta, id string) {
@@ -392,12 +589,43 @@ func (s *Server) handleJobArchive(w http.ResponseWriter, r *http.Request, meta *
 		return
 	}
 	meta.setJobID(id)
-	snap := j.snapshot()
-	if snap.Status != "done" {
-		writeAPIError(w, http.StatusConflict, "job_not_done", "job has not completed successfully")
+	scope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
+	if scope == "" {
+		scope = "full"
+	}
+	if scope != "full" && scope != "draft" {
+		s.logReject(meta, "invalid_scope", "scope must be full or draft")
+		writeAPIError(w, http.StatusBadRequest, "invalid_scope", "scope must be full or draft")
 		return
 	}
-	s.serveJobArchive(w, r, j)
+	if scope == "draft" {
+		if !draftArchiveAvailable(j) {
+			writeAPIError(w, http.StatusConflict, "draft_not_available", "no draft artifacts are available")
+			return
+		}
+	} else {
+		snap := j.snapshot()
+		if snap.Status != statusDone {
+			writeAPIError(w, http.StatusConflict, "job_not_done", "job has not completed successfully")
+			return
+		}
+	}
+	s.serveJobArchive(w, r, j, scope)
+}
+
+func draftArchiveAvailable(j *job) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.closed && j.op != nil {
+		return false
+	}
+	if j.status == statusQueued || j.status == statusRunning {
+		return false
+	}
+	if j.draftStage.status == stageDone || j.draftStage.status == stageSkipped {
+		return true
+	}
+	return len(j.mappings) > 0 || len(j.scenarioArtifacts) > 0
 }
 
 func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request, meta *reqMeta, id string) {
@@ -407,11 +635,12 @@ func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request, meta *r
 		return
 	}
 	meta.setJobID(id)
-	j.cancel()
-	select {
-	case <-j.done:
-	case <-time.After(10 * time.Second):
-		s.logger.Warn("job delete wait timed out; cleaning workspace anyway", "job_id", id, "request_id", meta.requestID)
+	if op := j.closeAndCancelActive(); op != nil {
+		select {
+		case <-op.done:
+		case <-time.After(10 * time.Second):
+			s.logger.Warn("job delete wait timed out; cleaning workspace anyway", "job_id", id, "request_id", meta.requestID)
+		}
 	}
 
 	s.mu.Lock()
@@ -419,6 +648,7 @@ func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request, meta *r
 		delete(s.jobs, id)
 	}
 	s.mu.Unlock()
+	j.closeCollector()
 
 	if err := os.RemoveAll(j.dir); err != nil {
 		s.logger.Warn("job workspace cleanup failed", "job_id", id, "error", sanitizeErrorString(err, j))
@@ -447,35 +677,44 @@ func (s *Server) jobsList() []*job {
 	return out
 }
 
-func (s *Server) createJobFromUpload(w http.ResponseWriter, r *http.Request, meta *reqMeta) (*job, jobJSON, *apiError) {
+func (s *Server) createJobFromUpload(w http.ResponseWriter, r *http.Request, meta *reqMeta, allowDraft bool) (*job, *jobOp, jobJSON, *apiError) {
 	_, _ = s.pruneExpired(time.Now())
 
 	id := newJobID()
 	dir := filepath.Join(s.jobsDir, id)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, jobJSON{}, errAPI(http.StatusInternalServerError, "internal_error", "failed to create job workspace")
+		return nil, nil, jobJSON{}, errAPI(http.StatusInternalServerError, "internal_error", "failed to create job workspace")
 	}
-	for _, sub := range []string{"input", "mappings", "out", "logs"} {
+	for _, sub := range []string{"input", "mappings", "out", "logs", "scenarios"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
 			_ = os.RemoveAll(dir)
-			return nil, jobJSON{}, errAPI(http.StatusInternalServerError, "internal_error", "failed to initialize job workspace")
+			return nil, nil, jobJSON{}, errAPI(http.StatusInternalServerError, "internal_error", "failed to initialize job workspace")
 		}
 	}
-	spec, aerr := s.parseUpload(w, r, dir)
+	spec, aerr := s.parseUpload(w, r, dir, allowDraft)
 	if aerr != nil {
 		_ = os.RemoveAll(dir)
 		if aerr.Status < 500 {
 			s.logRejectStatus(meta, aerr.Status, aerr.Code, aerr.Msg)
 		}
-		return nil, jobJSON{}, aerr
+		return nil, nil, jobJSON{}, aerr
 	}
 	collector, err := newLogCollector(filepath.Join(dir, "logs", "captured.log"), dir, s.workRoot)
 	if err != nil {
 		_ = os.RemoveAll(dir)
-		return nil, jobJSON{}, errAPI(http.StatusInternalServerError, "internal_error", "failed to initialize job logs")
+		return nil, nil, jobJSON{}, errAPI(http.StatusInternalServerError, "internal_error", "failed to initialize job logs")
 	}
 
 	j := newJob(s, id, dir, spec, collector)
+	opKind := opKindAuto
+	if spec.mode == modeDraft {
+		opKind = opKindDraft
+	}
+	op, ok := j.prepareOp(opKind, spec.useLLM, statusQueued)
+	if !ok {
+		_ = os.RemoveAll(dir)
+		return nil, nil, jobJSON{}, errAPI(http.StatusInternalServerError, "internal_error", "failed to initialize job operation")
+	}
 	s.mu.Lock()
 	s.jobs[id] = j
 	s.mu.Unlock()
@@ -484,6 +723,7 @@ func (s *Server) createJobFromUpload(w http.ResponseWriter, r *http.Request, met
 	s.logger.Info("job created",
 		"job_id", id,
 		"target", spec.target,
+		"mode", j.mode,
 		"use_llm", spec.useLLM,
 		"files", len(spec.files),
 		"mappings", len(spec.mappings),
@@ -492,9 +732,9 @@ func (s *Server) createJobFromUpload(w http.ResponseWriter, r *http.Request, met
 	// Snapshot before launching the worker so the 202 response deterministically
 	// reports the queued state.
 	snap := j.snapshot()
-	s.logger.Info("job queued", "job_id", id, "target", spec.target)
-	go s.runJob(j)
-	return j, snap, nil
+	s.logger.Info("job queued", "job_id", id, "target", spec.target, "mode", j.mode)
+	go s.runOp(j, op)
+	return j, op, snap, nil
 }
 
 func (s *Server) logReject(meta *reqMeta, code, msg string) {

@@ -14,20 +14,24 @@ import (
 )
 
 type archiveSummary struct {
-	ID          string   `json:"id"`
-	Target      string   `json:"target"`
-	UseLLM      bool     `json:"use_llm"`
-	LLM         llmJSON  `json:"llm"`
-	Files       []string `json:"files"`
-	Mappings    []string `json:"mappings"`
-	CreatedAt   string   `json:"created_at"`
-	StartedAt   string   `json:"started_at"`
-	CompletedAt string   `json:"completed_at"`
-	Notes       []string `json:"notes"`
+	ID             string     `json:"id"`
+	Mode           string     `json:"mode"`
+	Target         string     `json:"target"`
+	UseLLM         bool       `json:"use_llm"`
+	LLM            llmJSON    `json:"llm"`
+	Stages         stagesJSON `json:"stages"`
+	Files          []string   `json:"files"`
+	Mappings       []string   `json:"mappings"`
+	ConvertedFiles []string   `json:"converted_files"`
+	ScenarioCount  int        `json:"scenario_count"`
+	CreatedAt      string     `json:"created_at"`
+	StartedAt      string     `json:"started_at"`
+	CompletedAt    string     `json:"completed_at"`
+	Notes          []string   `json:"notes"`
 }
 
-func (s *Server) serveJobArchive(w http.ResponseWriter, r *http.Request, j *job) {
-	zipPath, size, err := s.buildArchive(j)
+func (s *Server) serveJobArchive(w http.ResponseWriter, r *http.Request, j *job, scope string) {
+	zipPath, size, err := s.buildArchive(j, scope)
 	if err != nil {
 		s.logger.Error("archive build failed", "job_id", j.id, "error", sanitizeErrorString(err, j))
 		writeAPIError(w, http.StatusInternalServerError, "archive_failed", "failed to build archive")
@@ -52,7 +56,7 @@ func (s *Server) serveJobArchive(w http.ResponseWriter, r *http.Request, j *job)
 	}
 }
 
-func (s *Server) buildArchive(j *job) (string, int64, error) {
+func (s *Server) buildArchive(j *job, scope string) (string, int64, error) {
 	snap := j.snapshot()
 	tmp, err := os.CreateTemp(s.workRoot, ".archive-*.zip")
 	if err != nil {
@@ -77,9 +81,18 @@ func (s *Server) buildArchive(j *job) (string, int64, error) {
 		_ = zw.Close()
 		return "", 0, err
 	}
-	if _, err := addArchiveDir(zw, filepath.Join(j.dir, "out"), "converted"); err != nil {
+	scenarioRels, err := addArchiveDir(zw, filepath.Join(j.dir, "scenarios"), "scenarios")
+	if err != nil {
 		_ = zw.Close()
 		return "", 0, err
+	}
+	var convertedRels []string
+	if scope == "full" {
+		convertedRels, err = addArchiveDir(zw, filepath.Join(j.dir, "out"), "converted")
+		if err != nil {
+			_ = zw.Close()
+			return "", 0, err
+		}
 	}
 
 	mappings := snap.Mappings
@@ -93,21 +106,36 @@ func (s *Server) buildArchive(j *job) (string, int64, error) {
 	if files == nil {
 		files = []string{}
 	}
+	if convertedRels == nil {
+		convertedRels = []string{}
+	}
 	notes := snap.Notes
 	if notes == nil {
 		notes = []string{}
 	}
+	scenarioCount := len(scenarioRels)
+	if scenarioCount == 0 {
+		scenarioCount = len(snap.Scenarios.Artifacts)
+	}
+	mode := snap.Mode
+	if mode == "" {
+		mode = modeAuto
+	}
 	summary := archiveSummary{
-		ID:          snap.ID,
-		Target:      snap.Target,
-		UseLLM:      snap.UseLLM,
-		LLM:         snap.LLM,
-		Files:       files,
-		Mappings:    mappings,
-		CreatedAt:   snap.CreatedAt,
-		StartedAt:   snap.StartedAt,
-		CompletedAt: snap.CompletedAt,
-		Notes:       notes,
+		ID:             snap.ID,
+		Mode:           mode,
+		Target:         snap.Target,
+		UseLLM:         snap.UseLLM,
+		LLM:            snap.LLM,
+		Stages:         snap.Stages,
+		Files:          files,
+		Mappings:       mappings,
+		ConvertedFiles: convertedRels,
+		ScenarioCount:  scenarioCount,
+		CreatedAt:      snap.CreatedAt,
+		StartedAt:      snap.StartedAt,
+		CompletedAt:    snap.CompletedAt,
+		Notes:          notes,
 	}
 	data, err := json.MarshalIndent(summary, "", "  ")
 	if err != nil {
