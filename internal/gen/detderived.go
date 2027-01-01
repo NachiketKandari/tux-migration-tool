@@ -1,10 +1,12 @@
 package gen
 
 import (
+	"fmt"
 	"strings"
 	"unicode"
 
 	"tux-migration-tool/internal/common"
+	"tux-migration-tool/internal/flow"
 	"tux-migration-tool/internal/ir"
 	"tux-migration-tool/internal/pred"
 )
@@ -27,6 +29,12 @@ type detDerivedCtx struct {
 
 	assignBuilt bool
 	assigns     map[string][]detAssign
+
+	// tree enables control-flow/dominance-aware assignment resolution: an
+	// assignment guarded by a branch arm or loop does not dominate a use on
+	// every path and must never be flattened into an invented constant.
+	tree *flow.Tree
+	ctrl *detControlIndex
 }
 
 func newDetDerivedCtx(s *Service, reqMap, byName map[string]string, producers map[string]detProducer) *detDerivedCtx {
@@ -67,22 +75,25 @@ func (d *detDerivedCtx) ensureAssignments() {
 // resolveBind resolves one legacy bind host at beforeLine into a Go
 // expression. ok is false when no derived provenance exists.
 func (d *detDerivedCtx) resolveBind(bind string, beforeLine int) (expr, typ string, ok bool) {
+	expr, typ, _, ok = d.resolveBindStatus(bind, beforeLine)
+	return expr, typ, ok
+}
+
+// resolveBindStatus is resolveBind plus a human-readable reason when an
+// assignment exists but cannot be resolved safely (for example a
+// branch-dependent or loop-carried assignment). The reason lets the caller
+// emit an explicit unresolved TODO instead of silently passing a constant
+// that only one path sets.
+func (d *detDerivedCtx) resolveBindStatus(bind string, beforeLine int) (expr, typ, reason string, ok bool) {
 	if d == nil || strings.TrimSpace(bind) == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	host := normHost(bind)
 	if host == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	d.ensureAssignments()
-	a, found := d.assignmentBefore(host, beforeLine)
-	if !found {
-		return "", "", false
-	}
-	if expr, typ, ok := d.resolveExpr(a.rhs, a.line, 1, map[string]bool{host: true}); ok {
-		return expr, typ, true
-	}
-	return "", "", false
+	return d.resolveAssignedHost(host, beforeLine, 1, map[string]bool{host: true})
 }
 
 // newLocal allocates a deterministic local name for a derived value.
@@ -122,15 +133,489 @@ func detLocalReserved(name string) bool {
 func (d *detDerivedCtx) assignmentBefore(host string, beforeLine int) (detAssign, bool) {
 	d.ensureAssignments()
 	list := d.assigns[host]
+	if d.tree == nil || d.ctrl == nil {
+		// No flow tree: preserve the legacy lexical choice for callers that
+		// have no control-flow evidence to consult.
+		var best detAssign
+		found := false
+		for _, a := range list {
+			if beforeLine > 0 && a.line >= beforeLine {
+				continue
+			}
+			best, found = a, true
+		}
+		return best, found
+	}
 	var best detAssign
 	found := false
+	useAnc := d.ctrl.ancestryOf(beforeLine)
 	for _, a := range list {
 		if beforeLine > 0 && a.line >= beforeLine {
+			continue
+		}
+		if d.ctrl.inLoop(a.line) || !d.ctrl.dominates(a.line, useAnc) {
 			continue
 		}
 		best, found = a, true
 	}
 	return best, found
+}
+
+// resolveAssignedHost resolves host's value at beforeLine using the flow
+// tree: a single dominating assignment, or a complete if/else(if) chain whose
+// arms assign constant/derived values. Branch-dependent or loop-carried
+// assignments with no complete chain fail loudly via reason rather than
+// selecting the lexically last arm.
+func (d *detDerivedCtx) resolveAssignedHost(host string, beforeLine, depth int, visited map[string]bool) (expr, typ, reason string, ok bool) {
+	if d == nil || host == "" || depth > 6 {
+		return "", "", "", false
+	}
+	d.ensureAssignments()
+	if d.ctrl == nil && d.tree != nil {
+		d.ctrl = buildDetControlIndex(d.tree, len(d.lines)+2)
+	}
+	list := d.assigns[host]
+	if len(list) == 0 {
+		return "", "", "", false
+	}
+	if d.ctrl == nil {
+		// Legacy lexical fallback (no flow tree available).
+		var best detAssign
+		found := false
+		for _, a := range list {
+			if beforeLine > 0 && a.line >= beforeLine {
+				continue
+			}
+			best, found = a, true
+		}
+		if !found {
+			return "", "", "", false
+		}
+		if expr, typ, ok := d.resolveExpr(best.rhs, best.line, depth+1, cloneVisited(visited)); ok {
+			return expr, typ, "", true
+		}
+		return "", "", "assignment at line " + fmt.Sprint(best.line) + " has no resolvable expression", false
+	}
+	useAnc := d.ctrl.ancestryOf(beforeLine)
+
+	var dom *detAssign
+	var overrides []detAssign
+	loopAfterDom := false
+	// First pass: latest dominating, non-loop assignment.
+	for i := range list {
+		a := list[i]
+		if beforeLine > 0 && a.line >= beforeLine {
+			continue
+		}
+		if d.ctrl.inLoop(a.line) {
+			continue
+		}
+		if d.hostOverwrittenByQuery(host, a.line, beforeLine) {
+			continue
+		}
+		if d.ctrl.dominates(a.line, useAnc) {
+			if dom == nil || a.line > dom.line {
+				copyA := a
+				dom = &copyA
+			}
+		}
+	}
+	domLine := 0
+	if dom != nil {
+		domLine = dom.line
+	}
+	// Second pass: branch/loop assignments after dom that can reach the use
+	// on some path. If any exist, dom alone is not the value on every path.
+	for _, a := range list {
+		if beforeLine > 0 && a.line >= beforeLine {
+			continue
+		}
+		if d.hostOverwrittenByQuery(host, a.line, beforeLine) {
+			continue
+		}
+		if a.line <= domLine {
+			continue
+		}
+		if d.ctrl.inLoop(a.line) {
+			loopAfterDom = true
+			continue
+		}
+		if d.ctrl.dominates(a.line, useAnc) {
+			continue // already reflected in dom
+		}
+		if !d.ctrl.mayReach(a.line, useAnc) {
+			continue
+		}
+		overrides = append(overrides, a)
+	}
+	if loopAfterDom && len(overrides) == 0 {
+		return "", "", "loop-carried assignment never dominates the call site", false
+	}
+	if len(overrides) == 0 {
+		if dom == nil {
+			return "", "", "", false
+		}
+		if expr, typ, ok := d.resolveExpr(dom.rhs, dom.line, depth+1, cloneVisited(visited)); ok {
+			return expr, typ, "", true
+		}
+		return "", "", "assignment at line " + fmt.Sprint(dom.line) + " has no resolvable expression", false
+	}
+	// Try to combine the overrides as one complete if/else(if) chain.
+	chainExpr, chainTyp, chainOK := d.resolveAssignChain(host, overrides, dom, beforeLine, depth, visited)
+	if chainOK {
+		return chainExpr, chainTyp, "", true
+	}
+	if loopAfterDom {
+		return "", "", "loop-carried assignment never dominates the call site", false
+	}
+	return "", "", "branch-dependent assignment is not a complete if/else chain (not flattened to a constant)", false
+}
+
+// resolveAssignChain attempts to collapse overrides (assignments inside
+// mutually exclusive arms of one if/elseif/else chain) into a conditional Go
+// expression. dom, when non-nil, supplies the value for paths an arm leaves
+// unchanged (a chain without else). Every condition and arm value must resolve
+// or the chain stays explicitly unresolved.
+func (d *detDerivedCtx) resolveAssignChain(host string, overrides []detAssign, dom *detAssign, beforeLine, depth int, visited map[string]bool) (string, string, bool) {
+	if len(overrides) == 0 || d.ctrl == nil {
+		return "", "", false
+	}
+	// All overrides must sit directly in arms of the same chain, under the
+	// same parent ancestry.
+	var chain []*flow.Node
+	var parentAnc []*flow.Node
+	armAssign := map[*flow.Node]detAssign{}
+	for _, a := range overrides {
+		anc := d.ctrl.ancestryOf(a.line)
+		if len(anc) == 0 {
+			return "", "", false
+		}
+		arm := anc[len(anc)-1]
+		if arm.Kind != flow.KindBranch {
+			return "", "", false
+		}
+		if len(anc) > 0 && anc[len(anc)-1].EndLine >= beforeLine {
+			return "", "", false
+		}
+		ch := d.ctrl.branchChainFor(arm)
+		if len(ch) == 0 {
+			return "", "", false
+		}
+		if chain == nil {
+			chain = ch
+			if len(anc) > 1 {
+				parentAnc = anc[:len(anc)-1]
+			}
+		} else {
+			if !sameNodeSlice(chain, ch) {
+				return "", "", false
+			}
+			if !sameNodeSlice(parentAnc, anc[:len(anc)-1]) {
+				return "", "", false
+			}
+		}
+		if len(anc) != len(parentAnc)+1 {
+			return "", "", false
+		}
+		if prev, exists := armAssign[arm]; !exists || a.line > prev.line {
+			armAssign[arm] = a
+		}
+	}
+	if len(chain) == 0 {
+		return "", "", false
+	}
+	// The chain must be complete (has else) or have a dominating fallback.
+	hasElse := chain[len(chain)-1].Sub == "else"
+	if !hasElse && dom == nil {
+		return "", "", false
+	}
+	// Every override must be one of the chain arms and dominate its arm's end.
+	for arm := range armAssign {
+		found := false
+		for _, c := range chain {
+			if c == arm {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return "", "", false
+		}
+	}
+	var fallbackExpr, fallbackTyp string
+	if dom != nil {
+		e, t, ok := d.resolveExpr(dom.rhs, dom.line, depth+1, cloneVisited(visited))
+		if !ok {
+			return "", "", false
+		}
+		fallbackExpr, fallbackTyp = e, t
+	}
+	type armVal struct {
+		cond string
+		expr string
+	}
+	var arms []armVal
+	var elseVal, elseTyp string
+	typ := ""
+	for _, c := range chain {
+		if c.Sub == "else" {
+			if a, ok := armAssign[c]; ok {
+				e, t, ok := d.resolveExpr(a.rhs, a.line, depth+1, cloneVisited(visited))
+				if !ok {
+					return "", "", false
+				}
+				elseVal, elseTyp = e, t
+			} else {
+				elseVal, elseTyp = fallbackExpr, fallbackTyp
+			}
+			if elseVal == "" {
+				return "", "", false
+			}
+			if typ == "" {
+				typ = elseTyp
+			} else if elseTyp != typ {
+				return "", "", false
+			}
+			continue
+		}
+		condText := strings.TrimSpace(c.Cond)
+		if condText == "" {
+			return "", "", false
+		}
+		ce, ct, ok := d.resolveExpr(condText, c.Line, depth+1, cloneVisited(visited))
+		if !ok || ct != "bool" || ce == "" {
+			return "", "", false
+		}
+		valExpr, valTyp := fallbackExpr, fallbackTyp
+		if a, ok := armAssign[c]; ok {
+			e, t, ok := d.resolveExpr(a.rhs, a.line, depth+1, cloneVisited(visited))
+			if !ok {
+				return "", "", false
+			}
+			valExpr, valTyp = e, t
+		}
+		if valExpr == "" {
+			return "", "", false
+		}
+		if typ == "" {
+			typ = valTyp
+		} else if valTyp != typ {
+			return "", "", false
+		}
+		arms = append(arms, armVal{cond: ce, expr: valExpr})
+	}
+	if typ == "" {
+		typ = "string"
+	}
+	if elseVal == "" {
+		if !hasElse || fallbackExpr == "" {
+			return "", "", false
+		}
+		elseVal = fallbackExpr
+	}
+	var sb strings.Builder
+	sb.WriteString("func() " + typ + " {")
+	for _, a := range arms {
+		sb.WriteString(" if " + a.cond + " { return " + a.expr + " };")
+	}
+	sb.WriteString(" return " + elseVal + " }()")
+	return sb.String(), typ, true
+}
+
+// hostOverwrittenByQuery reports whether a query's INTO/FETCH row shape
+// writes host at a source site strictly between afterLine and beforeLine.
+// A plain assignment before such a query is only a zero-initializer, not the
+// value the call should receive.
+func (d *detDerivedCtx) hostOverwrittenByQuery(host string, afterLine, beforeLine int) bool {
+	if d == nil || d.s == nil || d.s.Main == nil || host == "" {
+		return false
+	}
+	for _, q := range d.s.Main.Queries {
+		if q == nil {
+			continue
+		}
+		writes := false
+		for _, hv := range q.RowShape {
+			if normHost(hv) == host {
+				writes = true
+				break
+			}
+		}
+		if !writes {
+			continue
+		}
+		if q.StartLine > afterLine && (beforeLine <= 0 || q.StartLine < beforeLine) {
+			return true
+		}
+		for _, site := range querySiteLines(q) {
+			if site > afterLine && (beforeLine <= 0 || site < beforeLine) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// detControlIndex maps source lines to their enclosing branch/loop ancestry
+// from a flow tree, plus parent/children links for recognizing if/else chains.
+type detControlIndex struct {
+	ancestry map[int][]*flow.Node
+	parent   map[*flow.Node]*flow.Node
+	children map[*flow.Node][]*flow.Node
+}
+
+func buildDetControlIndex(tree *flow.Tree, numLines int) *detControlIndex {
+	idx := &detControlIndex{
+		ancestry: map[int][]*flow.Node{},
+		parent:   map[*flow.Node]*flow.Node{},
+		children: map[*flow.Node][]*flow.Node{},
+	}
+	if tree == nil {
+		return idx
+	}
+	if numLines < 1 {
+		numLines = 1
+	}
+	var build func(nodes []*flow.Node, path []*flow.Node, parent *flow.Node)
+	build = func(nodes []*flow.Node, path []*flow.Node, parent *flow.Node) {
+		if parent == nil {
+			// Register root children under nil parent explicitly.
+			idx.children[nil] = nodes
+		} else if _, ok := idx.children[parent]; !ok {
+			idx.children[parent] = nodes
+		}
+		for _, n := range nodes {
+			if n == nil {
+				continue
+			}
+			if n.Kind == flow.KindBranch || n.Kind == flow.KindLoop {
+				p2 := append(append([]*flow.Node(nil), path...), n)
+				idx.parent[n] = parent
+				lo, hi := n.Line, n.EndLine
+				if lo < 1 {
+					lo = 1
+				}
+				if hi >= numLines {
+					hi = numLines - 1
+				}
+				for l := lo; l <= hi; l++ {
+					idx.ancestry[l] = append([]*flow.Node(nil), p2...)
+				}
+				build(n.Children, p2, n)
+			} else {
+				build(n.Children, path, parent)
+			}
+		}
+	}
+	build(tree.Root, nil, nil)
+	return idx
+}
+
+func (idx *detControlIndex) ancestryOf(line int) []*flow.Node {
+	if idx == nil {
+		return nil
+	}
+	return idx.ancestry[line]
+}
+
+func (idx *detControlIndex) inLoop(line int) bool {
+	for _, n := range idx.ancestryOf(line) {
+		if n.Kind == flow.KindLoop {
+			return true
+		}
+	}
+	return false
+}
+
+// dominates reports whether an assignment at aLine has an enclosing
+// branch/loop ancestry that is a prefix of useAnc (so every path reaching the
+// use executes it).
+func (idx *detControlIndex) dominates(aLine int, useAnc []*flow.Node) bool {
+	if idx == nil {
+		return false
+	}
+	aAnc := idx.ancestryOf(aLine)
+	if len(aAnc) > len(useAnc) {
+		return false
+	}
+	for i := range aAnc {
+		if aAnc[i] != useAnc[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// mayReach reports whether an assignment in a branch arm could execute on
+// some path reaching the use: mutually exclusive arms of the same if/else
+// chain cannot, while an enclosing branch or a chain that falls through can.
+func (idx *detControlIndex) mayReach(aLine int, useAnc []*flow.Node) bool {
+	if idx == nil {
+		return false
+	}
+	aAnc := idx.ancestryOf(aLine)
+	common := 0
+	for common < len(aAnc) && common < len(useAnc) && aAnc[common] == useAnc[common] {
+		common++
+	}
+	if common == len(aAnc) || common == len(useAnc) {
+		return true
+	}
+	aNode, uNode := aAnc[common], useAnc[common]
+	if aNode.Kind == flow.KindBranch && uNode.Kind == flow.KindBranch {
+		ach := idx.branchChainFor(aNode)
+		for _, n := range ach {
+			if n == uNode {
+				return false // mutually exclusive arms of one chain
+			}
+		}
+	}
+	return true
+}
+
+// branchChainFor returns the if/elseif/else sibling chain containing arm, or
+// nil when arm is not part of such a chain.
+func (idx *detControlIndex) branchChainFor(arm *flow.Node) []*flow.Node {
+	if idx == nil || arm == nil || arm.Kind != flow.KindBranch {
+		return nil
+	}
+	if arm.Sub != "if" && arm.Sub != "elseif" && arm.Sub != "else" {
+		return nil
+	}
+	siblings := idx.children[idx.parent[arm]]
+	for i := 0; i < len(siblings); {
+		if siblings[i] == nil || siblings[i].Kind != flow.KindBranch || siblings[i].Sub != "if" {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(siblings) && siblings[j] != nil && siblings[j].Kind == flow.KindBranch &&
+			(siblings[j].Sub == "elseif" || siblings[j].Sub == "else") {
+			j++
+			if siblings[j-1].Sub == "else" {
+				break
+			}
+		}
+		for k := i; k < j; k++ {
+			if siblings[k] == arm {
+				return siblings[i:j]
+			}
+		}
+		i = j
+	}
+	return nil
+}
+
+func sameNodeSlice(a, b []*flow.Node) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // resolveExpr translates a C derived expression into a Go expression. It
@@ -248,10 +733,8 @@ func (d *detDerivedCtx) resolveIdent(name string, line, depth int, visited map[s
 	}
 	if !visited[host] {
 		visited[host] = true
-		if a, ok := d.assignmentBefore(host, line); ok {
-			if expr, typ, ok := d.resolveExpr(a.rhs, a.line, depth+1, visited); ok {
-				return expr, typ, true
-			}
+		if expr, typ, _, ok := d.resolveAssignedHost(host, line, depth+1, visited); ok {
+			return expr, typ, true
 		}
 	}
 	return "", "", false

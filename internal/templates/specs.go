@@ -210,7 +210,8 @@ func returningZero(typ string) string {
 }
 
 // ZeroReturn renders the failure-path return list for a RETURNING method:
-// one zero value per output followed by err (`"", err`).
+// one zero value per output followed by err (`"", err`). It is for the
+// ExecContext error branch, where err is the real failure to propagate.
 func (d DBMethodData) ZeroReturn() string {
 	if len(d.Outputs) == 0 {
 		return "err"
@@ -220,6 +221,23 @@ func (d DBMethodData) ZeroReturn() string {
 		parts = append(parts, returningZero(o.Type))
 	}
 	parts = append(parts, "err")
+	return strings.Join(parts, ", ")
+}
+
+// ZeroRowsReturn renders the count==0 failure-path return list for a DML
+// method: one zero value per RETURNING output (none for an error-only
+// method) followed by sql.ErrNoRows. On the zero-row path err is nil (the
+// ExecContext call succeeded), so returning err would silently hand callers
+// zero values with a nil error.
+func (d DBMethodData) ZeroRowsReturn() string {
+	if len(d.Outputs) == 0 {
+		return "sql.ErrNoRows"
+	}
+	parts := make([]string, 0, len(d.Outputs)+1)
+	for _, o := range d.Outputs {
+		parts = append(parts, returningZero(o.Type))
+	}
+	parts = append(parts, "sql.ErrNoRows")
 	return strings.Join(parts, ", ")
 }
 

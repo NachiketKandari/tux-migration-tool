@@ -145,3 +145,73 @@ func TestAllDMLReturningTemplatesCompileShape(t *testing.T) {
 		parseTemplateGo(t, string(id)+".go", "package db\n\nimport (\n\"context\"\n\"database/sql\"\n\"github.com/jmoiron/sqlx\"\n\"go.uber.org/zap\"\n)\n\n"+out)
 	}
 }
+
+func TestDMLReturningZeroRowPathsReturnErrNoRows(t *testing.T) {
+	p := NewEmbeddedProvider()
+	ids := []ID{DBMethodInsertTx, DBMethodUpdateTx, DBMethodDeleteTx, DBMethodDMLPlain, DBMethodMerge}
+	for _, id := range ids {
+		out, err := p.Render(id, DBMethodData{
+			Receiver: "s", StoreType: "store", Name: "DmlSyn", CtxName: "ctx",
+			Params:    []ParamSpec{{Name: "inVal", Type: "string"}},
+			Outputs:   []ParamSpec{{Name: "outVal", Type: "string"}, {Name: "outCnt", Type: "int64"}},
+			Returning: true, TxParam: true, SuccessMsg: "DmlSyn executed successfully",
+			Query: "INSERT INTO T_SYN (V) VALUES (:in_val) RETURNING ID INTO :out_val",
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		if !strings.Contains(out, "return \"\", 0, sql.ErrNoRows") {
+			t.Errorf("%s zero-row path does not return zero outputs + sql.ErrNoRows:\n%s", id, out)
+		}
+		idx := strings.Index(out, "count")
+		if idx < 0 {
+			t.Fatalf("%s missing RowsAffected count check:\n%s", id, out)
+		}
+		zeroSeg := out[idx:]
+		if strings.Contains(zeroSeg, "return \"\", 0, err") {
+			t.Errorf("%s zero-row path still returns the nil err variable:\n%s", id, out)
+		}
+		if !strings.Contains(out, "return outVal, outCnt, nil") {
+			t.Errorf("%s missing success returns:\n%s", id, out)
+		}
+		if !strings.Contains(out, "return outVal, outCnt, nil") {
+			t.Errorf("%s success return lost outputs:\n%s", id, out)
+		}
+		// Error branch still propagates err with zero outputs.
+		// (Every template keeps the ExecContext error path distinct.)
+		if !strings.Contains(out, "return \"\", 0, err") {
+			t.Errorf("%s execution error path lost err propagation:\n%s", id, out)
+		}
+		parseTemplateGo(t, string(id)+"_zero.go", "package db\n\nimport (\n\"context\"\n\"database/sql\"\n\"github.com/jmoiron/sqlx\"\n\"go.uber.org/zap\"\n)\n\n"+out)
+	}
+}
+
+func TestDMLReturningDeleteAndMergeZeroRowSingleOutput(t *testing.T) {
+	p := NewEmbeddedProvider()
+	for _, id := range []ID{DBMethodDeleteTx, DBMethodMerge} {
+		out, err := p.Render(id, DBMethodData{
+			Receiver: "s", StoreType: "store", Name: "DelSyn", CtxName: "ctx",
+			Params:    []ParamSpec{{Name: "inVal", Type: "string"}},
+			Outputs:   []ParamSpec{{Name: "outVal", Type: "string"}},
+			Returning: true, TxParam: true, SuccessMsg: "DelSyn executed successfully",
+			Query: "DELETE FROM T_SYN WHERE ID = :in_val RETURNING ID INTO :out_val",
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		if !strings.Contains(out, "return \"\", sql.ErrNoRows") {
+			t.Errorf("%s zero-row path missing sql.ErrNoRows:\n%s", id, out)
+		}
+		idx := strings.Index(out, "count")
+		if idx < 0 {
+			t.Fatalf("%s missing RowsAffected count check:\n%s", id, out)
+		}
+		zeroSeg := out[idx:]
+		if strings.Contains(zeroSeg, "return \"\", err") {
+			t.Errorf("%s zero-row path returns err:\n%s", id, out)
+		}
+		if !strings.Contains(out, "return outVal, nil") {
+			t.Errorf("%s success return missing output:\n%s", id, out)
+		}
+	}
+}

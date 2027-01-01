@@ -14,7 +14,7 @@ func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context, tx 
 
 	if count == 0 {
 		logger.Log({{.CtxName}}).Error(sql.ErrNoRows.Error())
-		return {{if .Returning}}{{.ZeroReturn}}{{else}}sql.ErrNoRows{{end}}
+		return {{.ZeroRowsReturn}}
 	}
 
 	logger.Log({{.CtxName}}).Debug("{{.SuccessMsg}}")

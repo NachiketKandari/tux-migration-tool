@@ -158,10 +158,13 @@ func isWordChar(c byte) bool {
 // normalizeSQL tokenizes and canonicalizes table aliases: `FROM SAMPLE_TABLE p`
 // rewrites every later bare `p` to the table, so a renamed alias disappears
 // from the comparison while a renamed table still flags (PF-6.2). Pro*C
-// host-variable INTO lists (`SELECT ... INTO :a, :b FROM`) are dropped from
-// both sides — the INTO clause is a Pro*C construct, not SQL (BP-8: the
+// host-variable INTO lists (`SELECT ... INTO :a, :b FROM`, including dotted
+// struct hosts `:p.field` and subscripted array hosts `:arr[i]`) are dropped
+// from both sides — the INTO clause is a Pro*C construct, not SQL (BP-8: the
 // python target strips it for oracledb executability, so it is tolerance,
-// never a deviation).
+// never a deviation). Array host binds themselves are still a real bind
+// modeling limitation and Compare reports them as a binds deviation rather
+// than letting the normalization hide them.
 func normalizeSQL(sql string) []sqlToken {
 	toks := dropIntoLists(tokenize(sql))
 	aliases := aliasMap(toks)
@@ -180,16 +183,22 @@ func normalizeSQL(sql string) []sqlToken {
 	return out
 }
 
-// dropIntoLists removes `INTO :a, :b, …` spans (an INTO followed by bind
-// tokens and commas, ending at the first non-bind token). `INSERT INTO t`
-// (INTO followed by a word) is untouched.
+// dropIntoLists removes `INTO :a, :b, …` spans (an INTO followed by host
+// expressions separated by commas, ending before the next clause token).
+// A host expression is a bind plus optional dotted suffixes (`:p.field`,
+// possibly repeated) and balanced subscript suffixes (`:arr[i]`); a bare
+// `INSERT INTO t` (INTO followed by a word, not a bind) is untouched.
 func dropIntoLists(toks []sqlToken) []sqlToken {
 	var out []sqlToken
 	for i := 0; i < len(toks); i++ {
 		if toks[i].Kind == tokWord && toks[i].Text == "into" && i+1 < len(toks) && toks[i+1].Kind == tokBind {
-			j := i + 1
-			for j < len(toks) && (toks[j].Kind == tokBind || (toks[j].Kind == tokPunct && toks[j].Text == ",")) {
-				j++
+			j := consumeIntoHost(toks, i+1)
+			for j < len(toks) && toks[j].Kind == tokPunct && toks[j].Text == "," {
+				k := j + 1
+				if k >= len(toks) || toks[k].Kind != tokBind {
+					break
+				}
+				j = consumeIntoHost(toks, k)
 			}
 			i = j - 1
 			continue
@@ -197,6 +206,46 @@ func dropIntoLists(toks []sqlToken) []sqlToken {
 		out = append(out, toks[i])
 	}
 	return out
+}
+
+// consumeIntoHost consumes one INTO host expression starting at j (a bind)
+// and returns the index just past it: dotted member accesses and balanced
+// `[...]` subscripts stay part of the host, while commas/clauses stop it.
+func consumeIntoHost(toks []sqlToken, j int) int {
+	if j >= len(toks) || toks[j].Kind != tokBind {
+		return j
+	}
+	j++
+	for j < len(toks) {
+		t := toks[j]
+		if t.Kind == tokPunct && t.Text == "." && j+1 < len(toks) &&
+			(toks[j+1].Kind == tokWord || toks[j+1].Kind == tokQIdent) {
+			j += 2
+			continue
+		}
+		if t.Kind == tokPunct && t.Text == "[" {
+			depth := 0
+			k := j
+			for k < len(toks) {
+				if toks[k].Kind == tokPunct {
+					switch toks[k].Text {
+					case "[":
+						depth++
+					case "]":
+						depth--
+					}
+				}
+				k++
+				if depth == 0 {
+					break
+				}
+			}
+			j = k
+			continue
+		}
+		break
+	}
+	return j
 }
 
 // aliasMap finds table aliases after from/join/update — `T alias`,

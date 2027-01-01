@@ -18,5 +18,5 @@ func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context{{if 
 		return {{if .Returning}}{{.SuccessReturn}}{{else}}nil{{end}}
 	}
 
-	return {{if .Returning}}{{.ZeroReturn}}{{else}}sql.ErrNoRows{{end}}
+	return {{.ZeroRowsReturn}}
 }

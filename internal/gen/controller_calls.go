@@ -416,43 +416,90 @@ func charLitToGoDet(s string) (string, bool) {
 		if i >= len(body) {
 			break
 		}
-		switch body[i] {
-		case '0':
-			out.WriteByte(0)
-		case 'n':
-			out.WriteByte('\n')
-		case 'r':
-			out.WriteByte('\r')
-		case 't':
-			out.WriteByte('\t')
-		case 'b':
-			out.WriteByte('\b')
-		case 'f':
-			out.WriteByte('\f')
-		case 'v':
-			out.WriteByte('\v')
-		case 'a':
-			out.WriteByte('\a')
-		case '\\':
-			out.WriteByte('\\')
-		case '\'':
-			out.WriteByte('\'')
-		case '"':
-			out.WriteByte('"')
-		case 'x':
-			if i+2 < len(body) {
-				if v, err := strconv.ParseUint(body[i+1:i+3], 16, 8); err == nil {
-					out.WriteByte(byte(v))
-					i += 2
-					continue
-				}
+		switch {
+		case body[i] >= '0' && body[i] <= '7':
+			// C octal escape: up to three octal digits, including the first
+			// (\0, \12, \012). The old single-'0' arm left trailing digits
+			// as literal text.
+			j := i
+			for j < len(body) && j < i+3 && body[j] >= '0' && body[j] <= '7' {
+				j++
 			}
-			out.WriteByte('x')
+			v, err := strconv.ParseUint(body[i:j], 8, 8)
+			if err != nil {
+				out.WriteByte(byte(v))
+			} else {
+				out.WriteByte(byte(v))
+			}
+			i = j - 1
+		case body[i] == 'x':
+			// C hex escape consumes all following hex digits (the value is
+			// truncated to a byte for a char literal).
+			j := i + 1
+			for j < len(body) && isHexDigit(body[j]) {
+				j++
+			}
+			if j == i+1 {
+				out.WriteByte('x')
+				continue
+			}
+			digits := body[i+1 : j]
+			v, err := strconv.ParseUint(digits, 16, 64)
+			if err != nil {
+				// Very long escape: parse the low-order digits modulo 256.
+				var b byte
+				for k := 0; k < len(digits); k++ {
+					b = b*16 + hexVal(digits[k])
+				}
+				out.WriteByte(b)
+			} else {
+				out.WriteByte(byte(v))
+			}
+			i = j - 1
 		default:
-			out.WriteByte(body[i])
+			switch body[i] {
+			case 'n':
+				out.WriteByte('\n')
+			case 'r':
+				out.WriteByte('\r')
+			case 't':
+				out.WriteByte('\t')
+			case 'b':
+				out.WriteByte('\b')
+			case 'f':
+				out.WriteByte('\f')
+			case 'v':
+				out.WriteByte('\v')
+			case 'a':
+				out.WriteByte('\a')
+			case '\\':
+				out.WriteByte('\\')
+			case '\'':
+				out.WriteByte('\'')
+			case '"':
+				out.WriteByte('"')
+			default:
+				out.WriteByte(body[i])
+			}
 		}
 	}
 	return strconv.Quote(out.String()), true
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func hexVal(c byte) byte {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0'
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10
+	}
+	return 0
 }
 
 // keepNamesMap is the kept-param set used when a hand-built plan carries no

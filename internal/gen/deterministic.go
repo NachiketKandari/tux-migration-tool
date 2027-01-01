@@ -184,6 +184,7 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 	if e.ScenarioRef != "" || e.ScenarioFilter != "" {
 		sc = s.scenarioOf(*e)
 	}
+	cursorGroups := s.detCursorDispatchGroups(sc, tree, ordered)
 	lo, hi := 0, 1<<30
 	if tree != nil {
 		lo, hi = c.StartLine, c.EndLine
@@ -230,6 +231,7 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 		argTODOs = map[string][]string{}
 		producers = map[string]detProducer{}
 		derived := newDetDerivedCtx(s, reqMap, byName, producers)
+		derived.tree = tree
 		derived.scalarCaps = buildDetScalarCaptures(ordered)
 		derived.locals = prevLocals
 		for _, dc := range ordered {
@@ -250,7 +252,7 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 			producers: producers,
 			locals:    filteredLocals,
 		}
-		flowR = newDetFlowRenderer(s, detFlowController, tree, condCtx, ordered, helpers, endpoint)
+		flowR = newDetFlowRenderer(s, detFlowController, tree, condCtx, ordered, helpers, endpoint, cursorGroups)
 		configure(flowR)
 		flowBody, flowTODOs, helperPre = flowR.render(lo, hi)
 
@@ -334,7 +336,7 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 		captureVars = append(captureVars, "var "+dc.capture+" "+typ)
 	}
 	if len(predecl) > 0 {
-		flowR2 := newDetFlowRenderer(s, detFlowController, tree, condCtx, ordered, helpers, endpoint)
+		flowR2 := newDetFlowRenderer(s, detFlowController, tree, condCtx, ordered, helpers, endpoint, cursorGroups)
 		configure(flowR2)
 		flowR2.predecl = predecl
 		flowBody, flowTODOs, helperPre = flowR2.render(lo, hi)
@@ -356,6 +358,7 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 		source:        s.source,
 		fn:            s.Main.Entry,
 		main:          s.Main,
+		tree:          tree,
 		reqFields:     detFieldByFML(reqFields),
 	}
 	inner := &strings.Builder{}
@@ -619,6 +622,7 @@ func (s *Service) DeterministicFnHelperRender(goName string, p *plan.Plan) (*Det
 		argTODOs = map[string][]string{}
 		producers = map[string]detProducer{}
 		fnDerived := newDetDerivedCtx(s, nil, nil, producers)
+		fnDerived.tree = tree
 		fnDerived.scalarCaps = buildDetScalarCaptures(ordered)
 		fnDerived.declared = map[string]string{}
 		for _, pr := range h.Params {
@@ -829,7 +833,68 @@ func helperQueryIDs(p *plan.Plan, goName string) []string {
 	return nil
 }
 
+// detCursorDispatchGroups groups the endpoint's multi-variant dynamic cursor
+// calls by cursor family and attaches each variant's flow guard. A family
+// with two or more variants owned by this endpoint is rendered as one guarded
+// dispatch instead of hoisting every variant as an unconditional call.
+func (s *Service) detCursorDispatchGroups(sc *flow.Scenario, tree *flow.Tree, ordered []*detCall) []*detCursorGroup {
+	if s == nil || s.Main == nil || tree == nil || len(ordered) == 0 {
+		return nil
+	}
+	vars := flow.CursorVariants(sc, tree, s.Main)
+	if len(vars) == 0 {
+		return nil
+	}
+	guardByID := map[string]string{}
+	for _, v := range vars {
+		if v.QueryID != "" {
+			guardByID[v.QueryID] = v.Guard
+		}
+	}
+	byGroup := map[string]*detCursorGroup{}
+	var order []string
+	for _, dc := range ordered {
+		if dc == nil || dc.query == nil || dc.query.CursorGroup == "" || dc.query.CursorVariant == 0 {
+			continue
+		}
+		key := dc.query.CursorGroup
+		g := byGroup[key]
+		if g == nil {
+			g = &detCursorGroup{name: key, line: dc.line}
+			byGroup[key] = g
+			order = append(order, key)
+		}
+		guard := guardByID[dc.queryID]
+		if guard == "" {
+			guard = guardByID[dc.canonKey]
+		}
+		if guard == "" {
+			guard = guardByID[dc.query.ID]
+		}
+		g.variants = append(g.variants, detCursorVariant{dc: dc, guard: guard})
+		if dc.line > 0 && (g.line == 0 || dc.line < g.line) {
+			g.line = dc.line
+		}
+	}
+	var out []*detCursorGroup
+	for _, key := range order {
+		g := byGroup[key]
+		if len(g.variants) < 2 {
+			continue
+		}
+		out = append(out, g)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].line != out[j].line {
+			return out[i].line < out[j].line
+		}
+		return out[i].name < out[j].name
+	})
+	return out
+}
+
 // detOrderedCalls resolves every branch query into legacy-ordered detCalls
+// with capture names assigned.// detOrderedCalls resolves every branch query into legacy-ordered detCalls
 // with capture names assigned.
 func (s *Service) detOrderedCalls(queries []*ir.Query, calls map[string]budget.DBCall) ([]*detCall, error) {
 	var out []*detCall
@@ -1150,13 +1215,16 @@ func detCallArgs(dc *detCall, reqMap, byName map[string]string, producers map[st
 			out = append(out, reqAdapt(f, pr.Type))
 			continue
 		}
+		derivedReason := ""
 		if bind != "" && derived != nil {
-			if expr, typ, ok := derived.resolveBind(bind, dc.line); ok && expr != "" {
+			expr, typ, reason, ok := derived.resolveBindStatus(bind, dc.line)
+			if ok && expr != "" {
 				name := derived.newLocal(bind)
 				dc.pre = append(dc.pre, name+" := "+expr)
 				out = append(out, adaptDetValueToParam(name, typ, pr.Type))
 				continue
 			}
+			derivedReason = reason
 		}
 		if pr.Type == "string" && bind != "" {
 			if prd, ok := producers[normHost(bind)]; ok {
@@ -1167,9 +1235,15 @@ func detCallArgs(dc *detCall, reqMap, byName map[string]string, producers map[st
 			}
 		}
 		out = append(out, detZero(pr.Type))
-		todos[dc.method] = append(todos[dc.method], fmt.Sprintf(
-			"// tuxconv:TODO %s.%s: no request-field provenance for %q — zero value passed; LLM maps it",
-			dc.method, pr.Name, bind))
+		if derivedReason != "" {
+			todos[dc.method] = append(todos[dc.method], fmt.Sprintf(
+				"// tuxconv:TODO %s.%s: no request-field provenance for %q (%s) — zero value passed; LLM maps it",
+				dc.method, pr.Name, bind, derivedReason))
+		} else {
+			todos[dc.method] = append(todos[dc.method], fmt.Sprintf(
+				"// tuxconv:TODO %s.%s: no request-field provenance for %q — zero value passed; LLM maps it",
+				dc.method, pr.Name, bind))
+		}
 	}
 	return out
 }
@@ -1202,13 +1276,16 @@ func detFnCallArgs(dc *detCall, params []plan.FnParam, producers map[string]detP
 			out = append(out, adaptDetValueToParam(name, paramTypes[name], pr.Type))
 			continue
 		}
+		derivedReason := ""
 		if bind != "" && derived != nil {
-			if expr, typ, ok := derived.resolveBind(bind, dc.line); ok && expr != "" {
+			expr, typ, reason, ok := derived.resolveBindStatus(bind, dc.line)
+			if ok && expr != "" {
 				name := derived.newLocal(bind)
 				dc.pre = append(dc.pre, name+" := "+expr)
 				out = append(out, adaptDetValueToParam(name, typ, pr.Type))
 				continue
 			}
+			derivedReason = reason
 		}
 		if pr.Type == "string" && bind != "" {
 			if prd, ok := producers[normHost(bind)]; ok {
@@ -1219,9 +1296,15 @@ func detFnCallArgs(dc *detCall, params []plan.FnParam, producers map[string]detP
 			}
 		}
 		out = append(out, detZero(pr.Type))
-		todos[dc.method] = append(todos[dc.method], fmt.Sprintf(
-			"// tuxconv:TODO %s.%s: no helper-param provenance for %q — zero value passed; LLM maps it",
-			dc.method, pr.Name, bind))
+		if derivedReason != "" {
+			todos[dc.method] = append(todos[dc.method], fmt.Sprintf(
+				"// tuxconv:TODO %s.%s: no helper-param provenance for %q (%s) — zero value passed; LLM maps it",
+				dc.method, pr.Name, bind, derivedReason))
+		} else {
+			todos[dc.method] = append(todos[dc.method], fmt.Sprintf(
+				"// tuxconv:TODO %s.%s: no helper-param provenance for %q — zero value passed; LLM maps it",
+				dc.method, pr.Name, bind))
+		}
 	}
 	return out
 }
@@ -2483,22 +2566,6 @@ func detEmitRepeatedShaping(sb *strings.Builder, respFields []templates.FieldSpe
 			sb.WriteString("resp." + pr.Resp + " = " + pr.Expr + "\n")
 		}
 	}
-	var anyReqRepeated *templates.FieldSpec
-	if ctx != nil {
-		keys := make([]string, 0, len(ctx.reqFields))
-		for k := range ctx.reqFields {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			rf := ctx.reqFields[k]
-			if rf.Repeated || strings.HasPrefix(rf.Type, "[]string") {
-				c := rf
-				anyReqRepeated = &c
-				break
-			}
-		}
-	}
 	for _, rf := range repeated {
 		var req *templates.FieldSpec
 		if ctx != nil {
@@ -2512,16 +2579,9 @@ func detEmitRepeatedShaping(sb *strings.Builder, respFields []templates.FieldSpe
 			sb.WriteString("}\n")
 			continue
 		}
+		// Never guess an unrelated repeated request field by sorted order:
+		// an unmatched repeated response field is an explicit gap.
 		sb.WriteString("// tuxconv:TODO repeated response field " + rf.JSONTag + ": occurrence loop values unresolved — LLM maps them\n")
-		if anyReqRepeated != nil {
-			sb.WriteString("for _, v := range request." + anyReqRepeated.Name + " {\n")
-			sb.WriteString("\t_ = v\n")
-			sb.WriteString("}\n")
-		} else {
-			sb.WriteString("for i := 0; i < 0; i++ {\n")
-			sb.WriteString("\t_ = i\n")
-			sb.WriteString("}\n")
-		}
 	}
 	sb.WriteString("data = append(data, resp)\n")
 	if len(unsourced) > 0 {
