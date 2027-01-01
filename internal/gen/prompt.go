@@ -31,14 +31,23 @@ func (s *Service) ScenarioOf(endpoint string) *flow.Scenario {
 	if e == nil || (e.ScenarioRef == "" && e.ScenarioFilter == "") {
 		return nil
 	}
+	s.scenMu.Lock()
 	if sc, ok := s.scenMemo[endpoint]; ok {
+		s.scenMu.Unlock()
 		return sc
 	}
+	s.scenMu.Unlock()
 	sc := s.scenarioOf(*e)
+	s.scenMu.Lock()
 	if s.scenMemo == nil {
 		s.scenMemo = map[string]*flow.Scenario{}
 	}
-	s.scenMemo[endpoint] = sc
+	if prev, ok := s.scenMemo[endpoint]; ok {
+		sc = prev
+	} else {
+		s.scenMemo[endpoint] = sc
+	}
+	s.scenMu.Unlock()
 	return sc
 }
 
@@ -180,7 +189,10 @@ func (s *Service) StoreCallsFor(ids []string, p *plan.Plan) (map[string]budget.D
 			CtxName:  common.GoCtx,
 			Args:     args,
 		}
-		if q := s.Query(canon.ID); u.Tx && q != nil && q.Type.IsDML() && q.Type != ir.QueryMerge {
+		// Resolve tx membership for every query type (span-contained reads
+		// as well as DML) through the shared tx-span helper; MERGE shares
+		// the tx-aware template too.
+		if q := s.Query(canon.ID); q != nil && s.QueryUsesTx(canon.ID, q, u.Tx) {
 			call.Tx = common.GoTx
 		}
 		calls[orig.ID] = call
@@ -242,8 +254,8 @@ func (s *Service) controllerPromptBase(endpoint string, p *plan.Plan, storeMetho
 			break
 		}
 	}
-	sb.WriteString("request " + s.requestType(endpoint) + " (all string): " + compactFields(s.requestFields(ep, c)) + "\n")
-	sb.WriteString("response " + s.responseType(endpoint) + " (all string): " + compactFields(contractFields(c.FmlOps, ir.FmlAdd)) + "\n")
+	sb.WriteString("request " + s.requestType(endpoint) + " (string unless []string noted): " + compactFieldsTyped(s.requestFields(ep, c)) + "\n")
+	sb.WriteString("response " + s.responseType(endpoint) + " (string unless []string noted): " + compactFieldsTyped(s.contractFieldsFor(c.FmlOps, ir.FmlAdd)) + "\n")
 
 	rows := map[string]bool{}
 	rowQuery := map[string]*ir.Query{}
@@ -309,6 +321,23 @@ func compactFields(fields []templates.FieldSpec) string {
 		} else {
 			parts = append(parts, f.Name)
 		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// compactFieldsTyped is compactFields plus the non-string Go type so a
+// repeated field ([ ]string) is never guessed as a scalar.
+func compactFieldsTyped(fields []templates.FieldSpec) string {
+	parts := make([]string, 0, len(fields))
+	for _, f := range fields {
+		entry := f.Name
+		if f.Type != "" && f.Type != "string" {
+			entry = f.Name + " " + f.Type
+		}
+		if f.JSONTag != "" {
+			entry += " [" + f.JSONTag + "]"
+		}
+		parts = append(parts, entry)
 	}
 	return strings.Join(parts, ", ")
 }
@@ -592,6 +621,7 @@ type PromptFactOptions struct {
 // ResponseFieldFact is one response field's provenance/completeness verdict.
 type ResponseFieldFact struct {
 	Field    string `json:"field"`
+	Type     string `json:"type,omitempty"`
 	FMLField string `json:"fml_field,omitempty"`
 	Source   string `json:"source,omitempty"`
 	Complete bool   `json:"complete"`
@@ -636,7 +666,11 @@ func (f *ControllerContractFacts) PromptBlock() string {
 			if rf.Complete {
 				status = "complete"
 			}
-			line := "  - " + rf.Field + " [" + status + "]"
+			line := "  - " + rf.Field
+			if rf.Type != "" && rf.Type != "string" {
+				line += " " + rf.Type
+			}
+			line += " [" + status + "]"
 			if rf.Source != "" {
 				line += " ← " + rf.Source
 			}
@@ -721,8 +755,8 @@ func (s *Service) ControllerContractFacts(endpoint string, p *plan.Plan, storeMe
 			fmlAddByField[name] = [2]string{op.Target, op.Field}
 		}
 	}
-	for _, rf := range contractFields(c.FmlOps, ir.FmlAdd) {
-		fact := ResponseFieldFact{Field: rf.Name, FMLField: rf.JSONTag}
+	for _, rf := range s.contractFieldsFor(c.FmlOps, ir.FmlAdd) {
+		fact := ResponseFieldFact{Field: rf.Name, Type: rf.Type, FMLField: rf.JSONTag}
 		if hit, ok := fmlAddByField[rf.Name]; ok {
 			fact.FMLField = hit[1]
 		}

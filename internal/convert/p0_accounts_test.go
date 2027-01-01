@@ -46,6 +46,7 @@ func p0RunFixture(t *testing.T, src string, m *plan.Mapping) (Options, *ledger.L
 		Plan: p, Main: f, Source: src, Budget: bud, BaseDir: base,
 		Ledger: led, Validator: validate.New(validate.Options{Compile: "auto"}),
 		MaxRetries: 0,
+		LLM:        &LLMRunSettings{},
 	}
 	return opts, led, base
 }

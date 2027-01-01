@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"tux-migration-tool/internal/common"
 	"tux-migration-tool/internal/contract"
@@ -53,6 +54,7 @@ type Service struct {
 	queries     map[string]*ir.Query      // namespaced ID → query (main + fn files)
 	source      string                    // entry source text (conditionRef/scenarioRef resolution)
 	flowTree    *flow.Tree                // lazily built when a ref endpoint appears
+	scenMu      sync.Mutex                // guards scenMemo during concurrent DB rendering
 	scenMemo    map[string]*flow.Scenario // endpoint name → resolved scenario slice
 	prof        profile.Profile           // target conventions (nil = goitem default)
 	tpl         templates.Provider        // template set (nil-safe: always set in NewService)
@@ -404,9 +406,16 @@ func contractFieldsOcc(ops []ir.FmlOp, kind ir.FmlOpKind, occ map[string]ir.Occu
 		seen[op.Field] = true
 		typ := "string"
 		repeated := false
-		if o, ok := occ[op.Field]; ok && o.Repeated {
-			typ = "[]string"
-			repeated = true
+		if o, ok := occ[op.Field]; ok {
+			switch kind {
+			case ir.FmlGet:
+				repeated = o.GetRepeated || (o.Repeated && !o.AddRepeated && !o.GetRepeated)
+			case ir.FmlAdd:
+				repeated = o.AddRepeated || (o.Repeated && !o.AddRepeated && !o.GetRepeated)
+			}
+			if repeated {
+				typ = "[]string"
+			}
 		}
 		spec := templates.FieldSpec{
 			Name:     fieldFromFML(op.Field),
@@ -519,6 +528,11 @@ func (s *Service) ModelFile(p *plan.Plan) (string, error) {
 			}
 		}
 	}
+	have := map[string]bool{}
+	for _, st := range data.Structs {
+		have[st.Name] = true
+	}
+	data.Structs = append(data.Structs, s.helperStructModels(p, have)...)
 	return s.render(templates.ModelFile, data)
 }
 
@@ -617,7 +631,10 @@ func (s *Service) conditionOf(e plan.Endpoint) *ir.Condition {
 		// flow.ScenarioCondition derivation). Degrade to nil (the caller
 		// skips the endpoint's structs) on any failure — the plan already
 		// validated the ref, so this is defensive only.
-		sc := s.scenarioOf(e)
+		sc := s.ScenarioOf(e.Name)
+		if sc == nil && e.Name == "" {
+			sc = s.scenarioOf(e)
+		}
 		if sc == nil {
 			return nil
 		}

@@ -132,6 +132,7 @@ type detProducer struct {
 	capture string // getItemHistoryRows
 	field   string // SampleItemCd (sql.NullString — read via .String)
 	expr    string // direct expression (RETURNING OUT local, already string)
+	slice   bool   // capture is a row slice; outside an explicit range use [0]
 }
 
 // DeterministicControllerBody synthesizes one endpoint's controller body
@@ -165,6 +166,10 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 		return nil, err
 	}
 	reqFields := s.requestFields(*e, c)
+	reqTypes := map[string]string{}
+	for _, rf := range reqFields {
+		reqTypes[strings.ToLower(rf.Name)] = rf.Type
+	}
 	respFields := s.contractFieldsFor(c.FmlOps, ir.FmlAdd)
 	adds := detAdds(c)
 	respType := s.responseType(endpoint)
@@ -229,7 +234,7 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 		derived.locals = prevLocals
 		for _, dc := range ordered {
 			dc.pre = nil
-			dc.call.Args = detCallArgs(dc, reqMap, byName, producers, argTODOs, derived)
+			dc.call.Args = detCallArgs(dc, reqMap, byName, producers, argTODOs, derived, reqTypes)
 			if allowedCalls == nil || allowedCalls[dc] {
 				detRegisterProducer(producers, dc)
 			}
@@ -577,7 +582,6 @@ func (s *Service) DeterministicFnHelperRender(goName string, p *plan.Plan) (*Det
 	if h.Return != "" {
 		decl += " " + h.Return
 	}
-	voidRet := h.Return == ""
 	outs := outParams(h.Params)
 
 	var declared []string
@@ -640,7 +644,7 @@ func (s *Service) DeterministicFnHelperRender(goName string, p *plan.Plan) (*Det
 			locals:    filteredLocals,
 		}
 		flowR = newDetFlowRenderer(s, detFlowFnHelper, tree, condCtx, ordered, nested, goName)
-		flowR.setFnHelper(outs, voidRet, false)
+		flowR.setFnHelperReturn(outs, h.Return, false)
 		flowR.errDecl = true
 		flowR.setSkipCalls(forceOmit)
 		flowBody, _, helperPre = flowR.render(lo, hi)
@@ -708,7 +712,7 @@ func (s *Service) DeterministicFnHelperRender(goName string, p *plan.Plan) (*Det
 	// predeclarations. Emission decisions do not depend on these flags, so
 	// the emitted set is identical to the discovery pass.
 	flowR2 := newDetFlowRenderer(s, detFlowFnHelper, tree, condCtx, ordered, nested, goName)
-	flowR2.setFnHelper(outs, voidRet, tx)
+	flowR2.setFnHelperReturn(outs, h.Return, tx)
 	flowR2.errDecl = true
 	flowR2.setSkipCalls(forceOmit)
 	flowR2.predecl = predecl
@@ -1091,7 +1095,7 @@ func detRegisterProducer(producers map[string]detProducer, dc *detCall) {
 			continue
 		}
 		if _, ok := producers[norm]; !ok {
-			producers[norm] = detProducer{capture: dc.capture, field: field}
+			producers[norm] = detProducer{capture: dc.capture, field: field, slice: dc.shape == "rows"}
 		}
 	}
 }
@@ -1102,6 +1106,9 @@ func detProducerExpr(prd detProducer) string {
 		return prd.expr
 	}
 	if prd.capture != "" && prd.field != "" {
+		if prd.slice {
+			return prd.capture + "[0]." + prd.field + ".String"
+		}
 		return prd.capture + "." + prd.field + ".String"
 	}
 	return ""
@@ -1111,10 +1118,21 @@ func detProducerExpr(prd detProducer) string {
 // fields by host provenance, then by param-name match, then an earlier
 // read's row field for string params, else the type's zero literal with a
 // TODO trail for the LLM upgrade.
-func detCallArgs(dc *detCall, reqMap, byName map[string]string, producers map[string]detProducer, todos map[string][]string, derived *detDerivedCtx) []string {
+func detCallArgs(dc *detCall, reqMap, byName map[string]string, producers map[string]detProducer, todos map[string][]string, derived *detDerivedCtx, reqTypes ...map[string]string) []string {
 	binds := []string{}
 	if dc.query != nil {
 		binds = dc.query.Binds
+	}
+	var types map[string]string
+	if len(reqTypes) > 0 {
+		types = reqTypes[0]
+	}
+	reqAdapt := func(field, target string) string {
+		typ := ""
+		if types != nil {
+			typ = types[strings.ToLower(field)]
+		}
+		return adaptDetValueToParam("request."+field, typ, target)
 	}
 	out := make([]string, 0, len(dc.params))
 	for i, pr := range dc.params {
@@ -1124,19 +1142,19 @@ func detCallArgs(dc *detCall, reqMap, byName map[string]string, producers map[st
 		}
 		if bind != "" {
 			if f, ok := reqMap[normHost(bind)]; ok && f != "" {
-				out = append(out, "request."+f)
+				out = append(out, reqAdapt(f, pr.Type))
 				continue
 			}
 		}
 		if f, ok := byName[strings.ToLower(pr.Name)]; ok {
-			out = append(out, "request."+f)
+			out = append(out, reqAdapt(f, pr.Type))
 			continue
 		}
 		if bind != "" && derived != nil {
-			if expr, _, ok := derived.resolveBind(bind, dc.line); ok && expr != "" {
+			if expr, typ, ok := derived.resolveBind(bind, dc.line); ok && expr != "" {
 				name := derived.newLocal(bind)
 				dc.pre = append(dc.pre, name+" := "+expr)
-				out = append(out, name)
+				out = append(out, adaptDetValueToParam(name, typ, pr.Type))
 				continue
 			}
 		}
@@ -1165,13 +1183,15 @@ func detFnCallArgs(dc *detCall, params []plan.FnParam, producers map[string]detP
 		binds = dc.query.Binds
 	}
 	var declared []string
+	paramTypes := map[string]string{}
 	for _, pr := range params {
 		declared = append(declared, pr.Name)
+		paramTypes[pr.Name] = pr.Type
 	}
 	out := make([]string, 0, len(dc.params))
 	for i, pr := range dc.params {
 		if name := detMatchIdent(pr.Name, declared); name != "" {
-			out = append(out, name)
+			out = append(out, adaptDetValueToParam(name, paramTypes[name], pr.Type))
 			continue
 		}
 		var bind string
@@ -1179,14 +1199,14 @@ func detFnCallArgs(dc *detCall, params []plan.FnParam, producers map[string]detP
 			bind = binds[i]
 		}
 		if name := detMatchIdent(bind, declared); name != "" {
-			out = append(out, name)
+			out = append(out, adaptDetValueToParam(name, paramTypes[name], pr.Type))
 			continue
 		}
 		if bind != "" && derived != nil {
-			if expr, _, ok := derived.resolveBind(bind, dc.line); ok && expr != "" {
+			if expr, typ, ok := derived.resolveBind(bind, dc.line); ok && expr != "" {
 				name := derived.newLocal(bind)
 				dc.pre = append(dc.pre, name+" := "+expr)
-				out = append(out, name)
+				out = append(out, adaptDetValueToParam(name, typ, pr.Type))
 				continue
 			}
 		}
@@ -1204,6 +1224,38 @@ func detFnCallArgs(dc *detCall, params []plan.FnParam, producers map[string]detP
 			dc.method, pr.Name, bind))
 	}
 	return out
+}
+
+// adaptDetValueToParam converts one resolved Go expression to the target
+// parameter type when the deterministic provenance carries a different Go
+// type (repeated request field, numeric derived local, helper int64 param).
+// It only emits conversions that compile with the controller import set.
+func adaptDetValueToParam(expr, fromType, toType string) string {
+	from := strings.TrimSpace(fromType)
+	to := strings.TrimSpace(toType)
+	if expr == "" || to == "" || from == to || to == "interface{}" || to == "any" {
+		return expr
+	}
+	if to == "string" {
+		switch {
+		case from == "[]string":
+			return "strings.Join(" + expr + ", \",\")"
+		case from == "int", from == "int64", from == "int32", from == "float64", from == "float32", from == "bool":
+			return "fmt.Sprintf(\"%v\", " + expr + ")"
+		}
+	}
+	if to == "int64" || to == "int" {
+		switch from {
+		case "int64", "int", "int32":
+			return expr
+		}
+	}
+	if strings.HasPrefix(to, "*") {
+		if from == to {
+			return expr
+		}
+	}
+	return expr
 }
 
 // detMatchIdent matches a db param (or bind host) to a declared identifier:
@@ -2033,8 +2085,15 @@ func detRowPairs(dc *detCall, adds []ir.FmlOp, respFields []templates.FieldSpec,
 // escape: a short variable declaration needs at least one new non-blank name,
 // so that form is itself a compile error.
 func detEmitRows(sb *strings.Builder, capture, respType string, pairs []detFieldMap, recv string) {
+	usesRow := false
+	for _, pr := range pairs {
+		if pr.Expr == "" || (recv != "" && strings.Contains(pr.Expr, recv+".")) || strings.Contains(pr.Expr, "row.") {
+			usesRow = true
+			break
+		}
+	}
 	clause := "for range " + capture
-	if len(pairs) > 0 {
+	if usesRow && recv != "_" {
 		clause = "for _, " + recv + " := range " + capture
 	}
 	sb.WriteString(clause + " {\n")
@@ -2141,6 +2200,14 @@ func detEmitFnEvents(sb *strings.Builder, ordered []*detCall, nested []detHelper
 // detEmitFnStoreCall renders one checked store call under the int-status
 // contract (no named err in scope — the first error-only call declares it).
 func detEmitFnStoreCall(sb *strings.Builder, dc *detCall, outs []plan.FnParam, voidRet, inClosure bool, errDecl *bool, capturePredeclared bool) {
+	ret := "int"
+	if voidRet {
+		ret = ""
+	}
+	detEmitFnStoreCallRet(sb, dc, outs, ret, inClosure, errDecl, capturePredeclared)
+}
+
+func detEmitFnStoreCallRet(sb *strings.Builder, dc *detCall, outs []plan.FnParam, returnType string, inClosure bool, errDecl *bool, capturePredeclared bool) {
 	for _, pre := range dc.pre {
 		sb.WriteString(pre + "\n")
 	}
@@ -2162,7 +2229,7 @@ func detEmitFnStoreCall(sb *strings.Builder, dc *detCall, outs []plan.FnParam, v
 		*errDecl = true
 		sb.WriteString("if err != nil {\n")
 		sb.WriteString(detZeroOuts(outs, "\t"))
-		sb.WriteString(detFnErrReturn(voidRet, inClosure, "\t") + "\n}")
+		sb.WriteString(detFnErrReturnRet(returnType, inClosure, "\t") + "\n}")
 		return
 	}
 	if dc.shape == "error" {
@@ -2174,7 +2241,7 @@ func detEmitFnStoreCall(sb *strings.Builder, dc *detCall, outs []plan.FnParam, v
 		}
 		sb.WriteString("if err != nil {\n")
 		sb.WriteString(detZeroOuts(outs, "\t"))
-		sb.WriteString(detFnErrReturn(voidRet, inClosure, "\t") + "\n}")
+		sb.WriteString(detFnErrReturnRet(returnType, inClosure, "\t") + "\n}")
 		return
 	}
 	if capturePredeclared {
@@ -2185,7 +2252,7 @@ func detEmitFnStoreCall(sb *strings.Builder, dc *detCall, outs []plan.FnParam, v
 	*errDecl = true
 	sb.WriteString("if err != nil {\n")
 	sb.WriteString(detZeroOuts(outs, "\t"))
-	sb.WriteString(detFnErrReturn(voidRet, inClosure, "\t") + "\n}")
+	sb.WriteString(detFnErrReturnRet(returnType, inClosure, "\t") + "\n}")
 	if dc.shape == "rows" || dc.shape == "single" || dc.shape == "scalar" {
 		// Both newlines. The leading one separates this from the error
 		// check above; the trailing one is what keeps the NEXT statement
@@ -2203,6 +2270,14 @@ func detEmitFnStoreCall(sb *strings.Builder, dc *detCall, outs []plan.FnParam, v
 // detEmitFnHelper renders one nested helper call under the int-status
 // contract.
 func detEmitFnHelper(sb *strings.Builder, h *detHelper, outs []plan.FnParam, voidRet, inClosure bool) {
+	ret := "int"
+	if voidRet {
+		ret = ""
+	}
+	detEmitFnHelperRet(sb, h, outs, ret, inClosure)
+}
+
+func detEmitFnHelperRet(sb *strings.Builder, h *detHelper, outs []plan.FnParam, returnType string, inClosure bool) {
 	for _, pre := range h.pre {
 		sb.WriteString(pre + "\n")
 	}
@@ -2218,7 +2293,7 @@ func detEmitFnHelper(sb *strings.Builder, h *detHelper, outs []plan.FnParam, voi
 	sb.WriteString(h.cap + " := " + call + "\n")
 	sb.WriteString("if " + h.cap + " == -1 {\n")
 	sb.WriteString(detZeroOuts(outs, "\t"))
-	sb.WriteString(detFnErrReturn(voidRet, inClosure, "\t") + "\n}")
+	sb.WriteString(detFnErrReturnRet(returnType, inClosure, "\t") + "\n}")
 }
 
 // detZeroOuts renders the out-param zeroing block (nil-guarded).
@@ -2236,20 +2311,36 @@ func detZeroOuts(outs []plan.FnParam, indent string) string {
 // detFnErrReturn renders the failure return for the int-status contract:
 // -1 (bare return for void), or the closure's err inside tx.
 func detFnErrReturn(voidRet, inClosure bool, indent string) string {
+	ret := ""
+	if !voidRet {
+		ret = "int"
+	}
+	return detFnErrReturnRet(ret, inClosure, indent)
+}
+
+func detFnErrReturnRet(returnType string, inClosure bool, indent string) string {
 	if inClosure {
 		return indent + "return err"
 	}
-	if voidRet {
+	ret := strings.TrimSpace(returnType)
+	if ret == "" {
 		return indent + "return"
 	}
-	return indent + "return -1"
+	if ret == "int" {
+		return indent + "return -1"
+	}
+	return indent + "return " + detZero(ret)
 }
 
 // detFnTail renders the success tail for the int-status contract: the
 // legacy success value read off the fn source (0 when undecidable).
 func detFnTail(fnSrc string, h *plan.FnHelper) string {
-	if h.Return == "" {
+	ret := strings.TrimSpace(h.Return)
+	if ret == "" {
 		return "return"
+	}
+	if ret != "int" {
+		return "return " + detZero(ret)
 	}
 	return "return " + detFnSuccessRet(fnSrc)
 }
@@ -2306,13 +2397,18 @@ func detFnSuccessRet(fnSrc string) string {
 
 // detFnErrTail renders the post-wrapper failure tail.
 func detFnErrTail(h *plan.FnHelper) string {
-	if h.Return == "" {
+	ret := strings.TrimSpace(h.Return)
+	if ret == "" {
 		return "\treturn"
 	}
-	if outs := detZeroOuts(outParams(h.Params), "\t"); outs != "" {
-		return outs + "\treturn -1"
+	fail := "return -1"
+	if ret != "int" {
+		fail = "return " + detZero(ret)
 	}
-	return "\treturn -1"
+	if outs := detZeroOuts(outParams(h.Params), "\t"); outs != "" {
+		return outs + "\t" + fail
+	}
+	return "\t" + fail
 }
 
 // detClosureLineFn maps one fn-helper body line into the tx-closure form

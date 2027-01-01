@@ -47,11 +47,39 @@ func bodyCompileErrs(ctx context.Context, opts Options, svc *gen.Service, method
 	if err != nil || res.Degraded || res.OK {
 		return nil
 	}
+	pending := map[string]bool{}
+	if opts.Plan != nil {
+		for _, h := range opts.Plan.FnHelpers {
+			if h.GoName != "" {
+				pending[h.GoName] = true
+			}
+		}
+		for _, u := range opts.Plan.Units {
+			if u.Kind == plan.KindTPCall && u.Name != "" {
+				pending[u.Name] = true
+			}
+		}
+	}
 	var notes []string
 	for _, e := range res.Errors {
+		msg := strings.TrimSpace(e)
+		// A candidate may call planned helper methods / tpcall seams that are
+		// emitted later in the same run; those are not candidate defects.
+		skip := false
+		for name := range pending {
+			if strings.Contains(msg, "undefined: "+name) ||
+				strings.Contains(msg, "has no field or method "+name) ||
+				strings.Contains(msg, "."+name+" undefined") {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
 		// Keep notes bounded and stable; go build errors already name the
 		// candidate file and line.
-		notes = append(notes, "compile: "+strings.TrimSpace(e))
+		notes = append(notes, "compile: "+msg)
 		if len(notes) >= 8 {
 			break
 		}
@@ -85,6 +113,8 @@ func candidateFileSource(svc *gen.Service, methodSource string) (string, error) 
 		"context": "context",
 		"errors":  "errors",
 		"fmt":     "fmt",
+		"strings": "strings",
+		"strconv": "strconv",
 		"sql":     "database/sql",
 		"sqlx":    "github.com/jmoiron/sqlx",
 		"zap":     "go.uber.org/zap",

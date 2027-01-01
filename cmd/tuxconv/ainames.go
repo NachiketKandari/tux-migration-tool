@@ -59,6 +59,7 @@ const globalDBMethodSuggestionKey = "__dbmethods__"
 type nameOptions struct {
 	rowPins bool
 	mapping *plan.Mapping
+	llm     *llmRunConfig
 }
 
 const aiNameSystem = `You name API endpoints and database store methods when converting legacy Tuxedo Pro*C services to idiomatic Go.
@@ -906,7 +907,7 @@ func runNameBatches(ctx context.Context, log *slog.Logger, client llm.Client, b 
 		if spec.requireEndpoint {
 			parseFn = parseNameJSON
 		}
-		content, _, _, err := llm.RunSeam(ctx, llm.SeamInput{
+		seamIn := llm.SeamInput{
 			Unit: f.Entry, Kind: "discover", Name: callName,
 			Audit: rec, Client: client, Budget: b,
 			MaxRetries:  1,
@@ -920,7 +921,9 @@ func runNameBatches(ctx context.Context, log *slog.Logger, client llm.Client, b 
 				}
 				return nil
 			},
-		})
+		}
+		applyNamingLLM(spec.opts.llm, &seamIn)
+		content, _, _, err := llm.RunSeam(ctx, seamIn)
 		if err != nil {
 			return aiSuggestion{}, fmt.Errorf("naming batch %d/%d (%s): %w", bi+1, len(batches), callName, err)
 		}

@@ -81,7 +81,7 @@ type stubEvidence struct {
 func synthesizeStubs(ctx context.Context, opts Options, res *Result) (map[string]string, map[string]string) {
 	bodies := map[string]string{}
 	marks := map[string]string{}
-	if len(opts.Plan.Stubs) == 0 || opts.SkipLLM || opts.Client == nil {
+	if len(opts.Plan.Stubs) == 0 || opts.SkipLLM || (opts.Client == nil && (opts.LLM == nil || opts.LLM.Replay == nil)) {
 		return bodies, marks
 	}
 	hostIdx := hostTypeIndex(opts.Main)
@@ -93,7 +93,7 @@ func synthesizeStubs(ctx context.Context, opts Options, res *Result) (map[string
 			continue
 		}
 		prompt := buildStubPrompt(ev)
-		accepted, calls, notes, err := llm.RunSeam(ctx, llm.SeamInput{
+		seamIn := llm.SeamInput{
 			Unit: "fnstub", Kind: "fn_stub_synth", Name: ev.goName,
 			Template: "fn_stub_file", LLM: true, Repair: opts.RetryRepair,
 			Audit: opts.Audit, Client: opts.Client, Budget: opts.Budget, MaxRetries: 0,
@@ -109,7 +109,9 @@ func synthesizeStubs(ctx context.Context, opts Options, res *Result) (map[string
 			Gate: func(body string) []string {
 				return stubSynthGateTyped(body, ev)
 			},
-		})
+		}
+		applySeamLLM(opts.LLM, "stub", &seamIn)
+		accepted, calls, notes, err := llm.RunSeam(ctx, seamIn)
 		res.LLMCalls += calls
 		switch {
 		case err == nil && isDeclined(accepted):

@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"fmt"
 
 	"tux-migration-tool/internal/audit"
 	"tux-migration-tool/internal/budget"
 	"tux-migration-tool/internal/config"
+	"tux-migration-tool/internal/convert"
+	"tux-migration-tool/internal/llm"
 	"tux-migration-tool/internal/telemetry"
 	"tux-migration-tool/internal/templates"
 )
@@ -21,6 +24,87 @@ type runWiring struct {
 	budget budget.Budget
 	audit  *audit.Recorder // nil when the archive folder is unavailable
 	db     dbHandle
+	llm    *llmRunConfig
+}
+
+// llmRunConfig is the resolved run-wide LLM wiring: per-seam request options
+// (temperature pointer incl. 0, reasoning/provider/seed/top_p/extra), run
+// token/cost limits, replay store, per-attempt timeout, continuation limit,
+// and bounded worker count. Built once per command from the config.
+type llmRunConfig struct {
+	settings  *convert.LLMRunSettings
+	resolved  map[string]config.ResolvedOptions
+	limits    *llm.RunLimits
+	replay    *llm.ReplayStore
+	allowMiss bool
+}
+
+func loadLLMRunConfig(cfg *config.Config) (*llmRunConfig, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	m, err := cfg.Route("")
+	if err != nil {
+		return nil, err
+	}
+	seams := map[string]config.ResolvedOptions{}
+	for _, seam := range []string{"controller", "helper", "stub", "naming"} {
+		seams[seam] = cfg.ResolveOptions(m, seam)
+	}
+	lim := cfg.RunLimits()
+	var replay *llm.ReplayStore
+	if lim.ReplayDir != "" {
+		replay, err = llm.LoadReplayDir(lim.ReplayDir)
+		if err != nil {
+			return nil, fmt.Errorf("llm.replayDir %s: %w", lim.ReplayDir, err)
+		}
+	}
+	limits := llm.NewRunLimits(lim.MaxRunTokens, lim.MaxRunCostUSD)
+	settings := &convert.LLMRunSettings{
+		Seams:             seams,
+		ReasoningFallback: lim.ReasoningFallback,
+		AttemptTimeout:    lim.AttemptTimeout,
+		ContinuationLimit: lim.ContinuationLimit,
+		Replay:            replay,
+		AllowReplayMiss:   !lim.ReplayStrict,
+		RunLimits:         limits,
+		Workers:           cfg.Concurrency.LLMWorkers,
+	}
+	return &llmRunConfig{
+		settings:  settings,
+		resolved:  seams,
+		limits:    limits,
+		replay:    replay,
+		allowMiss: !lim.ReplayStrict,
+	}, nil
+}
+
+// applyNamingLLM copies the resolved naming seam options and run controls
+// into a naming seam input.
+func applyNamingLLM(run *llmRunConfig, in *llm.SeamInput) {
+	if run == nil || in == nil {
+		return
+	}
+	if r, ok := run.resolved["naming"]; ok {
+		if r.Temperature != nil {
+			t := *r.Temperature
+			in.TemperaturePtr = &t
+			in.Temperature = t
+		}
+		in.Reasoning = r.Reasoning
+		in.Provider = r.Provider
+		in.Seed = r.Seed
+		in.TopP = r.TopP
+		in.Extra = r.Extra
+	}
+	if run.settings != nil {
+		in.ReasoningFallback = run.settings.ReasoningFallback
+		in.MaxAttemptDuration = run.settings.AttemptTimeout
+		in.Replay = run.settings.Replay
+		in.AllowReplayMiss = run.settings.AllowReplayMiss
+		in.RunLimits = run.settings.RunLimits
+		// Naming JSON responses are not continuation-safe; keep disabled.
+	}
 }
 
 // dbHandle is the minimal surface runWiring keeps from internal/db —
@@ -50,10 +134,28 @@ func runBudget(r config.Run) budget.Budget {
 // resolves the same way: offline when no DSN is configured, never fatal —
 // conversion runs deterministic without live Oracle.
 func newWiring(ctx context.Context, cfg *config.Config) *runWiring {
+	w, err := newWiringChecked(ctx, cfg)
+	if err != nil {
+		telemetry.Log(ctx).Error("llm run configuration unavailable", "error", err)
+		if w == nil {
+			w = &runWiring{cfg: cfg, budget: runBudget(cfg.Run)}
+		}
+	}
+	return w
+}
+
+// newWiringChecked is newWiring with the fail-loud replay/config error
+// propagated to LLM-bound commands.
+func newWiringChecked(ctx context.Context, cfg *config.Config) (*runWiring, error) {
 	log := telemetry.Log(ctx)
+	llmCfg, lerr := loadLLMRunConfig(cfg)
+	if lerr != nil {
+		return nil, lerr
+	}
 	w := &runWiring{
 		cfg:    cfg,
 		budget: runBudget(cfg.Run),
+		llm:    llmCfg,
 	}
 	if h, err := resolveDBHandle(ctx, cfg); err != nil {
 		log.Warn("database handle unavailable — continuing offline", "error", err)
@@ -69,10 +171,10 @@ func newWiring(ctx context.Context, cfg *config.Config) *runWiring {
 	rec, err := audit.New(auditDir, telemetry.RunIDFromContext(ctx))
 	if err != nil {
 		log.Warn("audit archive unavailable", "error", err)
-		return w
+		return w, nil
 	}
 	w.audit = rec
-	return w
+	return w, nil
 }
 
 // auditRecorder resolves the run's audit recorder with the standard degrade

@@ -119,6 +119,37 @@ examples/
 # machine-path and tracked-but-ignored guards no longer run from a fresh clone.
 *_test.go
 
+# Regression tests force-tracked for P0/P1 verification (specific files only;
+# the rest of the Go test suite remains local-only).
+!cmd/tuxconv/ainames_test.go
+!cmd/tuxconv/convert_summary_test.go
+!cmd/tuxconv/mappingpatch_test.go
+!cmd/tuxconv/walkreport_test.go
+!internal/audit/audit_test.go
+!internal/budget/replace_test.go
+!internal/config/config_test.go
+!internal/contract/p0_contract_test.go
+!internal/convert/bodygate_contract_test.go
+!internal/convert/det_gate_regression_test.go
+!internal/convert/p0_accounts_test.go
+!internal/convert/p0_det_test.go
+!internal/flow/cursor_variants_test.go
+!internal/gen/det_regression_fixtures_test.go
+!internal/gen/fnstub_contract_test.go
+!internal/gen/p0_deterministic_test.go
+!internal/gen/rowshape_test.go
+!internal/ir/cursor_variants_test.go
+!internal/ir/occurrence_test.go
+!internal/llm/client_test.go
+!internal/llm/seam_test.go
+!internal/plan/fnsig_test.go
+!internal/plan/mapping_test.go
+!internal/sqltext/alias_test.go
+!internal/templates/specs_test.go
+!internal/validate/validate_test.go
+!internal/walkreport/walkreport_p0_test.go
+
+
 # Test fixtures and the sample corpus — Pro*C inputs, pinned IR JSON, expected
 # generator output, the gentest mini-module and its gap report, and the
 # pygentest probe scripts. All stay on disk, so `go test ./...` and the docs'

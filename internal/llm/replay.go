@@ -70,13 +70,16 @@ func LoadReplayDir(dir string) (*ReplayStore, error) {
 		}
 		var e audit.Exchange
 		if jerr := json.Unmarshal(data, &e); jerr != nil {
-			// Non-Exchange JSON artifacts may share the audit directory; skip
-			// files that do not look like an Exchange object.
+			// Non-Exchange JSON artifacts may share the audit directory
+			// (arrays, summaries, ledgers); skip anything that is not an
+			// object carrying a prompt field, but fail on a malformed
+			// Exchange-shaped file.
 			var probe map[string]any
-			if json.Unmarshal(data, &probe) == nil {
-				if _, hasPrompt := probe["prompt"]; !hasPrompt {
-					continue
-				}
+			if perr := json.Unmarshal(data, &probe); perr != nil {
+				continue
+			}
+			if _, hasPrompt := probe["prompt"]; !hasPrompt {
+				continue
 			}
 			return nil, fmt.Errorf("llm: parse replay file %s: %w", path, jerr)
 		}

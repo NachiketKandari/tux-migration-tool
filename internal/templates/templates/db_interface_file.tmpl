@@ -2,7 +2,9 @@ package {{.Package}}
 
 import (
 	"context"
+{{- if .ModelsPkg}}
 	"{{.ModelsPkg}}"
+{{- end}}
 {{- range .ExtraImports}}
 	{{.}}
 {{- end}}

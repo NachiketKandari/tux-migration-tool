@@ -70,7 +70,10 @@ func runAINames(ctx context.Context, args []string) error {
 	if client == nil {
 		return fmt.Errorf("ainames: no LLM client (set run.llm: true in .tuxconv.yaml) — `discover -no-llm` drafts already carry deterministic names")
 	}
-	w := newWiring(ctx, cfg)
+	w, err := newWiringChecked(ctx, cfg)
+	if err != nil {
+		return err
+	}
 
 	mapping, err := plan.LoadMapping(*mappingPath)
 	if err != nil {
@@ -175,7 +178,7 @@ func runAINames(ctx context.Context, args []string) error {
 			usedRoutes[e.Route] = true
 		}
 	}
-	opts := nameOptions{rowPins: *rowPins, mapping: mapping}
+	opts := nameOptions{rowPins: *rowPins, mapping: mapping, llm: w.llm}
 
 	log.Info("ai naming pass started", "mapping", *mappingPath, "endpoints", len(mapping.Endpoints), "to_name", len(need), "force", forceNames, "row_pins", *rowPins)
 	namedEndpoints := 0

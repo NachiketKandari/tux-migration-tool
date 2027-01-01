@@ -118,6 +118,10 @@ func discoverCore(ctx context.Context, target, out string, stdout bool, cfg *con
 
 func discoverCoreWithOptions(ctx context.Context, target, out string, stdout bool, cfg *config.Config, client llm.Client, bd budget.Budget, opts discoverOptions) (int, error) {
 	log := telemetry.Log(ctx)
+	llmRun, lerr := loadLLMRunConfig(cfg)
+	if lerr != nil {
+		return 0, lerr
+	}
 
 	fi, err := os.Stat(target)
 	if err != nil {
@@ -187,7 +191,7 @@ func discoverCoreWithOptions(ctx context.Context, target, out string, stdout boo
 				fmt.Printf("- %s: axis %s — no scenario carries FML traffic (reads or writes); map manually if you know better\n", f.Entry, axis)
 			} else {
 				aiNames := aiNameScenariosWithOptions(ctx, log, client, bd, f, scens, diff, src, rec,
-					nameOptions{rowPins: opts.rowPins, mapping: &plan.Mapping{Service: svc}})
+					nameOptions{rowPins: opts.rowPins, mapping: &plan.Mapping{Service: svc}, llm: llmRun})
 				draft = renderScenarioDraft(f, axis, scens, diff, aiNames, dirMode, tree, axes, svc)
 			}
 			if !stdout {
@@ -223,7 +227,7 @@ func discoverCoreWithOptions(ctx context.Context, target, out string, stdout boo
 			}
 			printReturnCrossCheck(tree, facts, f)
 			aiNames := aiNameEndpointsWithOptions(ctx, log, client, bd, f, tree, candidates, src, rec,
-				nameOptions{rowPins: opts.rowPins, mapping: &plan.Mapping{Service: svc}})
+				nameOptions{rowPins: opts.rowPins, mapping: &plan.Mapping{Service: svc}, llm: llmRun})
 			draft = renderDraft(f, candidates, dirMode, aiNames, svc)
 			printDiscoverSummary(f, tree, candidates)
 		}

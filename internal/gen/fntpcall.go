@@ -3,6 +3,7 @@ package gen
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"tux-migration-tool/internal/ir"
 	"tux-migration-tool/internal/plan"
@@ -81,8 +82,12 @@ func detFnTPCallTODOs(goName string, tps []ir.TPCall) []string {
 // the caller cannot tell which part ran, and partial work reported as success
 // is the failure mode being closed.
 func detFnTPCallTail(h *plan.FnHelper) string {
-	if h.Return == "" {
+	ret := strings.TrimSpace(h.Return)
+	if ret == "" {
 		return "return"
+	}
+	if ret != "int" {
+		return "return " + detZero(ret)
 	}
 	return "return -1"
 }

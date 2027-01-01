@@ -28,7 +28,7 @@ func sortedUnits(p *plan.Plan) []plan.Unit {
 // set is derived per method kind), and every db unit's method body.
 func (s *Service) DBMethodsFile(p *plan.Plan) (string, error) {
 	var bodies []string
-	need := struct{ sql, errors, fmt, time, sqlx bool }{}
+	need := struct{ sql, errors, fmt, time, sqlx, models bool }{}
 	for _, u := range sortedUnits(p) {
 		if u.Kind != plan.KindDBMethod {
 			continue
@@ -48,30 +48,23 @@ func (s *Service) DBMethodsFile(p *plan.Plan) (string, error) {
 				need.time = true
 			}
 		}
-		switch q.Type {
-		case ir.QuerySelectSingle:
-			need.sql, need.errors = true, true
-		case ir.QuerySelectMulti:
-			need.fmt = true
-		case ir.QueryInsert, ir.QueryUpdate:
-			// tx-variant bodies reference tx *sqlx.Tx and sql.ErrNoRows;
-			// plain (non-tx) bodies use only the sql package (G-SCEN6).
-			if u.Tx {
-				need.sqlx, need.sql, need.errors = true, true, true
-			} else {
-				need.sql = true
-			}
-		case ir.QueryDelete:
-			// The delete variant logs and returns — no RowsAffected check;
-			// the tx body needs only the sqlx type, the plain body adds
-			// sql.ErrNoRows (severity F2 import contract).
-			if u.Tx {
-				need.sqlx = true
-			} else {
-				need.sql = true
-			}
-		case ir.QueryMerge:
+		// Derive imports from what the rendered body actually references:
+		// tx reads, RETURNING outputs, merge tx bodies and plain DML each
+		// need a different subset (unused imports fail the compile gate).
+		if strings.Contains(body, "sql.") {
 			need.sql = true
+		}
+		if strings.Contains(body, "sqlx.") {
+			need.sqlx = true
+		}
+		if strings.Contains(body, "errors.") {
+			need.errors = true
+		}
+		if strings.Contains(body, "fmt.") {
+			need.fmt = true
+		}
+		if strings.Contains(body, "models.") {
+			need.models = true
 		}
 		if hasTimeParam(methodParams(s, q)) {
 			need.time = true
@@ -94,7 +87,9 @@ func (s *Service) DBMethodsFile(p *plan.Plan) (string, error) {
 		writeImport("github.com/jmoiron/sqlx")
 	}
 	writeImport(s.Module + "/pkg/logger")
-	writeImport(s.ModelsPkg)
+	if need.models {
+		writeImport(s.ModelsPkg)
+	}
 	if need.time {
 		writeImport("time")
 	}
@@ -137,8 +132,9 @@ func (s *Service) DBInterface(p *plan.Plan) (string, error) {
 		CtorName:  "New" + s.If + "Store",
 		WithGorm:  s.WithGorm,
 		ReadDBs:   s.Mapping.ReadDBs,
-		ModelsPkg: s.ModelsPkg,
 	}
+	usesModels := false
+	usesTime := false
 	for _, u := range sortedUnits(p) {
 		if u.Kind != plan.KindDBMethod {
 			continue
@@ -147,7 +143,19 @@ func (s *Service) DBInterface(p *plan.Plan) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if strings.Contains(sig, "models.") {
+			usesModels = true
+		}
+		if strings.Contains(sig, "time.") {
+			usesTime = true
+		}
 		data.Methods = append(data.Methods, sig)
+	}
+	if usesModels {
+		data.ModelsPkg = s.ModelsPkg
+	}
+	if usesTime {
+		data.ExtraImports = append(data.ExtraImports, `"time"`)
 	}
 	if len(data.Methods) == 0 {
 		return "", fmt.Errorf("gen: plan has no db units")
@@ -181,7 +189,14 @@ func (s *Service) AccumulateDBInterface(path, signature string) error {
 	if _, err := goast.AccumulateInterface(path, "db", s.If+"Store", "GetDB() *sqlx.DB"); err != nil {
 		return err
 	}
-	return goast.AddImports(path, "github.com/jmoiron/sqlx")
+	imports := []string{"github.com/jmoiron/sqlx"}
+	if strings.Contains(signature, "models.") {
+		imports = append(imports, s.ModelsPkg)
+	}
+	if strings.Contains(signature, "time.") {
+		imports = append(imports, "time")
+	}
+	return goast.AddImports(path, imports...)
 }
 
 func (s *Service) DBInterfaceSkeleton() (string, error) {
@@ -192,7 +207,6 @@ func (s *Service) DBInterfaceSkeleton() (string, error) {
 		CtorName:  "New" + s.If + "Store",
 		WithGorm:  s.WithGorm,
 		ReadDBs:   s.Mapping.ReadDBs,
-		ModelsPkg: s.ModelsPkg,
 	})
 }
 

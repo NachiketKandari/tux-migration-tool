@@ -42,12 +42,34 @@ models:                       # OpenAI-compatible profiles (provider must be
     apiBase: https://ai.iseccorp.in/api  # OpenAI-compatible base; client POSTs /chat/completions
     apiKeyEnv: VLLM_API_KEY   # env var wins; unresolved key degrades to -no-llm
     requestOptions:
-      temperature: 0.1        # absent → run.temperature
+      temperature: 0.1        # absent → run.temperature; explicit 0 is distinct
       maxTokens: 32768        # align with run.modelMaxOutputTokens. In static mode keep it
                               # <= run.maxOutputTokens (output checks use run.*)
       stream: false           # non-streaming Chat sends stream:false; true is supported for SSE
       timeout: 300s           # long prompts + long bodies (stock: 120s)
-      retries: 3              # transport/5xx retries with backoff
+      retries: 3              # transport/5xx retries with backoff (honors Retry-After)
+      # Optional provider-neutral request controls (omitted = endpoint defaults):
+      # reasoning:            # passed as "reasoning" on OpenAI-compatible APIs
+      #   enabled: true       # bool; explicit false disables hidden reasoning
+      #   effort: low         # low | medium | high | xhigh
+      #   maxTokens: 1024     # optional reasoning budget
+      #   exclude: false      # omit reasoning text from the response if supported
+      # provider:             # OpenRouter-compatible routing controls
+      #   order: [provider-a]
+      #   allowFallbacks: true
+      #   requireParameters: false
+      #   quantizations: [fp8]
+      # seed: 7               # optional deterministic seed when supported
+      # topP: 0.9
+      # extra:                # small allowlisted provider extras only (never secrets)
+      #   safe_flag: true
+      # seams:                # per-purpose overrides (naming|discover|controller|helper|stub|test)
+      #   naming:
+      #     temperature: 0
+      #     reasoning: {enabled: false}
+      #   controller:
+      #     temperature: 0.1
+      #     reasoning: {enabled: true, effort: low}
   - name: local-dev-openrouter # local development profile, same schema
     provider: openai-compatible
     model: <openrouter-model-id>   # e.g. qwen/qwen3-30b-a3b
@@ -66,13 +88,26 @@ elision:
   mode: safe                  # RESERVED — "safe" | "off" validated; behavior is fixed
 
 concurrency:
-  workers: 1                  # opt-in parallel fan-out; correctness never depends on it
+  workers: 1                  # opt-in parallel DB-unit fan-out; correctness never depends on it
+  llmWorkers: 1               # bounded LLM worker pool (1 = sequential; 2-4 for throughput)
 
-validate:                     # gofmt → go build → go vet → go test loop (G6)
-  maxRetries: 3               # bounded retries with trimmed errors fed back
-  compile: auto               # Tier-B compile/run checks: auto (follows paths.mainGo),
-                              # always (require the target), never (skip Tier B)
-  run: false                  # smoke `go run .` after a green Tier B
+llm:                          # run-wide LLM budgets/observability/reproducibility controls
+  maxRunTokens: 0             # 0 = unlimited; aggregate prompt+completion cap across the run
+  maxRunCostUSD: 0            # 0 = unlimited; aggregate provider-reported cost cap
+  attemptTimeout: 120s        # per-attempt deadline (0 = none / endpoint timeout only)
+  replayDir: ""               # recorded audit dir: replay exchanges keyed by prompt+options hash
+  replayStrict: true          # true = cache miss is a loud error; false = fall back to live client
+  continuationLimit: 0        # 0 = disabled; >0 allows bounded continuation on length-truncated output
+  # reasoningFallback:        # optional lower/disabled reasoning used after empty reasoning-only retry
+  #   enabled: false
+
+validate:                     # gofmt → generated-tree compile/vet → target-module build/vet/test (G6)
+  maxRetries: 3               # bounded retries with trimmed errors fed back (incl. compile notes)
+  compile: auto               # auto = generated-tree offline compile gate in a temp module with
+                              #        local stubs (works without paths.mainGo), or target Tier B
+                              #        when paths.mainGo resolves; always = require toolchain;
+                              #        never = skip compile gate
+  run: false                  # smoke `go run .` after a green target-module Tier B
 
 db:
   withGorm: false             # false (default): plain sqlx-only store — NewXStore(db *sqlx.DB).
@@ -123,6 +158,10 @@ convert:                     # defaults for convert so repeat runs need no CLI a
                              # prompt; true = its payload rides back as an assistant turn
                              # and the model patches it. Compare runs with
                              # `tuxconv retrystats conversion_logs/audit/<A> <B>`
+  allowIncomplete: false     # false = fail-closed: failed units, missing planned methods,
+                             # or a failed generated compile gate exit non-zero; true is
+                             # the explicit opt-out (also -allow-incomplete on convertgo).
+                             # Summary/ledger still record every gap either way.
 
 batchpy:                     # batch→Python conventions (PRD-2026-09-08 BP-7)
   input: ""                  # Pro*C (.pc/.pcf/.spz/.spc) file or directory converted when the CLI passes no

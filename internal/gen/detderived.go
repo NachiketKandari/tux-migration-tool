@@ -264,6 +264,7 @@ func (d *detDerivedCtx) resolveOperatorExpr(raw string, line, depth int, visited
 	varTypes := []string{}
 	isBool := false
 	hasOp := false
+	hasArith := false
 	i := 0
 	for i < len(raw) {
 		c := raw[i]
@@ -358,6 +359,8 @@ func (d *detDerivedCtx) resolveOperatorExpr(raw string, line, depth int, visited
 				hasOp = true
 				if c == '!' {
 					isBool = true
+				} else {
+					hasArith = true
 				}
 				sb.WriteString(" " + string(c) + " ")
 				i++
@@ -372,6 +375,13 @@ func (d *detDerivedCtx) resolveOperatorExpr(raw string, line, depth int, visited
 	}
 	if !hasOp && len(varTypes) == 0 {
 		return "", "", false
+	}
+	if hasArith {
+		for _, vt := range varTypes {
+			if strings.TrimSpace(vt) == "string" || strings.HasPrefix(strings.TrimSpace(vt), "[]") || strings.TrimSpace(vt) == "bool" {
+				return "", "", false
+			}
+		}
 	}
 	expr := strings.Join(strings.Fields(sb.String()), " ")
 	// Normalize interior spaces around parentheses introduced by token join.

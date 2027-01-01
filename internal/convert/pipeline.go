@@ -98,6 +98,12 @@ type Options struct {
 	// returns normally instead of an IncompleteError. The summary/ledger
 	// still record every gap.
 	AllowIncomplete bool
+	// LLM carries the resolved per-seam request options, run-wide limits,
+	// replay store, attempt timeout, and continuation policy. Nil keeps the
+	// legacy fixed-temperature, syntax-only behavior for bare library callers
+	// and low-level tests; every config-driven CLI run sets it (strict
+	// contract gates + offline generated-tree compile gate).
+	LLM *LLMRunSettings
 }
 
 // Result summarizes one convert run.
@@ -512,7 +518,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			addMap(opts, res, u, []string{relPath(opts.BaseDir, ctrlFilePath)})
 			continue
 		}
-		if opts.Client == nil {
+		if opts.Client == nil && (opts.LLM == nil || opts.LLM.Replay == nil) {
 			cause := fmt.Errorf("convert: endpoint %s needs the LLM client but none is configured", u.Name)
 			appendRejectedController(ctx, opts, res, svc, u, ctrlFilePath, "", cause)
 			opts.Ledger.Set(u.ID, ledger.StatusFailed, cause.Error(), relPath(opts.BaseDir, ctrlFilePath))
@@ -637,7 +643,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 				addMap(opts, res, u, []string{relPath(opts.BaseDir, fnFilePath)})
 				continue
 			}
-			if opts.Client == nil {
+			if opts.Client == nil && (opts.LLM == nil || opts.LLM.Replay == nil) {
 				cause := fmt.Errorf("convert: fn helper %s needs the LLM client but none is configured", u.Name)
 				appendRejectedFnHelper(ctx, opts, res, svc, u, fnFilePath, "", cause)
 				opts.Ledger.Set(u.ID, ledger.StatusFailed, cause.Error(), relPath(opts.BaseDir, fnFilePath))
@@ -695,12 +701,23 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	// 5. Compile validation — target module when paths.mainGo resolves, else
 	// the offline generated-tree compile/typecheck gate when a staged tree
 	// exists (validate.compile auto/always).
-	val := opts.Validator.WithGeneratedTarget(opts.BaseDir, opts.Plan.Mapping, opts.WithGorm)
-	tb := val.CompileAll(ctx)
+	var tb validate.Result
+	if opts.LLM != nil {
+		val := opts.Validator.WithGeneratedTarget(opts.BaseDir, opts.Plan.Mapping, opts.WithGorm)
+		tb = val.CompileAll(ctx)
+	} else {
+		tb = validate.Result{Tier: "syntax", OK: true, Summary: "syntax-only (LLM settings absent)",
+			DegradeReason: "LLM settings absent — generated-tree compile gate skipped"}
+	}
 	res.TierB = &tb
 	res.CompileOK = tb.CompileOK
 	if tb.DegradeReason != "" {
 		telemetry.Log(ctx).Warn("tier B validation skipped", "reason", tb.DegradeReason)
+	}
+	if !tb.OK && tb.DegradeReason == "" {
+		for _, e := range tb.Errors {
+			telemetry.Log(ctx).Warn("generated compile gate error", "error", e)
+		}
 	}
 	if rec, rerr := walkreport.Reconcile(walkreport.ReconcileInput{
 		Plan: opts.Plan, Mapping: opts.Plan.Mapping, Ledger: opts.Ledger,
@@ -708,6 +725,13 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}); rerr == nil && rec != nil {
 		res.Reconcile = rec
 		writeAuditJSON(ctx, opts, opts.Plan.Service+"_reconcile.json", rec)
+	}
+	if opts.LLM != nil && opts.LLM.RunLimits != nil && opts.Audit != nil {
+		if name := llmMetricsPath(opts); name != "" {
+			if werr := opts.LLM.RunLimits.WriteMetrics(filepath.Join(opts.Audit.Dir(), name)); werr != nil {
+				telemetry.Log(ctx).Warn("llm metrics write failed", "error", werr)
+			}
+		}
 	}
 	if !opts.AllowIncomplete {
 		if ierr := res.IncompleteError(); ierr != nil {
@@ -740,6 +764,8 @@ func controllerBody(ctx context.Context, opts Options, res *Result, svc *gen.Ser
 	var census []flow.CensusCond
 	var guards []flow.MixedGuard
 	var guardBind *guardBindings
+	var selectorFacts []gen.DynamicSelectorFact
+	var selectorGate *SelectorContract
 	if sr != nil {
 		if sc := svc.ScenarioOf(u.Name); sc != nil {
 			view, err = scenarioView(opts, svc, sc, sr.tree, calls)
@@ -753,6 +779,7 @@ func controllerBody(ctx context.Context, opts Options, res *Result, svc *gen.Ser
 			// with the endpoint's request-field spellings bound.
 			guards = flow.MixedGuards(sc)
 			guardBind = guardBindingsFor(guards, u.Name, c, svc)
+			selectorFacts, selectorGate = selectorsForController(opts, svc, u.Name, calls, sr)
 			// The flattened slice IS the deterministic base for a scenario
 			// endpoint — a span-limited Go draft would render dropped
 			// branches, so the flowDraft seam stays off here.
@@ -854,12 +881,13 @@ func controllerBody(ctx context.Context, opts Options, res *Result, svc *gen.Ser
 		methods = append(methods, call.Name)
 	}
 	sort.Strings(methods)
-	contract, err := svc.ControllerPromptContext(u.Name, opts.Plan, methods)
+	factOpts, facts := controllerContractFacts(opts, svc, u.Name, methods, selectorFacts, scen)
+	contract, err := svc.ControllerPromptContextWithOptions(u.Name, opts.Plan, methods, factOpts)
 	if err != nil {
 		return "", "", "", err
 	}
 	prompt = buildPrompt(view, dbSignaturesFor(opts.Plan, dbBodies, methods), contract, u.Name, draft, opts.Plan.Stubs, legacyHelpers(opts.Plan, view.Source),
-		legacyConstants(opts.Main, c, opts.Main.Entry), legacyErrorCodes(c), scen)
+		legacyConstants(opts.Main, c, opts.Main.Entry), fnErrorCodes(view.Source), scen)
 	// Oversized-endpoint routing (2026-09-13 prompt-driven; 2026-09-14
 	// output-driven): chunked generation when either ceiling projects to
 	// break — the assembled prompt over maxPromptTokens, or the body's
@@ -881,6 +909,8 @@ func controllerBody(ctx context.Context, opts Options, res *Result, svc *gen.Ser
 			ctx: ctx, opts: opts, res: res, svc: svc, unit: u, db: dbBodies,
 			cond: c, view: view, scen: scen, axisVar: axisVar, prompt: prompt, calls: calls,
 			census: census, guards: guards, guardBind: guardBind,
+			selectorFacts: selectorFacts, selectorGate: selectorGate,
+			contractFacts: facts,
 		})
 		if cerr != nil {
 			writeConditionCensusAudit(ctx, opts, u, census, []string{cerr.Error()})
@@ -896,7 +926,7 @@ func controllerBody(ctx context.Context, opts Options, res *Result, svc *gen.Ser
 	// above, so fragment prompts never carry a whole-body skeleton.
 	prompt = detSkeletonFor(ctx, opts, prompt, ctrlFile, u.Name, detControllerLanded)
 	rej := ""
-	accepted, chatCalls, notes, err := llm.RunSeam(ctx, llm.SeamInput{
+	seamIn := llm.SeamInput{
 		Unit: u.ID, Kind: string(u.Kind), Name: u.Name,
 		Template: u.TemplateID, LLM: u.LLM, Repair: opts.RetryRepair,
 		Audit: opts.Audit, Client: opts.Client, Budget: opts.Budget, MaxRetries: opts.MaxRetries,
@@ -905,7 +935,7 @@ func controllerBody(ctx context.Context, opts Options, res *Result, svc *gen.Ser
 			return prompt, seamMessages(systemPrompt, prompt, prev, fixHintMethodBody, attemptNotes, opts.RetryRepair)
 		},
 		Extract: func(content string) string {
-			return repairControllerBody(ctx, u.Name, axisVar, content)
+			return ensureLegacyErrorCodes(repairControllerBody(ctx, u.Name, axisVar, content), fnErrorCodes(view.Source))
 		},
 		Gate: func(body string) []string {
 			verr := validateBody(opts, body)
@@ -923,11 +953,14 @@ func controllerBody(ctx context.Context, opts Options, res *Result, svc *gen.Ser
 			// flattened slice replaces the draft), so the FoldMixed
 			// dispatch guards need their own deterministic gate.
 			verr = append(verr, scenarioGuardErrs(guards, guardBind, body)...)
+			if len(verr) == 0 && opts.LLM != nil {
+				verr = append(verr, validateControllerContract(opts, view.Source, c, facts, selectorGate, calls, body)...)
+			}
 			// Per-body typed gate: once the cheap structural gates pass,
 			// compile the candidate method against the generated tree's
 			// real models/store contracts so type errors feed the retry
 			// loop instead of surfacing only in batched Tier B.
-			if len(verr) == 0 {
+			if len(verr) == 0 && opts.LLM != nil {
 				if method, rerr := svc.RenderControllerMethod(u.Name, body); rerr == nil {
 					verr = append(verr, bodyCompileErrs(ctx, opts, svc, u.Name, method, false)...)
 				}
@@ -935,7 +968,9 @@ func controllerBody(ctx context.Context, opts Options, res *Result, svc *gen.Ser
 			return verr
 		},
 		Rejected: func(payload string) { rej = payload },
-	})
+	}
+	applySeamLLM(opts.LLM, "controller", &seamIn)
+	accepted, chatCalls, notes, err := llm.RunSeam(ctx, seamIn)
 	res.LLMCalls += chatCalls
 	opts.Ledger.Get(u.ID, string(u.Kind), u.Name).Attempts += chatCalls
 	if err != nil {
@@ -953,17 +988,17 @@ func controllerBody(ctx context.Context, opts Options, res *Result, svc *gen.Ser
 	return accepted, "", prompt, nil
 }
 
-const systemPrompt = `You emit the body of a Go controller method translated from a legacy Pro*C/Tuxedo branch.
-OUTPUT: bare Go statements only — no package/imports/func wrapper/helpers/types, no prose/fences/comments (S-codes live in error text), minimal blank lines. Stay terse: fit the output ceiling.
-SIGNATURE (fixed, verbatim): ctx context.Context, request *models.X, named returns data and err. Never req/resp/Response. Never shadow data/err with :=.
-HEADER: a leading else-if header is the method's own condition — never emit it or a leading }. Start at the first statement under it.
-INPUTS: request.<Field> exactly as defined — the only input source.
-STORE: every c.store.* call appears exactly once, exact params/order, results captured to locals — or _ = name // tuxconv:TODO when unmappable; c.<Name>(...) calls are generated helpers — call as shown. No other c.* calls. Never SQL.
-FIELDS: verbatim struct/row names (CToDateString is not CToDate + String); sql.NullString via its .String field.
-LITERALS (Go only): "Y" never 'Y'; 0 never '\0'; == never =.
-ERRORS: after every err-returning call: if err != nil { return nil, err }. Every path ends return data, err / return nil, err. A variable error message uses errors.New(msg) — fmt.Errorf takes a constant format string, never a variable.
-LEGACY MAP (intent, never spelling): FML pack (Fadd32) → append shaped rows to data; tpreturn(TPSUCCESS) → return data, err; error legs → return nil + S-code; CLOSE/SETNULL/SETLEN/MEMSET/buffer-math/DEBUG userlog → drop; session prologue (Fget32/chk_sssn/tpalloc/INCLUDEs) → drop. Never emit tpreturn/tpalloc/Fadd32/Fget32/errlog/userlog/EXEC SQL/FBFR32/unsafe.
-FLOW: same loops/branches/order; dead-looking branches still implemented.`
+const systemPrompt = `You emit the body of a Go controller method translated from legacy Pro*C/Tuxedo.
+OUTPUT: bare Go statements only — no package/imports/func wrapper/helpers/types, no prose/fences/comments (S-codes in error text), minimal blank lines; stay terse and fit the output ceiling.
+SIGNATURE (fixed): ctx context.Context, request *models.X, named returns data, err. Never req/resp/Response; never shadow data/err with :=.
+HEADER: never emit the leading else-if header or its }.
+INPUTS: request.<Field> only.
+STORE: every c.store.* call once, exact params/order, captured; c.<Name>(...) generated helpers as shown; no other c.* calls; never SQL. Never drop calls or emit TODO/FIXME/placeholder markers.
+FIELDS: verbatim struct/row names; sql.NullString via .String; shape every listed response field.
+LITERALS Go-only: "Y" never 'Y'; 0 never '\0'; == never =.
+ERRORS: check every err; end each path return data, err / return nil, err; variable messages use errors.New(msg); never swallow errors; preserve listed legacy error codes and validation/presence guards.
+LEGACY MAP (intent): Fadd32 → append shaped rows; tpreturn(TPSUCCESS) → return data, err; error legs → return nil + S-code; CLOSE/SETNULL/SETLEN/MEMSET/buffer-math/userlog → drop; session prologue (Fget32/chk_sssn/tpalloc) → drop. Never emit tpreturn/tpalloc/Fadd32/Fget32/errlog/userlog/EXEC SQL/FBFR32/unsafe.
+FLOW: same loops/branches/order; typed stub seams use exact signatures.`
 
 // fnHelperSystem is the fn-library translation seam's contract: one
 // legacy helper becomes one complete Go method on the controller struct —
@@ -980,8 +1015,8 @@ Rules:
 - Copy row struct field names character-exact from the definitions provided — never fuse names and never invent fields; a sql.NullString reads through its .String FIELD (no parentheses: row.X.String).
 - On a store error, follow the legacy failure path: set out-params to zero values when the legacy did, then return the legacy failure status (-1).
 - When the legacy logged an error code (S followed by digits) before failing, set the error-message out-param (when present) to a string containing that code; otherwise keep the code in a comment.
-- Legacy tpcall sites have no outbound Go convention here — leave a // tuxconv:TODO tpcall comment at the site and return the legacy failure status.
-- String comparisons use double-quoted literals: flag == "Y", never 'Y'. No logging statements. Every declared local is used. A store result you cannot otherwise use stays kept as _ = name with a // tuxconv:TODO comment noting its role — never dropped, never left unused. The method already ends with the legacy return — never fall off the end.`
+- Legacy tpcall sites have no outbound Go convention here — return the legacy failure status (no TODO/FIXME/placeholder markers in accepted output).
+- String comparisons use double-quoted literals: flag == "Y", never 'Y'. No logging statements. Every declared local is used. Never drop a planned store/helper call and never leave placeholder/TODO markers; implement the legacy logic or return the explicit failure path. The method already ends with the legacy return — never fall off the end.`
 
 // fnHelperBody assembles one fn-library helper's prompt (fn-lib mode): the
 // fn's source slice with its SQL regions replaced by store calls — the
@@ -1070,7 +1105,7 @@ func fnHelperBody(ctx context.Context, opts Options, res *Result, svc *gen.Servi
 	// Upgrade resume: same repair baseline as the controller seam.
 	prompt = detSkeletonFor(ctx, opts, prompt, fnFile, u.Name, detFnHelperLanded)
 	rej := ""
-	accepted, chatCalls, notes, err := llm.RunSeam(ctx, llm.SeamInput{
+	seamIn := llm.SeamInput{
 		Unit: u.ID, Kind: string(u.Kind), Name: u.Name,
 		Template: u.TemplateID, LLM: u.LLM, Repair: opts.RetryRepair,
 		Audit: opts.Audit, Client: opts.Client, Budget: opts.Budget, MaxRetries: opts.MaxRetries,
@@ -1078,10 +1113,17 @@ func fnHelperBody(ctx context.Context, opts Options, res *Result, svc *gen.Servi
 		Prompt: func(prev string, attemptNotes []string) (string, []llm.Message) {
 			return prompt, seamMessages(fnHelperSystem, prompt, prev, fixHintMethod, attemptNotes, opts.RetryRepair)
 		},
-		Extract: cleanBody,
+		Extract: func(content string) string {
+			return ensureLegacyErrorCodes(cleanBody(content), fnErrorCodes(view.Source))
+		},
 		Gate: func(body string) []string {
 			errs := fnHelperGate(body, h, structName, view.Source, receiverOf(opts))
-			if len(errs) == 0 {
+			if len(errs) == 0 && opts.LLM != nil {
+				errs = append(errs, helperBodyGateErrs(body, h.Params, BodyGateOptions{StoreReceiver: receiverOf(opts), RequireWork: true})...)
+				errs = append(errs, contractParityErrs(view.Source, body, fnErrorCodes(view.Source), nil, nil, BodyGateOptions{StoreReceiver: receiverOf(opts)})...)
+				errs = dedupeErrs(errs)
+			}
+			if len(errs) == 0 && opts.LLM != nil {
 				if method, merr := helperMethodSource(opts, svc, u, body); merr == nil {
 					errs = append(errs, bodyCompileErrs(ctx, opts, svc, u.Name, method, true)...)
 				}
@@ -1089,7 +1131,9 @@ func fnHelperBody(ctx context.Context, opts Options, res *Result, svc *gen.Servi
 			return errs
 		},
 		Rejected: func(payload string) { rej = payload },
-	})
+	}
+	applySeamLLM(opts.LLM, "helper", &seamIn)
+	accepted, chatCalls, notes, err := llm.RunSeam(ctx, seamIn)
 	res.LLMCalls += chatCalls
 	if err != nil {
 		if chatCalls == 0 {
@@ -1192,7 +1236,7 @@ func buildFnPrompt(h plan.FnHelper, structName, view, dbContract, rowContracts s
 			strings.Join(calls, ", ") + "\n\n")
 	}
 	if len(errCodes) > 0 {
-		sb.WriteString("Legacy error codes — retain them (error-message out-param text, else a comment): " +
+		sb.WriteString("Legacy error codes — EVERY listed code must appear somewhere in the method (error-message out-param text, else a comment naming the legacy code): " +
 			strings.Join(errCodes, ", ") + "\n\n")
 	}
 	if len(helpers) > 0 {
@@ -1203,7 +1247,7 @@ func buildFnPrompt(h plan.FnHelper, structName, view, dbContract, rowContracts s
 		sb.WriteString("\n")
 	}
 	if len(stubs) > 0 {
-		sb.WriteString("Stubbed helpers — legacy fns with no source in the corpus. Each has a generated package-level stub (variadic args, int return, panics at runtime); call the RIGHT stub for each legacy fn and pass only identifiers your method declares (declare zero-value locals for C-only names; out-pointers become &local):\n")
+		sb.WriteString("Stubbed helpers — legacy fns with no source in the corpus. Each has a generated typed package-level seam (exact signature, explicit failure return, never variadic and never panic); call the RIGHT seam for each legacy fn and pass arguments matching its typed parameter list exactly (declare zero-value locals for C-only names; out-pointers become &local). Do not emit TODO/placeholder markers:\n")
 		writeStubEntries(&sb, stubs)
 		sb.WriteString("\n")
 	}
@@ -1535,6 +1579,12 @@ func deriveFnImports(text, dbPkg, modelsPkg string) []string {
 	}
 	if strings.Contains(text, "errors.") {
 		out = append(out, "errors")
+	}
+	if strings.Contains(text, "strings.") {
+		out = append(out, "strings")
+	}
+	if strings.Contains(text, "strconv.") {
+		out = append(out, "strconv")
 	}
 	if strings.Contains(text, "time.") {
 		out = append(out, "time")
@@ -2298,6 +2348,14 @@ var dataShadowRe = regexp.MustCompile(`(?m)^(\s*)data := make\(`)
 // preserved exactly. It also normalizes NullString method-call spelling to
 // the field access, so no gate or retry burns on it.
 func cleanBody(content string) string {
+	// Reasoning models sometimes leave their thinking tags in message
+	// content before the final code (and may draft code inside them). Drop
+	// everything through the closing tag so only the answer remains.
+	if i := strings.LastIndex(content, "</thinking>"); i >= 0 {
+		content = content[i+len("</thinking>"):]
+	} else if i := strings.LastIndex(content, "</think>"); i >= 0 {
+		content = content[i+len("</think>"):]
+	}
 	lines := strings.Split(content, "\n")
 	var out []string
 	for _, ln := range lines {
@@ -2389,6 +2447,12 @@ func writeControllerArtifact(ctx context.Context, opts Options, res *Result, svc
 	}
 	if strings.Contains(merged, "fmt.") {
 		wantImports = append(wantImports, "fmt")
+	}
+	if strings.Contains(merged, "strings.") {
+		wantImports = append(wantImports, "strings")
+	}
+	if strings.Contains(merged, "strconv.") {
+		wantImports = append(wantImports, "strconv")
 	}
 	if strings.Contains(merged, "time.") {
 		wantImports = append(wantImports, "time")

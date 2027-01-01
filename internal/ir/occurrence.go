@@ -14,11 +14,16 @@ import (
 type Occurrence struct {
 	Field    string `json:"field"`
 	Repeated bool   `json:"repeated,omitempty"`
-	Indexed  bool   `json:"indexed,omitempty"`
-	Foccur   bool   `json:"foccur,omitempty"`
-	CountVar string `json:"count_var,omitempty"`
-	LoopLine int    `json:"loop_line,omitempty"`
-	LoopEnd  int    `json:"loop_end,omitempty"`
+	// GetRepeated / AddRepeated keep request and response repetition apart:
+	// a field read once as a scalar request but appended inside an occurrence
+	// loop is repeated on the response side only (and vice versa).
+	GetRepeated bool   `json:"get_repeated,omitempty"`
+	AddRepeated bool   `json:"add_repeated,omitempty"`
+	Indexed     bool   `json:"indexed,omitempty"`
+	Foccur      bool   `json:"foccur,omitempty"`
+	CountVar    string `json:"count_var,omitempty"`
+	LoopLine    int    `json:"loop_line,omitempty"`
+	LoopEnd     int    `json:"loop_end,omitempty"`
 }
 
 var (
@@ -70,8 +75,15 @@ func InferOccurrences(f *File, source string) map[string]Occurrence {
 			for _, lp := range loops {
 				if i+1 >= lp.start && i+1 <= lp.end && strings.Contains(strings.ToLower(lp.cond), "foccur") {
 					rec.Repeated = true
+					rec.GetRepeated = true
 					rec.LoopLine, rec.LoopEnd = lp.start, lp.end
 				}
+			}
+			if rec.Foccur && !rec.Repeated {
+				// An Foccur count names the field's repeated occurrences even
+				// when the count feeds a helper/loop elsewhere.
+				rec.GetRepeated = true
+				rec.Repeated = true
 			}
 			out[field] = rec
 		}
@@ -85,6 +97,7 @@ func InferOccurrences(f *File, source string) map[string]Occurrence {
 		for _, lp := range loops {
 			if occurrenceLoopBounds(lp.cond, rec.CountVar) {
 				rec.Repeated = true
+				rec.GetRepeated = true
 				rec.LoopLine, rec.LoopEnd = lp.start, lp.end
 				out[field] = rec
 				break
@@ -127,7 +140,7 @@ func InferOccurrences(f *File, source string) map[string]Occurrence {
 		// Composite covers indexed/expression host targets (`c_item[i]`,
 		// `*p`); restrict to line text containing `[` when available so an
 		// unrelated dereference does not invent repetition.
-		indexed := op.Composite && lineHasIndexArg(lines, line, op.Field, op.Target)
+		indexed := lineHasIndexArg(lines, line, op.Field, op.Target) || fgetIndexNonZero(lines, line, op.Field)
 		if indexed {
 			rec.Indexed = true
 		}
@@ -140,20 +153,33 @@ func InferOccurrences(f *File, source string) map[string]Occurrence {
 				}
 			}
 		}
-		if containingIdx >= 0 {
-			containing := &loops[containingIdx]
-			// A loop bounded by a Foccur count, this field's count, or any
-			// loop carrying indexed access marks the field repeated.
-			if indexed || occBound[containingIdx] || loopMentionsFieldOrCount(*containing, op.Field, rec.CountVar) {
-				rec.Repeated = true
-				if rec.LoopLine == 0 {
-					rec.LoopLine, rec.LoopEnd = containing.start, containing.end
-				}
+		repeated := false
+		if op.Kind == FmlGet {
+			// Request-side repetition comes from an explicit occurrence index
+			// (Fget32's index argument or an indexed host) or a Foccur count
+			// for this field. A scalar read elsewhere in an unrelated
+			// occurrence loop stays scalar.
+			repeated = indexed || rec.Foccur
+		} else {
+			// Response-side repetition: an add inside an occurrence-bounded
+			// loop appends per occurrence, while a scalar append outside any
+			// occurrence loop stays scalar.
+			if indexed {
+				repeated = true
+			} else if containingIdx >= 0 && occBound[containingIdx] {
+				repeated = true
 			}
-		} else if indexed {
-			// Indexed host access outside a loop (e.g. `c_arr[i]` where the
-			// loop was folded away) is still repeated evidence.
+		}
+		if repeated {
 			rec.Repeated = true
+			if op.Kind == FmlGet {
+				rec.GetRepeated = true
+			} else {
+				rec.AddRepeated = true
+			}
+			if containingIdx >= 0 && rec.LoopLine == 0 {
+				rec.LoopLine, rec.LoopEnd = loops[containingIdx].start, loops[containingIdx].end
+			}
 		}
 		out[op.Field] = rec
 	}
@@ -167,6 +193,7 @@ func InferOccurrences(f *File, source string) map[string]Occurrence {
 		for _, lp := range loops {
 			if rec.CountVar != "" && occurrenceLoopBounds(lp.cond, rec.CountVar) {
 				rec.Repeated = true
+				rec.GetRepeated = true
 				if rec.LoopLine == 0 {
 					rec.LoopLine, rec.LoopEnd = lp.start, lp.end
 				}
@@ -281,21 +308,74 @@ func loopMentionsFieldOrCount(lp occLoopRange, field, countVar string) bool {
 		(countVar != "" && strings.Contains(lc, strings.ToLower(countVar)))
 }
 
+// fgetIndexNonZero reports whether an Fget32 call on line carries a non-zero
+// occurrence index in its third argument (Fget32(buf, field, index, target, len)).
+func fgetIndexNonZero(lines []string, line int, field string) bool {
+	if line < 1 || line > len(lines) {
+		return false
+	}
+	text := stripOccurrenceComment(lines[line-1])
+	idx := strings.Index(strings.ToLower(text), "fget32")
+	if idx < 0 {
+		return false
+	}
+	open := strings.Index(text[idx:], "(")
+	if open < 0 {
+		return false
+	}
+	args := occurrenceCallArgs(text, idx+open)
+	if len(args) < 3 {
+		return false
+	}
+	fieldArg := strings.TrimSpace(args[1])
+	if field != "" && fieldArg != field && !strings.Contains(fieldArg, field) {
+		return false
+	}
+	idxArg := strings.TrimSpace(args[2])
+	return idxArg != "" && idxArg != "0"
+}
+
 func lineHasIndexArg(lines []string, line int, field, target string) bool {
 	if line < 1 || line > len(lines) {
 		return false
 	}
-	// Look at the call line and a few continuation lines for `name[` or
-	// `&name[` where name is the field's host target (or any indexed token
-	// on the call when the target is unknown).
-	text := strings.Join(lines[line-1:minInt(line+3, len(lines))], "\n")
-	if strings.Contains(text, "[") {
-		return true
+	// Restrict the scan to the Fget32/Fadd32 call span itself (balanced
+	// parentheses, bounded to a few continuation lines): a following
+	// `if (i_err_op[i] == -1)` is not an indexed host argument of this call.
+	var sb strings.Builder
+	depth := 0
+	started := false
+	for l := line - 1; l < len(lines) && l < line+4; l++ {
+		text := stripOccurrenceComment(lines[l])
+		for i := 0; i < len(text); i++ {
+			switch text[i] {
+			case '\'', '"':
+				i = occSkipLiteral(text, i)
+			case '(':
+				depth++
+				started = true
+			case ')':
+				if depth > 0 {
+					depth--
+				}
+			}
+		}
+		sb.WriteString(text)
+		sb.WriteByte('\n')
+		if started && depth == 0 {
+			break
+		}
 	}
-	if target != "" && strings.Contains(text, target) {
+	callText := sb.String()
+	// Only an actual indexed subscript inside the call expression counts;
+	// `.arr` and ordinary helper calls do not.
+	if !strings.Contains(callText, "[") {
 		return false
 	}
-	return false
+	if target != "" {
+		return strings.Contains(callText, target+"[") || strings.Contains(callText, "&"+target+"[")
+	}
+	return true
 }
 
 func minInt(a, b int) int {

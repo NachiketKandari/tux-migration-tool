@@ -35,7 +35,7 @@ var (
 	epBlockStartRe = regexp.MustCompile(`^ {2}- (scenarioRef|scenarioFilter|conditionRef|condition):[ \t]*("[^"]*"|[^ \t#]*)`)
 	epNameLineRe   = regexp.MustCompile(`^([ \t]+)name:[ \t]*("[^"]*"|[^ \t#]*)[ \t]*(#.*)?$`)
 	epRouteLineRe  = regexp.MustCompile(`^([ \t]+)route:[ \t]*("[^"]*"|[^ \t#]*)[ \t]*(#.*)?$`)
-	dbMethodLineRe = regexp.MustCompile(`^([ \t]+)((?:[A-Za-z0-9_]+)(?::[A-Za-z0-9_]+)?):[ \t]*\{([^}]*)\}([ \t]*#.*)?$`)
+	dbMethodLineRe = regexp.MustCompile(`^([ \t]+)((?:[A-Za-z0-9_]+)(?::[A-Za-z0-9_]+)?):[ \t]*\{([^}]*)\}[ \t]*(?:#.*)?$`)
 	pinNameRe      = regexp.MustCompile(`name:[ \t]*[A-Za-z0-9_]+`)
 	pinRowRe       = regexp.MustCompile(`row:[ \t]*[A-Za-z0-9_]+`)
 	topLevelKeyRe  = regexp.MustCompile(`^[A-Za-z_]`)

@@ -77,6 +77,7 @@ type detFlowRenderer struct {
 	methodName string
 	outs       []plan.FnParam
 	voidRet    bool
+	fnReturn   string // full Go return type for fn-helper failure/success tails
 	inClosure  bool
 	errDecl    bool
 
@@ -184,10 +185,22 @@ func newDetFlowRenderer(s *Service, mode detFlowMode, tree *flow.Tree, ctx detCo
 	return r
 }
 
-// setFnHelper configures the fn-helper emission contract.
+// setFnHelper configures the fn-helper emission contract (legacy bool form).
 func (r *detFlowRenderer) setFnHelper(outs []plan.FnParam, voidRet, inClosure bool) {
+	ret := "int"
+	if voidRet {
+		ret = ""
+	}
+	r.setFnHelperReturn(outs, ret, inClosure)
+}
+
+// setFnHelperReturn configures the fn-helper emission contract with the
+// helper's exact Go return type (int legacy status, pointer/struct, scalar,
+// or void).
+func (r *detFlowRenderer) setFnHelperReturn(outs []plan.FnParam, returnType string, inClosure bool) {
 	r.outs = outs
-	r.voidRet = voidRet
+	r.voidRet = returnType == ""
+	r.fnReturn = returnType
 	r.inClosure = inClosure
 }
 
@@ -679,8 +692,29 @@ func (r *detFlowRenderer) renderLoop(it *detItem, indent string) string {
 			// The store read's capture + shaping range owns the iteration.
 			return ""
 		}
+		captured := false
+		for dc := range r.emittedCalls {
+			if dc != nil && dc.capture == capture && capture != "" {
+				captured = true
+				break
+			}
+		}
+		if capture != "" && !captured {
+			// The read that would declare the capture was omitted/not
+			// emitted; keep the loop's body without an undeclared range
+			// variable so the method still compiles.
+			return body
+		}
+		usesRow := strings.Contains(body, "row.")
+		// A producer resolved inside the loop names the row slice capture
+		// (`rows.Field`); rewrite it to the range row variable so the body
+		// indexes the row, not the slice.
+		if capture != "" && strings.Contains(body, capture+".") {
+			body = strings.ReplaceAll(body, capture+".", "row.")
+			usesRow = true
+		}
 		clause := "for range " + capture + " {"
-		if strings.Contains(body, "row.") {
+		if usesRow {
 			clause = "for _, row := range " + capture + " {"
 		}
 		return indent + clause + "\n" + body + indent + "}\n"
@@ -811,7 +845,7 @@ func (r *detFlowRenderer) emitEvent(sb *strings.Builder, ev *detEvent, indent st
 		case detFlowController:
 			detEmitHelper(&b, &h2)
 		default:
-			detEmitFnHelper(&b, &h2, r.outs, r.voidRet, r.inClosure)
+			detEmitFnHelperRet(&b, &h2, r.outs, r.fnReturn, r.inClosure)
 		}
 	} else {
 		if ev.dc == nil {
@@ -826,7 +860,7 @@ func (r *detFlowRenderer) emitEvent(sb *strings.Builder, ev *detEvent, indent st
 		case detFlowController:
 			detEmitControllerStoreCall(&b, ev.dc, r.predecl[ev.dc])
 		default:
-			detEmitFnStoreCall(&b, ev.dc, r.outs, r.voidRet, r.inClosure, &r.errDecl, r.predecl[ev.dc])
+			detEmitFnStoreCallRet(&b, ev.dc, r.outs, r.fnReturn, r.inClosure, &r.errDecl, r.predecl[ev.dc])
 		}
 	}
 	writeIndented(sb, b.String(), indent)

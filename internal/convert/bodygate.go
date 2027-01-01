@@ -561,7 +561,7 @@ func identAllowed(name string, allow map[string]bool) bool {
 	// the layer-role receivers and the context parameter this build
 	// emits — the gate reads back bodies written against them.
 	case common.GoStoreRecv, common.GoCtrlRecv, common.GoHandlerRecv, common.GoCtx,
-		"context", "models", "logger", "errors", "fmt", "time", "sqlx", "utils":
+		"context", "models", "logger", "errors", "fmt", "time", "sqlx", "utils", "strings", "strconv":
 		return true
 	}
 	return false
@@ -626,6 +626,11 @@ func stubNames(opts Options) map[string]bool {
 	}
 	for _, st := range opts.Plan.Stubs {
 		out[common.CamelLowerGo(st.Fn)] = true
+	}
+	for _, u := range opts.Plan.Units {
+		if u.Kind == plan.KindTPCall && u.Name != "" {
+			out[u.Name] = true
+		}
 	}
 	return out
 }
@@ -895,11 +900,17 @@ func swallowedErrorErrs(body, receiver string) []string {
 			// `_, _ = call`, `rows, _ := call`, `_ = call` where call is a store call.
 			if len(x.Rhs) == 1 {
 				if call, ok := x.Rhs[0].(*ast.CallExpr); ok && isStoreCall(call) {
-					for _, lhs := range x.Lhs {
-						if isBlankIdent(lhs) {
-							errs = append(errs, fmt.Sprintf("[swallowed-error] line %d: blank identifier swallows a result of a store call — capture and check the returned error", fs.Position(x.Pos()).Line-off))
-							break
-						}
+					// Multi-result store calls return (rows/value, error):
+					// only a blank at the error position swallows the error;
+					// `_, err := call` is a legitimate capture.
+					check := false
+					if len(x.Lhs) == 1 {
+						check = isBlankIdent(x.Lhs[0])
+					} else if len(x.Lhs) >= 2 {
+						check = isBlankIdent(x.Lhs[len(x.Lhs)-1])
+					}
+					if check {
+						errs = append(errs, fmt.Sprintf("[swallowed-error] line %d: blank identifier swallows the error result of a store call — capture and check the returned error", fs.Position(x.Pos()).Line-off))
 					}
 				}
 			}
@@ -945,7 +956,7 @@ func ignoredParamErrs(body string, params []plan.FnParam) []string {
 	names := map[string]token.Pos{}
 	if len(params) > 0 {
 		for _, p := range params {
-			if p.Name == "" || strings.HasPrefix(p.Name, "_") {
+			if p.Name == "" || strings.HasPrefix(p.Name, "_") || p.Name == common.GoCtx || p.Name == "ctx" {
 				continue
 			}
 			names[p.Name] = fd.Pos()
@@ -956,7 +967,7 @@ func ignoredParamErrs(body string, params []plan.FnParam) []string {
 	if fd.Type != nil && fd.Type.Params != nil {
 		for _, f := range fd.Type.Params.List {
 			for _, id := range f.Names {
-				if id.Name == "_" || strings.HasPrefix(id.Name, "_") {
+				if id.Name == "_" || strings.HasPrefix(id.Name, "_") || id.Name == common.GoCtx || id.Name == "ctx" {
 					continue
 				}
 				if _, ok := names[id.Name]; !ok {
@@ -1048,7 +1059,7 @@ func noOpConstantErrs(body string, requireWork bool) []string {
 		return true
 	})
 	var errs []string
-	if hasReturn && allConstReturns && (!hasWork || requireWork) {
+	if hasReturn && allConstReturns && !hasWork {
 		errs = append(errs, fmt.Sprintf("[constant-return] line %d: body only returns constant value(s) — implement the legacy computation/logic instead of a constant seam", fs.Position(blk.Pos()).Line-off))
 		return errs
 	}
@@ -1313,6 +1324,11 @@ func selectorContractErrs(body string, sel SelectorContract) []string {
 			if len(sites) == 0 {
 				errs = append(errs, fmt.Sprintf("[selector] variant %q method %s is never called — run this variant under its selector guard", name, v.Method))
 			} else {
+				// A single variant with no guard/selector is the ordinary
+				// non-dynamic path: calling it unconditionally is correct.
+				if len(sel.Variants) == 1 && v.Guard == "" && sel.Selector == "" {
+					continue
+				}
 				for _, pos := range sites {
 					controlled := false
 					for _, ctrl := range controls {

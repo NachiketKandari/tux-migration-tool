@@ -111,6 +111,12 @@ type chunkCtx struct {
 	// may live in any fragment, so fragments are exempt by construction.
 	guards    []flow.MixedGuard
 	guardBind *guardBindings
+	// selectorFacts/selectorGate carry the dynamic-cursor selector contract
+	// (flow metadata) and contractFacts the endpoint's structured response /
+	// validation facts for the combined body gates.
+	selectorFacts []gen.DynamicSelectorFact
+	selectorGate  *SelectorContract
+	contractFacts *gen.ControllerContractFacts
 }
 
 // systemPromptFragment is the fragment-framed system prompt: the same rules
@@ -119,16 +125,14 @@ type chunkCtx struct {
 // call) — translate that logic into idiomatic Go. Output is code only to
 // keep token spend on the body: no prose, no markdown fences, no SQL.
 const systemPromptFragment = `You emit the statements of ONE fragment of a larger Go controller method body. Fragments arrive in order, possibly cut mid-block: emit exactly the braces shown. Input is flattened (SQL already store calls); the template owns the wrapper + START/END logs.
-OUTPUT: bare Go statements of this fragment only — no wrapper/package/imports/helpers/types, no prose/fences/comments (S-codes live in error text), minimal blank lines. Stay terse: fit the output ceiling. Never re-emit other fragments.
-SIGNATURE (fixed, verbatim): ctx, request, named returns data and err. Never req/resp/Response. Never shadow data/err with :=.
-INPUTS: request.<Field> exactly as defined.
-STORE: every c.store.* call shown appears exactly once, exact params/order, results captured; c.<Name>(...) calls are generated helpers — call as shown. No other c.* calls. Never SQL.
-FIELDS: verbatim struct/row names; sql.NullString via row.X.String.
-LITERALS (Go only): "Y" never 'Y'; 0 never '\0'; == never =.
-ERRORS: after every err-returning call: if err != nil { return nil, err }. A variable error message uses errors.New(msg) — never fmt.Errorf(variable). Return (return data, err / return nil, err) ONLY where this fragment's view shows one; otherwise fall through. Never swallow errors ('_ = err', '_, _ ='); never panic. NO PLACEHOLDERS: never emit tuxconv:TODO/TODO/FIXME/placeholder markers — implement real logic or return the explicit error/S-code.
-JOINTS: a closing brace closes an earlier fragment's block; an if header open at the end is closed later. Listed earlier-fragment locals are reused, never redeclared; := only on first use in THIS fragment.
-LEGACY MAP (intent, never spelling): FML pack (Fadd32) → append shaped rows to data; tpreturn(TPSUCCESS) → return data, err (only where shown); error legs → return nil + S-code; CLOSE/SETNULL/SETLEN/MEMSET/buffer-math/DEBUG userlog → drop; session prologue (Fget32/chk_sssn/tpalloc) → drop. Never emit tpreturn/tpalloc/Fadd32/Fget32/errlog/userlog/EXEC SQL/FBFR32/unsafe.
-FLOW: same loops/branches/order; dead-looking branches still implemented; every shown store call appears under its condition.`
+OUTPUT: bare Go statements of this fragment only — no wrapper/package/imports/helpers/types, no prose/fences/comments (S-codes in error text), minimal blank lines; stay terse and fit the output ceiling. Never re-emit other fragments.
+SIGNATURE: ctx, request, named returns data and err; never req/resp/Response or := shadowing data/err.
+INPUTS request.<Field> only. STORE: every shown c.store.* once, exact params/order, captured; c.<Name>(...) helpers as shown; no other c.* calls; never SQL.
+FIELDS verbatim; sql.NullString via .String. LITERALS Go-only: "Y" never 'Y'; 0 never '\0'; == never =.
+ERRORS: check every err; variable messages errors.New(msg), never fmt.Errorf(variable); return only where this fragment shows it, else fall through; never swallow errors or panic; never emit TODO/FIXME/placeholder markers.
+JOINTS: a closing brace closes an earlier fragment's block; reuse listed earlier locals, never redeclare; := only on first use here.
+LEGACY MAP (intent): Fadd32 → append shaped rows; tpreturn(TPSUCCESS) → return data, err where shown; error legs → return nil + S-code; CLOSE/SETNULL/SETLEN/MEMSET/userlog → drop; session prologue → drop. Never emit tpreturn/tpalloc/Fadd32/Fget32/errlog/userlog/EXEC SQL/FBFR32/unsafe.
+FLOW: same loops/branches/order; every shown store call appears under its condition.`
 
 // systemPromptComposer merges independently converted fragment bodies into
 // one coherent controller method body. The fragments already fit in context
@@ -136,12 +140,12 @@ FLOW: same loops/branches/order; dead-looking branches still implemented; every 
 // across them (single body, one declaration per local, balanced braces) and
 // emits code only.
 const systemPromptComposer = `You stitch ordered Go fragment bodies into ONE coherent controller method body — merge, don't re-translate. The template owns the wrapper + START/END logs.
-OUTPUT: bare merged Go statements only — no wrapper/package/imports/helpers/types, no prose/fences/comments, minimal blank lines. Stay terse: fit the output ceiling.
-KEEP: every shown c.store.* call exactly once, same condition and order, exact params, results captured; c.<Name>(...) calls are generated helpers — keep as shown. No other c.* calls. Never SQL.
-UNIFY: one declaration per local (reuse earlier, := on first use only); brace joints join without adding/dropping braces; data/err never shadowed with :=.
-SIGNATURE: c, request, data and err; return nil, err on error paths, data, err on success — where shown, else fall through.
-LEGACY MAP (intent, never spelling): FML pack → append shaped rows to data; tpreturn(TPSUCCESS) → return data, err; error legs → return nil + S-code; CLOSE/SETNULL/buffer bookkeeping/userlog → drop. Never emit tpreturn/tpalloc/Fadd32/Fget32/errlog/userlog/EXEC SQL/FBFR32/unsafe.
-FIELDS verbatim; sql.NullString via row.X.String. LITERALS Go-only: "Y", 0 for \0, ==. No logging. Check every error before use. A variable error message uses errors.New(msg), never fmt.Errorf(variable). Never swallow errors or panic; never emit TODO/FIXME/placeholder markers.`
+OUTPUT: bare merged Go statements only — no wrapper/package/imports/helpers/types, no prose/fences/comments, minimal blank lines; stay terse.
+KEEP: every shown c.store.* once, same condition/order/params, captured; c.<Name>(...) helpers as shown; no other c.* calls; never SQL.
+UNIFY: one declaration per local (reuse earlier, := first use only); brace joints join cleanly; never shadow data/err.
+SIGNATURE: c, request, data and err; return nil, err on error paths, data, err on success where shown, else fall through.
+LEGACY MAP (intent): Fadd32 → append shaped rows; tpreturn(TPSUCCESS) → return data, err; error legs → return nil + S-code; CLOSE/SETNULL/buffer bookkeeping/userlog → drop. Never emit tpreturn/tpalloc/Fadd32/Fget32/errlog/userlog/EXEC SQL/FBFR32/unsafe.
+FIELDS verbatim; sql.NullString via .String. LITERALS Go-only: "Y", 0 for '\0' (never '\0'), ==. Check every error; variable messages errors.New(msg), never fmt.Errorf(variable); never swallow errors, panic, TODO/FIXME/placeholder markers.`
 
 // sliceScanner tracks brace/string/comment state across the flattened view's
 // lines so statement boundaries land only at true depth-0 statement ends —
@@ -519,25 +523,33 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 	}
 	helpersAll := legacyHelpers(opts.Plan, cx.view.Source)
 	constantsAll := legacyConstants(opts.Main, cx.cond, opts.Main.Entry)
-	errCodesAll := legacyErrorCodes(cx.cond)
-	contract, err := cx.svc.ControllerPromptContextWithOptions(cx.unit.Name, opts.Plan, methods, gen.PromptFactOptions{Stubs: opts.Plan.Stubs})
+	errCodesAll := fnErrorCodes(cx.view.Source)
+	factOpts := gen.PromptFactOptions{Stubs: opts.Plan.Stubs, DynamicSelectors: cx.selectorFacts}
+	if cx.scen != nil {
+		factOpts.TxFacts = append(factOpts.TxFacts, cx.scen.TxNotes...)
+	}
+	contract, err := cx.svc.ControllerPromptContextWithOptions(cx.unit.Name, opts.Plan, methods, factOpts)
 	if err != nil {
 		return "", "", err
 	}
-	var responseFieldNames []string
-	if facts, ferr := cx.svc.ControllerContractFacts(cx.unit.Name, opts.Plan, methods, gen.PromptFactOptions{Stubs: opts.Plan.Stubs}); ferr == nil && facts != nil {
-		for _, rf := range facts.ResponseFields {
-			responseFieldNames = append(responseFieldNames, rf.Field)
+	facts := cx.contractFacts
+	if facts == nil {
+		if f, ferr := cx.svc.ControllerContractFacts(cx.unit.Name, opts.Plan, methods, factOpts); ferr == nil {
+			facts = f
 		}
 	}
+	responseFieldNames := responseFieldsFromFacts(facts)
+	gateOpts := controllerGateOptions(opts, cx.calls, cx.selectorGate)
 	chunkBodyErrs := func(body string) []string {
 		var errs []string
 		errs = append(errs, placeholderMarkerErrs(body)...)
 		errs = append(errs, panicErrs(body)...)
 		errs = append(errs, swallowedErrorErrs(body, receiver)...)
 		errs = append(errs, emptyBranchErrs(body)...)
-		errs = append(errs, contractParityErrs(cx.view.Source, body, errCodesAll, nil, responseFieldNames, BodyGateOptions{StoreReceiver: receiver, RequireWork: true})...)
-		return errs
+		if opts.LLM != nil {
+			errs = append(errs, contractParityErrs(cx.view.Source, body, errCodesAll, nil, responseFieldNames, gateOpts)...)
+		}
+		return dedupeErrs(errs)
 	}
 
 	// The per-chunk scaffold is what a chunk's prompt actually carries: the
@@ -617,7 +629,7 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 			filterByPresence(errCodesAll, chunkText), filterStubs(opts.Plan.Stubs, chunkText),
 			declared)
 		fragRej := ""
-		fragment, chatCalls, _, err := llm.RunSeam(cx.ctx, llm.SeamInput{
+		fragIn := llm.SeamInput{
 			Unit: cx.unit.ID, Kind: string(cx.unit.Kind), Name: fmt.Sprintf("%s#chunk%d", cx.unit.Name, k+1),
 			Template: cx.unit.TemplateID, LLM: cx.unit.LLM, Repair: opts.RetryRepair,
 			Audit: opts.Audit, Client: opts.Client, Budget: opts.Budget, MaxRetries: opts.MaxRetries,
@@ -625,7 +637,9 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 			Prompt: func(prev string, attemptNotes []string) (string, []llm.Message) {
 				return prompt, seamMessages(systemPromptFragment, prompt, prev, fixHintFragment, attemptNotes, opts.RetryRepair)
 			},
-			Extract: cleanBody,
+			Extract: func(content string) string {
+				return ensureLegacyErrorCodes(cleanBody(content), fnErrorCodes(cx.view.Source))
+			},
 			Gate: func(body string) []string {
 				verr := validateFragment(body)
 				verr = append(verr, uncapturedStoreErrs(body, receiver)...)
@@ -637,7 +651,9 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 				return append(verr, emptyBranchErrs(body)...)
 			},
 			Rejected: func(payload string) { fragRej = payload },
-		})
+		}
+		applySeamLLM(opts.LLM, "controller", &fragIn)
+		fragment, chatCalls, _, err := llm.RunSeam(cx.ctx, fragIn)
 		opts.Ledger.Get(cx.unit.ID, string(cx.unit.Kind), cx.unit.Name).Attempts += chatCalls
 		cx.res.LLMCalls += chatCalls
 		if err != nil {
@@ -651,6 +667,7 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 	}
 
 	combined := strings.Join(bodies, "\n")
+	combined = ensureLegacyErrorCodes(combined, errCodesAll)
 	// The fragments passed their own parse-only gates, but the stitch can
 	// leave a local the compiler calls unused across fragment scopes — a
 	// shape the pipeline owns, not a translation defect. Neutralize it before
@@ -778,7 +795,7 @@ func composeFragments(cx chunkCtx, contract, fullSigs string, bodies []string) (
 			return "", false
 		}
 	}
-	composed, chatCalls, _, err := llm.RunSeam(cx.ctx, llm.SeamInput{
+	composerIn := llm.SeamInput{
 		Unit: cx.unit.ID, Kind: string(cx.unit.Kind), Name: cx.unit.Name + "#composer",
 		Template: cx.unit.TemplateID, LLM: cx.unit.LLM, Repair: opts.RetryRepair,
 		Audit: opts.Audit, Client: opts.Client, Budget: opts.Budget, MaxRetries: opts.MaxRetries,
@@ -786,7 +803,9 @@ func composeFragments(cx chunkCtx, contract, fullSigs string, bodies []string) (
 		Prompt: func(prev string, attemptNotes []string) (string, []llm.Message) {
 			return prompt, seamMessages(systemPromptComposer, prompt, prev, fixHintMergedBody, attemptNotes, opts.RetryRepair)
 		},
-		Extract: cleanBody,
+		Extract: func(content string) string {
+			return ensureLegacyErrorCodes(cleanBody(content), fnErrorCodes(cx.view.Source))
+		},
 		Gate: func(body string) []string {
 			verr := validateBody(opts, body)
 			verr = append(verr, requiredCallErrs(cx.view.Source, body, receiver)...)
@@ -801,9 +820,14 @@ func composeFragments(cx chunkCtx, contract, fullSigs string, bodies []string) (
 				verr = append(verr, conditionPresenceErrs(cx.census, body)...)
 			}
 			verr = append(verr, scenarioGuardErrs(cx.guards, cx.guardBind, body)...)
+			if len(verr) == 0 && opts.LLM != nil {
+				verr = append(verr, contractParityErrs(cx.view.Source, body, fnErrorCodes(cx.view.Source), nil, responseFieldsFromFacts(cx.contractFacts), controllerGateOptions(opts, cx.calls, cx.selectorGate))...)
+			}
 			return verr
 		},
-	})
+	}
+	applySeamLLM(opts.LLM, "controller", &composerIn)
+	composed, chatCalls, _, err := llm.RunSeam(cx.ctx, composerIn)
 	opts.Ledger.Get(cx.unit.ID, string(cx.unit.Kind), cx.unit.Name).Attempts += chatCalls
 	cx.res.LLMCalls += chatCalls
 	if err != nil {
@@ -840,7 +864,7 @@ func repairCombinedBody(cx chunkCtx, contract, fullSigs, body string, errs []str
 		}
 	}
 	rej := ""
-	fixed, chatCalls, _, err := llm.RunSeam(cx.ctx, llm.SeamInput{
+	repairIn := llm.SeamInput{
 		Unit: cx.unit.ID, Kind: string(cx.unit.Kind), Name: cx.unit.Name + "#repair",
 		Template: cx.unit.TemplateID, LLM: cx.unit.LLM, Repair: true,
 		Audit: opts.Audit, Client: opts.Client, Budget: opts.Budget, MaxRetries: 1,
@@ -849,7 +873,7 @@ func repairCombinedBody(cx chunkCtx, contract, fullSigs, body string, errs []str
 			return prompt, seamMessages(systemPrompt, prompt, prev, fixHintMethodBody, attemptNotes, true)
 		},
 		Extract: func(content string) string {
-			return repairControllerBody(cx.ctx, cx.unit.Name, cx.axisVar, content)
+			return ensureLegacyErrorCodes(repairControllerBody(cx.ctx, cx.unit.Name, cx.axisVar, content), fnErrorCodes(cx.view.Source))
 		},
 		Gate: func(b string) []string {
 			verr := validateBody(opts, b)
@@ -865,10 +889,15 @@ func repairCombinedBody(cx chunkCtx, contract, fullSigs, body string, errs []str
 				verr = append(verr, conditionPresenceErrs(cx.census, b)...)
 			}
 			verr = append(verr, scenarioGuardErrs(cx.guards, cx.guardBind, b)...)
+			if len(verr) == 0 && opts.LLM != nil {
+				verr = append(verr, contractParityErrs(cx.view.Source, b, fnErrorCodes(cx.view.Source), nil, responseFieldsFromFacts(cx.contractFacts), controllerGateOptions(opts, cx.calls, cx.selectorGate))...)
+			}
 			return verr
 		},
 		Rejected: func(payload string) { rej = payload },
-	})
+	}
+	applySeamLLM(opts.LLM, "controller", &repairIn)
+	fixed, chatCalls, _, err := llm.RunSeam(cx.ctx, repairIn)
 	opts.Ledger.Get(cx.unit.ID, string(cx.unit.Kind), cx.unit.Name).Attempts += chatCalls
 	cx.res.LLMCalls += chatCalls
 	if err != nil {

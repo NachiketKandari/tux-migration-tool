@@ -349,7 +349,7 @@ func contractFromOpsOcc(ops []ir.FmlOp, occ map[string]ir.Occurrence) (Request, 
 		switch op.Kind {
 		case ir.FmlGet:
 			if seenReq[op.Field] {
-				if o, ok := occ[op.Field]; ok && o.Repeated {
+				if o, ok := occ[op.Field]; ok && occurrenceGetRepeated(o) {
 					for i := range req.Fields {
 						if req.Fields[i].FMLName == op.Field {
 							req.Fields[i].Repeated = true
@@ -360,7 +360,7 @@ func contractFromOpsOcc(ops []ir.FmlOp, occ map[string]ir.Occurrence) (Request, 
 			}
 			seenReq[op.Field] = true
 			f := fieldFromFmlOp(op, FieldRequest)
-			if o, ok := occ[op.Field]; ok && o.Repeated {
+			if o, ok := occ[op.Field]; ok && occurrenceGetRepeated(o) {
 				f.Repeated = true
 			}
 			req.Fields = append(req.Fields, f)
@@ -376,7 +376,7 @@ func contractFromOpsOcc(ops []ir.FmlOp, occ map[string]ir.Occurrence) (Request, 
 				continue
 			}
 			if seenResp[op.Field] {
-				if o, ok := occ[op.Field]; ok && o.Repeated {
+				if o, ok := occ[op.Field]; ok && occurrenceAddRepeated(o) {
 					for i := range resp.Fields {
 						if resp.Fields[i].FMLName == op.Field {
 							resp.Fields[i].Repeated = true
@@ -386,13 +386,21 @@ func contractFromOpsOcc(ops []ir.FmlOp, occ map[string]ir.Occurrence) (Request, 
 				continue
 			}
 			seenResp[op.Field] = true
-			if o, ok := occ[op.Field]; ok && o.Repeated {
+			if o, ok := occ[op.Field]; ok && occurrenceAddRepeated(o) {
 				f.Repeated = true
 			}
 			resp.Fields = append(resp.Fields, f)
 		}
 	}
 	return req, resp
+}
+
+func occurrenceGetRepeated(o ir.Occurrence) bool {
+	return o.GetRepeated || (o.Repeated && !o.GetRepeated && !o.AddRepeated)
+}
+
+func occurrenceAddRepeated(o ir.Occurrence) bool {
+	return o.AddRepeated || (o.Repeated && !o.GetRepeated && !o.AddRepeated)
 }
 
 func fieldFromFmlOp(op ir.FmlOp, kind FieldKind) Field {

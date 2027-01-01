@@ -75,12 +75,19 @@ func runConvert(ctx context.Context, args []string) error {
 	// Run-wide wiring: one budget/audit bundle plus the per-purpose client
 	// cover every service in the run (the bundle is immutable/mutex-guarded;
 	// the client is stateless) — A5.2's shared runWiring base.
-	wiring := newWiring(ctx, cfg)
+	wiring, err := newWiringChecked(ctx, cfg)
+	if err != nil {
+		return err
+	}
 	v := validate.New(validate.Options{MainGo: cfg.Paths.MainGo, Compile: cfg.ValidateCfg.Compile, RunSmoke: cfg.ValidateCfg.Run})
 	client := resolveLLMClient(ctx, cfg, *noLLM, "controller bodies")
+	replayActive := wiring.llm != nil && wiring.llm.replay != nil && !*noLLM && cfg.Run.LLM
+	if replayActive && client == nil {
+		telemetry.Log(ctx).Info("llm replay mode active — serving recorded exchanges without a live client", "replay_dir", wiring.llm.replay.Dir())
+	}
 	w := &convertWiring{
 		cfg: wiring.cfg, budget: wiring.budget, validator: v, client: client,
-		audit: wiring.audit, llmEnabled: client != nil,
+		audit: wiring.audit, llmEnabled: client != nil || replayActive, llm: wiring.llm,
 		templates:       tpl,
 		retryRepair:     *retryRepair || (cfg.Convert.RetryRepair != nil && *cfg.Convert.RetryRepair),
 		allowIncomplete: *allowIncomplete || (cfg.Convert.AllowIncomplete != nil && *cfg.Convert.AllowIncomplete),
@@ -207,6 +214,7 @@ func runConvertFnLib(ctx context.Context, w *convertWiring, main *ir.File, baseR
 		FlowDraft:       false,
 		RetryRepair:     w.retryRepair,
 		AllowIncomplete: w.allowIncomplete,
+		LLM:             w.llmSettings(),
 	})
 	if res == nil {
 		return err
@@ -247,6 +255,15 @@ type convertWiring struct {
 	summaryPath string
 	// fanout marks dir fan-out; summaries are written as a batch at the end.
 	fanout bool
+	// llm is the resolved per-seam/run-wide LLM configuration.
+	llm *llmRunConfig
+}
+
+func (w *convertWiring) llmSettings() *convert.LLMRunSettings {
+	if w == nil || w.llm == nil {
+		return nil
+	}
+	return w.llm.settings
 }
 
 // writeServiceImplSummary archives the per-service summary in audit and, in
@@ -344,6 +361,7 @@ func convertOneService(ctx context.Context, w *convertWiring, main *ir.File, fil
 		TxWrap:          w.cfg.Convert.TxWrap == nil || *w.cfg.Convert.TxWrap,
 		RetryRepair:     w.retryRepair,
 		AllowIncomplete: w.allowIncomplete,
+		LLM:             w.llmSettings(),
 	})
 	if res == nil {
 		return nil, nil, err

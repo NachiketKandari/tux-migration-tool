@@ -2,6 +2,7 @@ package gen
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -398,10 +399,60 @@ func isDetNumber(s string) bool {
 
 func charLitToGoDet(s string) (string, bool) {
 	t := strings.TrimSpace(s)
-	if len(t) >= 3 && t[0] == '\'' && t[len(t)-1] == '\'' {
-		return `"` + t[1:len(t)-1] + `"`, true
+	if len(t) < 3 || t[0] != '\'' || t[len(t)-1] != '\'' {
+		return "", false
 	}
-	return "", false
+	body := t[1 : len(t)-1]
+	if !strings.Contains(body, `\`) {
+		return strconv.Quote(body), true
+	}
+	var out strings.Builder
+	for i := 0; i < len(body); i++ {
+		if body[i] != '\\' {
+			out.WriteByte(body[i])
+			continue
+		}
+		i++
+		if i >= len(body) {
+			break
+		}
+		switch body[i] {
+		case '0':
+			out.WriteByte(0)
+		case 'n':
+			out.WriteByte('\n')
+		case 'r':
+			out.WriteByte('\r')
+		case 't':
+			out.WriteByte('\t')
+		case 'b':
+			out.WriteByte('\b')
+		case 'f':
+			out.WriteByte('\f')
+		case 'v':
+			out.WriteByte('\v')
+		case 'a':
+			out.WriteByte('\a')
+		case '\\':
+			out.WriteByte('\\')
+		case '\'':
+			out.WriteByte('\'')
+		case '"':
+			out.WriteByte('"')
+		case 'x':
+			if i+2 < len(body) {
+				if v, err := strconv.ParseUint(body[i+1:i+3], 16, 8); err == nil {
+					out.WriteByte(byte(v))
+					i += 2
+					continue
+				}
+			}
+			out.WriteByte('x')
+		default:
+			out.WriteByte(body[i])
+		}
+	}
+	return strconv.Quote(out.String()), true
 }
 
 // keepNamesMap is the kept-param set used when a hand-built plan carries no
