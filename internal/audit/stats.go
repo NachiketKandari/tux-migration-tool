@@ -12,16 +12,19 @@ import (
 // ("<kind>-<name>-attempt<N>.json"); every Exchange record lands under this
 // convention, so it is the CollectRun filter (IR/plan/report artifacts in
 // the same folder never match).
-var exchangeFileRe = regexp.MustCompile(`-attempt\d+\.json$`)
+var exchangeFileRe = regexp.MustCompile(`-attempt\d+(?:-cont\d+)?\.json$`)
 
 // RunStats aggregates one audit run's Exchange trail for retry-methodology
 // comparison (tuxconv retrystats). Units are keyed "<kind>/<name>"; chunk
 // and composer passes appear as their own units (name#chunk1, name#composer).
 type RunStats struct {
-	Dir    string
-	Repair bool // any record rode the repair strategy
-	roll   bool // any record rode the re-roll strategy
-	Units  map[string]*UnitStats
+	Dir       string
+	Repair    bool // any record rode the repair strategy
+	roll      bool // any record rode the re-roll strategy
+	Units     map[string]*UnitStats
+	Providers map[string]int
+	Replay    int
+	Live      int
 }
 
 // UnitStats is one unit's attempt history across the run.
@@ -36,6 +39,10 @@ type UnitStats struct {
 	PromptTokens     int
 	CompletionTokens int
 	TotalTokens      int
+	ReasoningTokens  int
+	CostUSD          float64
+	Replay           int
+	Live             int
 	lastAttempt      int
 }
 
@@ -61,17 +68,30 @@ type Summary struct {
 	PromptTokens     int
 	CompletionTokens int
 	TotalTokens      int
+	ReasoningTokens  int
+	CostUSD          float64
+	Replay           int
+	Live             int
+	Providers        map[string]int
 }
 
 // Summary aggregates the run's per-unit stats.
 func (r *RunStats) Summary() Summary {
 	var s Summary
+	s.Providers = map[string]int{}
+	for k, v := range r.Providers {
+		s.Providers[k] = v
+	}
 	for _, u := range r.Units {
 		s.Units++
 		s.Attempts += u.Attempts
 		s.PromptTokens += u.PromptTokens
 		s.CompletionTokens += u.CompletionTokens
 		s.TotalTokens += u.TotalTokens
+		s.ReasoningTokens += u.ReasoningTokens
+		s.CostUSD += u.CostUSD
+		s.Replay += u.Replay
+		s.Live += u.Live
 		if u.Accepted {
 			s.Accepted++
 		} else {
@@ -102,7 +122,7 @@ func CollectRun(dir string) (*RunStats, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &RunStats{Dir: dir, Units: map[string]*UnitStats{}}
+	r := &RunStats{Dir: dir, Units: map[string]*UnitStats{}, Providers: map[string]int{}}
 	for _, de := range entries {
 		if de.IsDir() || !exchangeFileRe.MatchString(de.Name()) {
 			continue
@@ -126,20 +146,34 @@ func CollectRun(dir string) (*RunStats, error) {
 			u = &UnitStats{Kind: e.Kind, Name: e.Name, lastAttempt: -1}
 			r.Units[key] = u
 		}
-		u.Attempts++
 		u.PromptTokens += e.PromptTokens
 		u.CompletionTokens += e.CompletionTokens
 		u.TotalTokens += e.TotalTokens
-		if e.Outcome == "ok" {
-			u.Accepted = true
-			if e.Attempt == 0 {
-				u.FirstTry = true
-			}
+		u.ReasoningTokens += e.ReasoningTokens
+		u.CostUSD += e.CostUSD
+		if e.Origin == "replay" {
+			u.Replay++
+			r.Replay++
+		} else {
+			u.Live++
+			r.Live++
 		}
-		if e.Attempt >= u.lastAttempt {
-			u.lastAttempt = e.Attempt
-			u.Outcome = e.Outcome
-			u.LastErrors = e.Errors
+		if e.Provider != "" {
+			r.Providers[e.Provider]++
+		}
+		if !e.Continuation {
+			u.Attempts++
+			if e.Outcome == "ok" {
+				u.Accepted = true
+				if e.Attempt == 0 {
+					u.FirstTry = true
+				}
+			}
+			if e.Attempt >= u.lastAttempt {
+				u.lastAttempt = e.Attempt
+				u.Outcome = e.Outcome
+				u.LastErrors = e.Errors
+			}
 		}
 	}
 	return r, nil

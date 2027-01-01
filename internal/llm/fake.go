@@ -11,12 +11,20 @@ import (
 
 // FakeResponse is one scripted completion. Status non-zero simulates an
 // error response (retry scripts); Chunks drives SSE mode; Usage is optional
-// — when nil the client estimates.
+// — when nil the client estimates. The remaining fields are additive and
+// script the extended response/reasoning/error surfaces.
 type FakeResponse struct {
-	Content string
-	Chunks  []string
-	Usage   *Usage
-	Status  int
+	Content         string
+	Chunks          []string
+	Usage           *Usage
+	Status          int
+	FinishReason    string
+	Reasoning       string
+	Provider        string
+	Model           string
+	CostUSD         float64
+	ReasoningTokens int
+	RetryAfter      string
 }
 
 // FakeServer is an in-process OpenAI-compatible endpoint for tests: it
@@ -62,6 +70,37 @@ func (s *FakeServer) Reset(script ...FakeResponse) {
 	s.i = 0
 }
 
+func usagePayload(resp FakeResponse) map[string]any {
+	u := resp.Usage
+	var prompt, completion, total int
+	if u != nil {
+		prompt, completion, total = u.PromptTokens, u.CompletionTokens, u.TotalTokens
+	}
+	if total == 0 {
+		total = prompt + completion
+	}
+	m := map[string]any{
+		"prompt_tokens":     prompt,
+		"completion_tokens": completion,
+		"total_tokens":      total,
+	}
+	rt := resp.ReasoningTokens
+	if u != nil && u.ReasoningTokens > 0 {
+		rt = u.ReasoningTokens
+	}
+	if rt > 0 {
+		m["completion_tokens_details"] = map[string]any{"reasoning_tokens": rt}
+	}
+	cost := resp.CostUSD
+	if u != nil && u.CostUSD > 0 {
+		cost = u.CostUSD
+	}
+	if cost > 0 {
+		m["cost"] = cost
+	}
+	return m
+}
+
 func (s *FakeServer) handle(w http.ResponseWriter, r *http.Request) {
 	var body map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -76,50 +115,87 @@ func (s *FakeServer) handle(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if resp.Status != 0 {
+		if resp.RetryAfter != "" {
+			w.Header().Set("Retry-After", resp.RetryAfter)
+		}
 		http.Error(w, "scripted failure", resp.Status)
 		return
 	}
 
+	finish := resp.FinishReason
+	if finish == "" {
+		finish = "stop"
+	}
 	stream, _ := body["stream"].(bool)
 	w.Header().Set("Content-Type", "application/json")
-	if stream && len(resp.Chunks) > 0 {
+	if stream {
 		flusher := w.(http.Flusher)
-		for _, chunk := range resp.Chunks {
-			fmt.Fprintf(w, "data: %s\n\n", mustJSON(map[string]any{
+		emit := func(delta map[string]any, finishReason any, usage map[string]any, providerModel bool) {
+			chunk := map[string]any{
 				"choices": []any{map[string]any{
-					"delta":         map[string]any{"content": chunk},
-					"finish_reason": nil,
+					"delta":         delta,
+					"finish_reason": finishReason,
 				}},
-			}))
+			}
+			if providerModel {
+				if resp.Provider != "" {
+					chunk["provider"] = resp.Provider
+				}
+				if resp.Model != "" {
+					chunk["model"] = resp.Model
+				}
+			}
+			if usage != nil {
+				chunk["usage"] = usage
+			}
+			fmt.Fprintf(w, "data: %s\n\n", mustJSON(chunk))
 			flusher.Flush()
 		}
-		if resp.Usage != nil {
+		if resp.Reasoning != "" {
+			emit(map[string]any{"reasoning_content": resp.Reasoning}, nil, nil, true)
+		}
+		for i, chunk := range resp.Chunks {
+			fr := any(nil)
+			if i == len(resp.Chunks)-1 {
+				fr = finish
+			}
+			emit(map[string]any{"content": chunk}, fr, nil, i == 0)
+		}
+		if len(resp.Chunks) == 0 && resp.Content != "" {
+			emit(map[string]any{"content": resp.Content}, finish, nil, true)
+		} else if len(resp.Chunks) == 0 && resp.Reasoning != "" {
+			emit(map[string]any{}, finish, nil, false)
+		}
+		if resp.Usage != nil || resp.ReasoningTokens > 0 || resp.CostUSD > 0 {
 			fmt.Fprintf(w, "data: %s\n\n", mustJSON(map[string]any{
 				"choices": []any{},
-				"usage": map[string]any{
-					"prompt_tokens":     resp.Usage.PromptTokens,
-					"completion_tokens": resp.Usage.CompletionTokens,
-					"total_tokens":      resp.Usage.TotalTokens,
-				},
+				"usage":   usagePayload(resp),
 			}))
+			flusher.Flush()
 		}
 		fmt.Fprint(w, "data: [DONE]\n\n")
 		flusher.Flush()
 		return
 	}
 
+	msg := map[string]any{"role": "assistant", "content": resp.Content}
+	if resp.Reasoning != "" {
+		msg["reasoning"] = resp.Reasoning
+	}
 	out := map[string]any{
 		"choices": []any{map[string]any{
-			"message":       map[string]any{"role": "assistant", "content": resp.Content},
-			"finish_reason": "stop",
+			"message":       msg,
+			"finish_reason": finish,
 		}},
 	}
-	if resp.Usage != nil {
-		out["usage"] = map[string]any{
-			"prompt_tokens":     resp.Usage.PromptTokens,
-			"completion_tokens": resp.Usage.CompletionTokens,
-			"total_tokens":      resp.Usage.TotalTokens,
-		}
+	if resp.Provider != "" {
+		out["provider"] = resp.Provider
+	}
+	if resp.Model != "" {
+		out["model"] = resp.Model
+	}
+	if resp.Usage != nil || resp.ReasoningTokens > 0 || resp.CostUSD > 0 {
+		out["usage"] = usagePayload(resp)
 	}
 	_ = json.NewEncoder(w).Encode(out)
 }

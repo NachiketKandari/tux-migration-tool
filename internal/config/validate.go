@@ -1,7 +1,9 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"strings"
@@ -94,6 +96,9 @@ func (c *Config) Validate() error {
 		if m.Options.Retries < 0 {
 			return fmt.Errorf("models[%d].requestOptions.retries must not be negative", i)
 		}
+		if err := ValidateRequestOptions(&m.Options, fmt.Sprintf("models[%d].requestOptions", i)); err != nil {
+			return err
+		}
 	}
 
 	// The default profile must route to an existing entry.
@@ -108,6 +113,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Concurrency.Workers < 1 {
 		return fmt.Errorf("concurrency.workers must be >= 1, got %d", c.Concurrency.Workers)
+	}
+	if c.Concurrency.LLMWorkers < 1 {
+		return fmt.Errorf("concurrency.llmWorkers must be >= 1, got %d", c.Concurrency.LLMWorkers)
+	}
+	if err := ValidateLLMConfig(c.LLM); err != nil {
+		return err
 	}
 	if c.ValidateCfg.MaxRetries < 0 {
 		return fmt.Errorf("validate.maxRetries must not be negative, got %d", c.ValidateCfg.MaxRetries)
@@ -224,6 +235,186 @@ func ValidateServer(s ServerConfig) error {
 		if bad.v <= 0 {
 			return fmt.Errorf("%s must be positive, got %d", bad.name, bad.v)
 		}
+	}
+	return nil
+}
+
+// AllowedSeams is the fixed per-seam override vocabulary.
+var AllowedSeams = map[string]bool{
+	"naming":        true,
+	"discover":      true,
+	"controller":    true,
+	"helper":        true,
+	"stub":          true,
+	"test":          true,
+	"fn_stub_synth": true, // alias for stub
+}
+
+// ReasoningEfforts is the fixed reasoning effort vocabulary ("" = provider default).
+var ReasoningEfforts = map[string]bool{
+	"":       true,
+	"low":    true,
+	"medium": true,
+	"high":   true,
+	"xhigh":  true,
+}
+
+// ValidateRequestOptions checks the profile-level requestOptions plus its
+// per-seam overrides and allowlisted extra map.
+func ValidateRequestOptions(o *RequestOptions, path string) error {
+	if o.Temperature != nil && (*o.Temperature < 0 || *o.Temperature > 2 || math.IsNaN(*o.Temperature)) {
+		return fmt.Errorf("%s.temperature %v out of range [0,2]", path, *o.Temperature)
+	}
+	if o.TopP != nil && (math.IsNaN(*o.TopP) || math.IsInf(*o.TopP, 0)) {
+		return fmt.Errorf("%s.topP must be finite", path)
+	}
+	if err := ValidateReasoningOptions(o.Reasoning, path+".reasoning"); err != nil {
+		return err
+	}
+	if err := ValidateProviderOptions(o.Provider, path+".provider"); err != nil {
+		return err
+	}
+	if err := ValidateExtra(o.Extra, path+".extra"); err != nil {
+		return err
+	}
+	for seam, so := range o.Seams {
+		if !AllowedSeams[seam] {
+			return fmt.Errorf("%s.seams[%q]: unknown seam (allowed: naming, discover, controller, helper, stub, fn_stub_synth, test)", path, seam)
+		}
+		sp := fmt.Sprintf("%s.seams[%q]", path, seam)
+		if so.Temperature != nil && (*so.Temperature < 0 || *so.Temperature > 2 || math.IsNaN(*so.Temperature)) {
+			return fmt.Errorf("%s.temperature %v out of range [0,2]", sp, *so.Temperature)
+		}
+		if so.MaxTokens < 0 {
+			return fmt.Errorf("%s.maxTokens must not be negative", sp)
+		}
+		if so.TopP != nil && (math.IsNaN(*so.TopP) || math.IsInf(*so.TopP, 0)) {
+			return fmt.Errorf("%s.topP must be finite", sp)
+		}
+		if err := ValidateReasoningOptions(so.Reasoning, sp+".reasoning"); err != nil {
+			return err
+		}
+		if err := ValidateProviderOptions(so.Provider, sp+".provider"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateReasoningOptions validates a reasoning options block.
+func ValidateReasoningOptions(r *ReasoningOptions, path string) error {
+	if r == nil {
+		return nil
+	}
+	if !ReasoningEfforts[r.Effort] {
+		return fmt.Errorf("%s.effort %q: only low, medium, high, xhigh (or empty) are allowed", path, r.Effort)
+	}
+	if r.MaxTokens < 0 {
+		return fmt.Errorf("%s.maxTokens must not be negative, got %d", path, r.MaxTokens)
+	}
+	return nil
+}
+
+// ValidateProviderOptions validates provider routing preferences.
+func ValidateProviderOptions(p *ProviderOptions, path string) error {
+	if p == nil {
+		return nil
+	}
+	for i, v := range p.Order {
+		if strings.TrimSpace(v) == "" {
+			return fmt.Errorf("%s.order[%d] must not be empty", path, i)
+		}
+	}
+	for i, v := range p.Quantizations {
+		if strings.TrimSpace(v) == "" {
+			return fmt.Errorf("%s.quantizations[%d] must not be empty", path, i)
+		}
+	}
+	return nil
+}
+
+// ValidateLLMConfig validates the top-level llm runtime section.
+func ValidateLLMConfig(l LLMConfig) error {
+	if l.MaxRunTokens < 0 {
+		return fmt.Errorf("llm.maxRunTokens must not be negative, got %d", l.MaxRunTokens)
+	}
+	if l.MaxRunCostUSD < 0 || math.IsNaN(l.MaxRunCostUSD) || math.IsInf(l.MaxRunCostUSD, 0) {
+		return fmt.Errorf("llm.maxRunCostUSD must be non-negative and finite, got %v", l.MaxRunCostUSD)
+	}
+	if time.Duration(l.AttemptTimeout) < 0 {
+		return fmt.Errorf("llm.attemptTimeout must not be negative")
+	}
+	if l.ContinuationLimit < 0 {
+		return fmt.Errorf("llm.continuationLimit must not be negative, got %d", l.ContinuationLimit)
+	}
+	if strings.ContainsRune(l.ReplayDir, '\x00') {
+		return fmt.Errorf("llm.replayDir must not contain NUL")
+	}
+	return ValidateReasoningOptions(l.ReasoningFallback, "llm.reasoningFallback")
+}
+
+var forbiddenExtraSubstrings = []string{"key", "token", "secret", "auth", "password", "credential"}
+
+// AllowedExtraKey reports whether an extra request field name passes the
+// safety allowlist (no credential-shaped keys).
+func AllowedExtraKey(k string) bool {
+	if strings.TrimSpace(k) == "" || len(k) > 64 {
+		return false
+	}
+	low := strings.ToLower(k)
+	for _, bad := range forbiddenExtraSubstrings {
+		if strings.Contains(low, bad) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateExtra validates the allowlisted extra request map: safe keys only,
+// scalar or simple JSON values (no nested maps), bounded size.
+func ValidateExtra(extra map[string]any, path string) error {
+	if len(extra) == 0 {
+		return nil
+	}
+	if len(extra) > 32 {
+		return fmt.Errorf("%s: too many keys (%d, max 32)", path, len(extra))
+	}
+	total := 0
+	for k, v := range extra {
+		if !AllowedExtraKey(k) {
+			return fmt.Errorf("%s[%q]: key is not allowed (must be non-empty, <=64 chars, and must not contain key/token/secret/auth/password/credential)", path, k)
+		}
+		switch vv := v.(type) {
+		case nil, bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, json.Number:
+			if s, ok := vv.(string); ok && len(s) > 2048 {
+				return fmt.Errorf("%s[%q]: string value too large (%d bytes, max 2048)", path, k, len(s))
+			}
+		case []any:
+			if len(vv) > 64 {
+				return fmt.Errorf("%s[%q]: list too large (%d items, max 64)", path, k, len(vv))
+			}
+			for i, item := range vv {
+				switch item.(type) {
+				case nil, bool, string, int, int64, float64, json.Number:
+				default:
+					return fmt.Errorf("%s[%q][%d]: only scalar list items are allowed", path, k, i)
+				}
+			}
+		case []string:
+			if len(vv) > 64 {
+				return fmt.Errorf("%s[%q]: list too large (%d items, max 64)", path, k, len(vv))
+			}
+		default:
+			return fmt.Errorf("%s[%q]: unsupported value type %T (only scalars and simple scalar lists are allowed)", path, k, v)
+		}
+		b, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Errorf("%s[%q]: value is not JSON-encodable: %w", path, k, err)
+		}
+		total += len(b)
+	}
+	if total > 4096 {
+		return fmt.Errorf("%s: extra values too large (%d bytes, max 4096)", path, total)
 	}
 	return nil
 }

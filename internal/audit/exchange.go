@@ -38,6 +38,24 @@ type Exchange struct {
 	CompletionTokens int  `json:"completion_tokens,omitempty"`
 	TotalTokens      int  `json:"total_tokens,omitempty"`
 	UsageEstimated   bool `json:"usage_estimated,omitempty"`
+	// Extended observability / reproducibility evidence (all additive and
+	// omitempty so older artifacts keep loading).
+	Provider             string         `json:"provider,omitempty"`
+	RequestedModel       string         `json:"requested_model,omitempty"`
+	ServedModel          string         `json:"served_model,omitempty"`
+	RequestOptions       map[string]any `json:"request_options,omitempty"`
+	HTTPStatus           int            `json:"http_status,omitempty"`
+	ElapsedMS            int64          `json:"elapsed_ms,omitempty"`
+	ReasoningTokens      int            `json:"reasoning_tokens,omitempty"`
+	ReasoningChars       int            `json:"reasoning_chars,omitempty"`
+	Reasoning            string         `json:"reasoning,omitempty"`
+	CostUSD              float64        `json:"cost_usd,omitempty"`
+	RawResponse          string         `json:"raw_response,omitempty"`
+	RawResponseTruncated bool           `json:"raw_response_truncated,omitempty"`
+	PromptSHA256         string         `json:"prompt_sha256,omitempty"`
+	OptionsSHA256        string         `json:"options_sha256,omitempty"`
+	Continuation         bool           `json:"continuation,omitempty"`
+	Origin               string         `json:"origin,omitempty"` // live | replay
 	// File overrides the default "<kind>-<name>-attempt<attempt>.json"
 	// artifact name (convert pins its unit-<id>-attempt<n> convention).
 	File string `json:"-"`

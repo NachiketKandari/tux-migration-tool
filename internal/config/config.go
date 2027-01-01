@@ -78,7 +78,8 @@ func Default() *Config {
 			},
 		},
 		Elision:     Elision{Mode: "safe"},
-		Concurrency: Concurrency{Workers: 1},
+		Concurrency: Concurrency{Workers: 1, LLMWorkers: 1},
+		LLM:         DefaultLLM(),
 		ValidateCfg: ValidateCfg{MaxRetries: 3, Compile: "auto"},
 		DB:          DB{WithGorm: false},
 		Database:    DefaultDatabase(),
@@ -165,6 +166,7 @@ type Config struct {
 	Retrieval   Retrieval    `yaml:"retrieval"`
 	Elision     Elision      `yaml:"elision"`
 	Concurrency Concurrency  `yaml:"concurrency"`
+	LLM         LLMConfig    `yaml:"llm"`
 	ValidateCfg ValidateCfg  `yaml:"validate"`
 	DB          DB           `yaml:"db"`
 	Database    Database     `yaml:"database"`
@@ -353,13 +355,115 @@ func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 // MarshalYAML renders the duration in Go notation.
 func (d Duration) MarshalYAML() (any, error) { return time.Duration(d).String(), nil }
 
+// ReasoningOptions configures provider reasoning/thinking behaviour
+// (OpenRouter/OpenAI-compatible "reasoning" request object). Enabled is a
+// pointer so an explicit false is distinguishable from "inherit"; Effort is
+// one of low|medium|high|xhigh (or empty for provider default).
+type ReasoningOptions struct {
+	Enabled   *bool  `yaml:"enabled" json:"enabled,omitempty"`
+	Effort    string `yaml:"effort" json:"effort,omitempty"`
+	MaxTokens int    `yaml:"maxTokens" json:"max_tokens,omitempty"`
+	Exclude   bool   `yaml:"exclude" json:"exclude,omitempty"`
+}
+
+// ProviderOptions configures provider routing preferences (OpenRouter-style
+// "provider" request object).
+type ProviderOptions struct {
+	Order             []string `yaml:"order" json:"order,omitempty"`
+	AllowFallbacks    *bool    `yaml:"allowFallbacks" json:"allow_fallbacks,omitempty"`
+	RequireParameters bool     `yaml:"requireParameters" json:"require_parameters,omitempty"`
+	Quantizations     []string `yaml:"quantizations" json:"quantizations,omitempty"`
+}
+
+// SeamOptions are per-seam request overrides layered over a profile's
+// requestOptions (and the run defaults). Keys are the fixed seam vocabulary
+// (naming, discover, controller, helper, stub, test, with fn_stub_synth as
+// an accepted alias for stub).
+type SeamOptions struct {
+	Temperature *float64          `yaml:"temperature"`
+	MaxTokens   int               `yaml:"maxTokens"`
+	Reasoning   *ReasoningOptions `yaml:"reasoning"`
+	Provider    *ProviderOptions  `yaml:"provider"`
+	Seed        *int              `yaml:"seed"`
+	TopP        *float64          `yaml:"topP"`
+}
+
 // RequestOptions are the per-profile generation parameters.
 type RequestOptions struct {
-	Temperature *float64 `yaml:"temperature"` // absent → inherit run.temperature
-	MaxTokens   int      `yaml:"maxTokens"`
-	Stream      bool     `yaml:"stream"`
-	Timeout     Duration `yaml:"timeout"`
-	Retries     int      `yaml:"retries"`
+	Temperature *float64               `yaml:"temperature"` // absent → inherit run.temperature
+	MaxTokens   int                    `yaml:"maxTokens"`
+	Stream      bool                   `yaml:"stream"`
+	Timeout     Duration               `yaml:"timeout"`
+	Retries     int                    `yaml:"retries"`
+	Reasoning   *ReasoningOptions      `yaml:"reasoning"`
+	Provider    *ProviderOptions       `yaml:"provider"`
+	Seed        *int                   `yaml:"seed"`
+	TopP        *float64               `yaml:"topP"`
+	Extra       map[string]any         `yaml:"extra"`
+	Seams       map[string]SeamOptions `yaml:"seams"`
+}
+
+// LLMConfig carries the run-wide LLM runtime controls: aggregate token/cost
+// budgets, per-attempt timeout, replay/audit controls, and bounded
+// continuation for truncated responses.
+type LLMConfig struct {
+	MaxRunTokens      int               `yaml:"maxRunTokens"`
+	MaxRunCostUSD     float64           `yaml:"maxRunCostUSD"`
+	AttemptTimeout    Duration          `yaml:"attemptTimeout"`
+	ReplayDir         string            `yaml:"replayDir"`
+	ReplayStrict      *bool             `yaml:"replayStrict"`
+	ContinuationLimit int               `yaml:"continuationLimit"`
+	ReasoningFallback *ReasoningOptions `yaml:"reasoningFallback"`
+}
+
+// DefaultLLM returns the stock LLM runtime controls (all limits unset,
+// replay strict by default, continuation disabled).
+func DefaultLLM() LLMConfig { return LLMConfig{} }
+
+// ResolvedOptions is the effective request shape for one profile + seam.
+// Temperature is a pointer so an explicit 0 (deterministic sampling) is
+// distinguishable from an unset value; ResolveOptions always returns a
+// non-nil pointer after applying defaults.
+type ResolvedOptions struct {
+	Temperature *float64
+	MaxTokens   int
+	Stream      bool
+	Timeout     time.Duration
+	Retries     int
+	Reasoning   *ReasoningOptions
+	Provider    *ProviderOptions
+	Seed        *int
+	TopP        *float64
+	Extra       map[string]any
+}
+
+// RunLimitsConfig is the resolved config-facing view of the run-wide LLM
+// limits (consumed by llm.NewRunLimits / llm.RunSeam wiring).
+type RunLimitsConfig struct {
+	MaxRunTokens      int
+	MaxRunCostUSD     float64
+	AttemptTimeout    time.Duration
+	ReplayDir         string
+	ReplayStrict      bool
+	ContinuationLimit int
+	ReasoningFallback *ReasoningOptions
+}
+
+// RunLimits exposes the effective run-wide LLM limits from the config.
+func (c *Config) RunLimits() RunLimitsConfig {
+	strict := true
+	if c.LLM.ReplayStrict != nil {
+		strict = *c.LLM.ReplayStrict
+	}
+	return RunLimitsConfig{
+		MaxRunTokens:      c.LLM.MaxRunTokens,
+		MaxRunCostUSD:     c.LLM.MaxRunCostUSD,
+		AttemptTimeout:    time.Duration(c.LLM.AttemptTimeout),
+		ReplayDir:         c.LLM.ReplayDir,
+		ReplayStrict:      strict,
+		ContinuationLimit: c.LLM.ContinuationLimit,
+		ReasoningFallback: c.LLM.ReasoningFallback,
+	}
 }
 
 // Model is one OpenAI-compatible endpoint profile.
@@ -433,6 +537,103 @@ func (c *Config) Merged(m *Model) (temperature float64, maxTokens int, stream bo
 	return temperature, maxTokens, stream, timeout, retries
 }
 
+// ResolvedOptions resolves the effective request options for one model
+// profile and optional seam: run defaults, overlaid by the profile's
+// requestOptions, overlaid by requestOptions.seams[seam] when present.
+func (c *Config) ResolvedOptions(m *Model, seam string) ResolvedOptions {
+	temp := c.Run.Temperature
+	r := ResolvedOptions{
+		Temperature: &temp,
+		MaxTokens:   c.Run.MaxOutputTokens,
+		Timeout:     120 * time.Second,
+	}
+	if m != nil {
+		o := m.Options
+		if o.Temperature != nil {
+			t := *o.Temperature
+			r.Temperature = &t
+		}
+		if o.MaxTokens > 0 {
+			r.MaxTokens = o.MaxTokens
+		}
+		r.Stream = o.Stream
+		if time.Duration(o.Timeout) > 0 {
+			r.Timeout = time.Duration(o.Timeout)
+		}
+		r.Retries = o.Retries
+		r.Reasoning = o.Reasoning
+		r.Provider = o.Provider
+		r.Seed = o.Seed
+		r.TopP = o.TopP
+		r.Extra = cloneExtra(o.Extra)
+		if seam != "" && len(o.Seams) > 0 {
+			if so, ok := lookupSeam(o.Seams, seam); ok {
+				if so.Temperature != nil {
+					t := *so.Temperature
+					r.Temperature = &t
+				}
+				if so.MaxTokens > 0 {
+					r.MaxTokens = so.MaxTokens
+				}
+				if so.Reasoning != nil {
+					r.Reasoning = so.Reasoning
+				}
+				if so.Provider != nil {
+					r.Provider = so.Provider
+				}
+				if so.Seed != nil {
+					r.Seed = so.Seed
+				}
+				if so.TopP != nil {
+					r.TopP = so.TopP
+				}
+			}
+		}
+	}
+	return r
+}
+
+// ResolveOptions is the pointer-receiver alias for ResolvedOptions used by
+// the LLM client and wiring.
+func (c *Config) ResolveOptions(m *Model, seam string) ResolvedOptions {
+	return c.ResolvedOptions(m, seam)
+}
+
+func lookupSeam(seams map[string]SeamOptions, seam string) (SeamOptions, bool) {
+	if so, ok := seams[seam]; ok {
+		return so, true
+	}
+	// fn_stub_synth and stub are aliases for the same seam.
+	if seam == "stub" || seam == "fn_stub_synth" {
+		alt := "fn_stub_synth"
+		if seam == "fn_stub_synth" {
+			alt = "stub"
+		}
+		if so, ok := seams[alt]; ok {
+			return so, true
+		}
+	}
+	return SeamOptions{}, false
+}
+
+func cloneExtra(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// EffectiveOptions returns the legacy merged tuple plus the extended
+// resolved options for a profile + seam.
+func (c *Config) EffectiveOptions(m *Model, seam string) (temperature *float64, maxTokens int, stream bool, timeout time.Duration, retries int, reasoning *ReasoningOptions, provider *ProviderOptions, seed *int, topP *float64, extra map[string]any) {
+	r := c.ResolvedOptions(m, seam)
+	return r.Temperature, r.MaxTokens, r.Stream, r.Timeout, r.Retries, r.Reasoning, r.Provider, r.Seed, r.TopP, r.Extra
+}
+
 // Retrieval toggles the deferred retriever seam (OQ1). RESERVED — no
 // engine reads this section; the schema is validated so existing configs
 // load, and the README documents it as disabled. Wiring it is a deliberate
@@ -449,9 +650,11 @@ type Elision struct {
 	Mode string `yaml:"mode"`
 }
 
-// Concurrency is the opt-in DB-unit worker count (pipeline-three-parts 2b).
+// Concurrency is the opt-in DB-unit worker count (pipeline-three-parts 2b)
+// plus the separate bounded LLM worker count.
 type Concurrency struct {
-	Workers int `yaml:"workers"`
+	Workers    int `yaml:"workers"`
+	LLMWorkers int `yaml:"llmWorkers"`
 }
 
 // DB carries the generated DB-layer shape options.
