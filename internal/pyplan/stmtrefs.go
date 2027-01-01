@@ -15,8 +15,8 @@ import (
 // pair is skipped: the rebuild method is called once, at the insert site.
 //
 // all is the file's full query list, including duplicates. The flow carries
-// only unique statements, so a second identical UPDATE (BAT_DEMO_RETURNS has
-// two UPDATE DEMO_RET_MSTR sites) would otherwise have no call site and the
+// only unique statements, so a second identical UPDATE (BAT_SAMPLE_RETURNS has
+// two UPDATE SAMPLE_RET_MSTR sites) would otherwise have no call site and the
 // emitted service would show it as unmapped. A duplicate is bound to the ID
 // of the statement it folded into, which is the repository method that owns
 // both sites.

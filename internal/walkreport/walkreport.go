@@ -47,14 +47,16 @@ import (
 // hiding both under a single bucket.
 const (
 	// ReasonHelperArgUnresolved is a fn-helper call argument passed a zero
-	// value because no request field matched the helper's declared
-	// parameter name. detHelperCalls in internal/gen emits these; it
-	// resolves by parameter name only and never consults the call site.
+	// value because neither the call-site argument nor the legacy parameter
+	// name resolved to a request field, row field, local or literal.
+	// detHelperCalls in internal/gen emits these; P1 added positional
+	// call-site binding, so the remaining count is genuinely unresolved
+	// provenance rather than a parameter-name mismatch.
 	//
-	// This is the corpus's dominant gap: 345 of the 423 TODOs on
-	// dummyPipelineTest — all 15 params of FnFindDummyProfile and
-	// FnSaveDummyProfile across 23 endpoints. P1's provenance index targets
-	// exactly this code, so its count is the primary KPI for that phase.
+	// This was the corpus's dominant gap: 345 of the 423 TODOs on the
+	// local sample pipeline — all 15 params of FnFindSampleItem and
+	// FnSaveItem across 23 endpoints. Its count remains the primary KPI for
+	// provenance work.
 	ReasonHelperArgUnresolved = "R-HELPER-ARG-UNRESOLVED"
 
 	// ReasonStoreArgUnresolved is a store-call argument passed a zero value
@@ -75,7 +77,7 @@ const (
 	// ReasonNoStoreCalls is a fn helper whose body rendered empty: the
 	// emitter understood the helper and produced no statements for it.
 	// internal/gen emits this as NoStoreCallsMark; on the corpus it is
-	// FnFindDummyProfile, whose C body is FML plus tpcall with no SQL, so
+	// FnFindSampleItem, whose C body is FML plus tpcall with no SQL, so
 	// there is no store call to project and the old output was a bare
 	// `return 0` that read like an intentional no-op.
 	//
@@ -94,7 +96,7 @@ const (
 	// (detFnCallArgs vs detHelperCalls), so a merged bucket would let P2
 	// report a drop that is really only one of the two.
 	//
-	// These only appeared once P2 rendered FnSaveDummyProfile's body — before
+	// These only appeared once P2 rendered FnSaveItem's body — before
 	// that the nested call was invisible, so this code had no population at
 	// all. The census surfaced the shape as R-UNCLASSIFIED rather than
 	// quietly absorbing it, which is the escape hatch earning its keep.
@@ -148,9 +150,9 @@ const (
 	// It is NOT a defect. It is the honest classification of a read the C
 	// performs for its own sake: a lookup whose value feeds a later store
 	// call's argument or a helper, or whose result exists only for its
-	// error check. getUacUsrAccnts is the corpus example — 22 of the 23
+	// error check. getSampleItem is the corpus example — 22 of the 23
 	// endpoints read it, and every one of them then passes
-	// getUacUsrAccnts.UrfUsrId.String into a later call.
+	// getSampleItem.SampleId.String into a later call.
 	//
 	// It exists because "has no response-field match" was doing two jobs.
 	// A read that feeds nothing looked identical to a read that should have
@@ -218,21 +220,21 @@ var AllReasons = []string{
 }
 
 var (
-	// helperArgRe matches "FnSaveDummyProfile(sql_urf_eq_growth_asset_prcnt):
+	// helperArgRe matches "FnSaveItem(sql_sample_field):
 	// no request-field provenance — …". Anchored on the parenthesised
 	// snake_case parameter, which is what separates a helper call site from
 	// a store call site: the store form spells the same parameter as
 	// Go.Param in lowerCamel.
 	helperArgRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*\([a-z][a-z0-9_]*\): no request-field provenance`)
 
-	// storeArgRe matches "UpdateUrfUsrDummyProf.dUrfDebtPrsrvAssetPrcnt: no
-	// request-field provenance for "d_urf_debt_prsrv_asset_prcnt" — …".
+	// storeArgRe matches "SampleRecord.dSampleField: no
+	// request-field provenance for "d_sample_field" — …".
 	// Go method name, then the parameter as the emitter spells it.
 	//
 	// The parameter class is [A-Za-z] rather than [a-z] because the emitter
 	// passes the C name through verbatim, and the corpus contains store
-	// params that are not lowerCamel at all — GetGetUrfDtls.MI and
-	// GetGetUrfDtls.SS, where MI and SS are the C identifiers. A [a-z]
+	// params that are not lowerCamel at all — GetSampleDetails.MI and
+	// GetSampleDetails.SS, where MI and SS are the C identifiers. A [a-z]
 	// anchor here silently pushed those two into R-UNCLASSIFIED.
 	storeArgRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*: no request-field provenance`)
 
@@ -244,20 +246,20 @@ var (
 	// read in the walk produces. The gap is the same zero value either way,
 	// which is why the code is unchanged; the count is not, which is why the
 	// message is.
-	rowSourceRe = regexp.MustCompile(`^response fields without row source\b`)
+	rowSourceRe = regexp.MustCompile(`^(response fields without row source|no row source — response fields are zero values)\b`)
 
-	// responseRoleRe matches "getUacUsrAccnts (UacUsrAccnts) has no
+	// responseRoleRe matches "getSampleItem (SampleItem) has no
 	// response-field match — kept for its error check; …".
 	responseRoleRe = regexp.MustCompile(`^[a-z][A-Za-z0-9]* \([A-Za-z][A-Za-z0-9]*\) has no response-field match`)
 
 	// noStoreCallsRe matches the empty-helper-body marker internal/gen emits
-	// as "R-NO-STORE-CALLS: FnFindDummyProfile — the helper body rendered
+	// as "R-NO-STORE-CALLS: FnFindSampleItem — the helper body rendered
 	// empty; …". It is anchored on the code itself rather than on the prose
 	// after it: the prose is the human-readable half and may be reworded
 	// without the gap changing, whereas the code is what the census tracks.
 	noStoreCallsRe = regexp.MustCompile(`^` + ReasonNoStoreCalls + `\b`)
 
-	// nestedHelperArgRe matches "FnInsertIntoUra(c_ura_user_id): no
+	// nestedHelperArgRe matches "FnInsertItem(c_item_id): no
 	// helper-param provenance — zero value passed; LLM maps it". It is the
 	// nested-call counterpart of helperArgRe and differs only in that last
 	// phrase, which is deliberate: the emitter distinguishes the two sites
@@ -266,7 +268,7 @@ var (
 		`^[A-Za-z][A-Za-z0-9_]*\([a-zA-Z][a-zA-Z0-9_]*\): no helper-param provenance`)
 
 	// controlFlowRe matches the summary line gen emits as
-	// "R-CONTROL-FLOW-NOT-RENDERED: FnSaveDummyProfile — 21 of 32 branch/loop
+	// "R-CONTROL-FLOW-NOT-RENDERED: FnSaveItem — 21 of 32 branch/loop
 	// constructs …". The per-construct lines beneath it start with
 	// "//   legacy", so they read as detail under this one gap rather than as
 	// gaps of their own: a caller wants "this method is missing 21
@@ -274,21 +276,21 @@ var (
 	controlFlowRe = regexp.MustCompile(`^` + ReasonControlFlowNotRendered + `\b`)
 
 	// callOutsideGuardRe matches gen's "R-CALL-OUTSIDE-ITS-GUARD:
-	// FnInsertIntoUra at line 4707 is emitted unconditionally, but the legacy
-	// source guards it with the branch at line 4704 (c_flg_using == 'A') …".
+	// FnInsertItem at line 4707 is emitted unconditionally, but the legacy
+	// source guards it with the branch at line 4704 (sample_flag == 'A') …".
 	// The guard's line and condition live in the message rather than the
 	// marker so one gap can name the specific misplacement instead of only
 	// the callee.
 	callOutsideGuardRe = regexp.MustCompile(`^` + ReasonCallOutsideItsGuard + `\b`)
 
-	// tpcallRe matches gen's `R-TPCALL: tpcall calls "SVC_NETWORTH" at legacy
+	// tpcallRe matches gen's `R-TPCALL: tpcall calls "SVC_EXAMPLE" at legacy
 	// line 4393 — a call into another service is not rendered; …`. The callee
 	// and line ride in the message so a gap names the specific dropped call
 	// rather than only the helper it sits in.
-	tpcallRe = regexp.MustCompile(`^` + ReasonTPCallNotRendered + `\b`)
+	tpcallRe = regexp.MustCompile(`^(` + ReasonTPCallNotRendered + `\b|tpcall .+ site omitted)`)
 
-	// responseReadKeptRe matches gen's "R-RESPONSE-READ-KEPT: getDual
-	// (Dual) feeds no response field — the walk keeps it for its own sake;
+	// responseReadKeptRe matches gen's "R-RESPONSE-READ-KEPT: getSampleItem
+	// (SampleItem) feeds no response field — the walk keeps it for its own sake;
 	// …". Anchored on the code, like the other register-marked shapes, so
 	// the prose after the colon can be reworded without moving the count.
 	responseReadKeptRe = regexp.MustCompile(`^` + ReasonResponseReadKept + `\b`)

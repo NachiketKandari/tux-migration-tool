@@ -11,10 +11,10 @@ A suite uses four things:
     import sys
     from services._test_support.harness import Suite, DatabaseRouter, DbMode, load, normalise
 
-    M = load("bat_t_account.py")                # import by path, fakes injected
+    M = load("bat_t_item.py")                # import by path, fakes injected
     router = DatabaseRouter(pending=[row])      # rows served to SELECTs, FIFO
-    repo = M.TAccountRepository(router)         # the real generated code runs
-    suite = Suite("bat_t_account")
+    repo = M.TItemRepository(router)         # the real generated code runs
+    suite = Suite("bat_t_item")
     ...
     sys.exit(suite.finish())
 
@@ -195,7 +195,7 @@ class DatabaseRouter:
     `rowid` is what RETURNING binds receive; `rowcount` answers DML.
     """
 
-    def __init__(self, pending=(), rowid="AAAPecAAEAAAACHAAA", fail_on=None, rowcount=1):
+    def __init__(self, pending=(), rowid="FAKE-ROWID", fail_on=None, rowcount=1):
         self.pending = list(pending)
         self.rowid = rowid
         self.fail_on = fail_on

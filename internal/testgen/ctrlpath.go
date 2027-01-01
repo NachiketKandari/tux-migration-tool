@@ -15,13 +15,13 @@ import (
 //
 //   - GetDB() is a store call that runs no SQL, so it can never appear in a
 //     log. It was therefore never expected, and the generated Success case
-//     died on "Unexpected call to GetDB" before reaching AddQuestion, whose
+//     died on "Unexpected call to GetDB" before reaching CreateRecord, whose
 //     own expectation then went unmet. The fix is not a special case: GetDB
 //     is an ordinary step of the success path, and a path model includes it
 //     only on the paths that reach it.
 //
-//   - Which calls run is PATH-DEPENDENT. In AddQuestion the body returns
-//     before ExecTransaction when QuestionNumberExists reports a duplicate,
+//   - Which calls run is PATH-DEPENDENT. In CreateRecord the body returns
+//     before ExecTransaction when RecordNumberExists reports a duplicate,
 //     so a globally-always-expect-GetDB rule is exactly as wrong as the
 //     current never-expect-it rule. Only the path decides.
 //
@@ -36,7 +36,7 @@ type pathCall struct {
 
 	// Times is the gomock .Times() count as source text, empty for the
 	// default of one. It is an expression, not a number, because the trip
-	// count is a property of the CASE: `for index := range len(request.AnswerID)`
+	// count is a property of the CASE: `for index := range len(request.ItemID)`
 	// runs once per element, and the case decides how many there are.
 	Times string
 
@@ -282,7 +282,7 @@ func (b *ctrlPathBuilder) branch(st *ast.IfStmt, trip string) bool {
 // emitErrPaths emits the paths taken when the guarded call returns an error.
 //
 // A guard that tests `errors.Is(err, sql.ErrNoRows)` has two distinct error
-// paths, not one. That is the upsert shape the corpus uses in AssessQnA, and
+// paths, not one. That is the upsert shape the corpus uses in SubmitReview, and
 // collapsing it to a single generic failure loses the recovery calls:
 // emitting ONLY the generic path drops the Insert call the body really makes,
 // and emitting ONLY the sentinel path claims the method stops there when it
@@ -366,7 +366,7 @@ func (b *ctrlPathBuilder) isErrNoRowsCheck(cond ast.Expr) bool {
 }
 
 // businessErrorMsg returns the literal a guard body returns, e.g.
-// `return "", errors.New("Question number must be unique...")`.
+// `return "", errors.New("Record number must be unique...")`.
 func businessErrorMsg(body *ast.BlockStmt) string {
 	if body == nil {
 		return ""
@@ -477,8 +477,8 @@ func tripExpr(x ast.Expr) string {
 	if x == nil {
 		return ""
 	}
-	// `for index := range len(request.AnswerID)` and
-	// `for _, q := range request.QnA` both range over request fields.
+	// `for index := range len(request.ItemID)` and
+	// `for _, q := range request.Items` both range over request fields.
 	var e ast.Expr = x
 	if call, ok := x.(*ast.CallExpr); ok {
 		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "len" && len(call.Args) == 1 {
@@ -529,8 +529,8 @@ func (b *ctrlPathBuilder) storeCallFrom(e ast.Expr, trip string) (pathCall, bool
 }
 
 // isStoreField recognises the store field on a controller receiver. The corpus
-// uses more than one name: AddQuestion calls c.store, AssessQnA calls both
-// c.store and c.userStore, and the suite mocks both through one field.
+// uses more than one name: CreateRecord calls c.store, SubmitReview calls both
+// c.store and c.recordStore, and the suite mocks both through one field.
 func isStoreField(name string) bool {
 	return name == "store" || strings.HasSuffix(name, "Store")
 }

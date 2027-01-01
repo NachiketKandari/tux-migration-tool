@@ -199,10 +199,16 @@ func discoverCore(ctx context.Context, target, out string, stdout bool, cfg *con
 		} else {
 			candidates := flow.Discover(tree, f.Conditions)
 			if len(candidates) == 0 {
-				fmt.Printf("- %s: no API candidates found (%d conditions inspected, no dispatch axis)\n", f.Entry, len(f.Conditions))
-				continue
+				if whole, ok := flow.WholeBodyCandidate(tree); ok {
+					candidates = []flow.Candidate{whole}
+					fmt.Printf("- %s: no dispatch axis — whole-body endpoint fallback (%d conditions inspected, no branch candidate)\n", f.Entry, len(f.Conditions))
+				} else {
+					fmt.Printf("- %s: no API candidates found (%d conditions inspected, no dispatch axis)\n", f.Entry, len(f.Conditions))
+					continue
+				}
+			} else {
+				fmt.Printf("- %s: no dispatch axis — condition-based discovery\n", f.Entry)
 			}
-			fmt.Printf("- %s: no dispatch axis — condition-based discovery\n", f.Entry)
 			printReturnCrossCheck(tree, facts, f)
 			aiNames := aiNameEndpoints(ctx, log, client, bd, f, tree, candidates, src, rec)
 			draft = renderDraft(f, candidates, dirMode, aiNames, svc)
@@ -335,7 +341,8 @@ func renderDraft(f *ir.File, candidates []flow.Candidate, dirMode bool, aiNames 
 	sb.WriteString("# HOW TO USE: names/routes below are suggested defaults — review them\n")
 	sb.WriteString("# (or delete entries you do not want), optionally set module/readDBs,\n")
 	sb.WriteString("# then convertgo. A condition you omit stays logic-only. `condition:` is\n")
-	sb.WriteString("# the top-level inventory index; `conditionRef:` is a nested block.\n")
+	sb.WriteString("# the top-level inventory index; `conditionRef:` is a nested block or\n")
+	sb.WriteString("# `whole` (the linear-service whole-entry-body fallback).\n")
 	sb.WriteString("\n")
 	if dirMode {
 		fmt.Fprintf(&sb, "source: %s\n", entry)
@@ -349,12 +356,28 @@ func renderDraft(f *ir.File, candidates []flow.Candidate, dirMode bool, aiNames 
 	for _, c := range candidates {
 		n := strings.SplitN(strings.TrimPrefix(c.Key, "c"), ".", 2)[0]
 		var idx int
-		fmt.Sscanf(n, "%d", &idx)
+		if c.Key != flow.WholeBodyRef {
+			fmt.Sscanf(n, "%d", &idx)
+		}
 		if _, ok := mapped[idx]; !ok {
 			mapped[idx] = c.Key
 		}
 	}
 	for _, c := range candidates {
+		if c.Key == flow.WholeBodyRef {
+			fmt.Fprintf(&sb, "  - conditionRef: %-12s # whole entry body, lines %d-%d | reads: %s | writes: %s",
+				c.Key, c.StartLine, c.EndLine,
+				fieldsOrDash(c.Gets), fieldsOrDash(c.Adds))
+			if len(c.QueryIDs) > 0 {
+				fmt.Fprintf(&sb, " | queries: %s", strings.Join(c.QueryIDs, ","))
+			}
+			if len(c.Codes) > 0 {
+				fmt.Fprintf(&sb, " | error codes: %s", strings.Join(c.Codes, ","))
+			}
+			sb.WriteString("\n")
+			writeSuggestion(&sb, aiNames[c.Key])
+			continue
+		}
 		if strings.Contains(c.Key, ".") {
 			fmt.Fprintf(&sb, "  - conditionRef: %-12s # nested block, lines %d-%d | reads: %s | writes: %s",
 				c.Key, c.StartLine, c.EndLine,
@@ -541,7 +564,7 @@ func renderScenarioDraft(f *ir.File, axis *flow.DispatchAxis, scens []*flow.Scen
 	return sb.String()
 }
 
-// scenarioRefValue renders the draft's scenarioRef value ("trn_cd=A").
+// scenarioRefValue renders the draft's scenarioRef value ("sample_cd=A").
 func scenarioRefValue(sc *flow.Scenario) string {
 	return sc.Var + "=" + sc.Value
 }

@@ -42,8 +42,8 @@ type Endpoint struct {
 type Mapping struct {
 	Source string `yaml:"source"` // dir-mode: the entry .pc file this mapping converts
 
-	Namespace  string `yaml:"namespace"`  // root namespace (e.g. AcmeBackendApi)
-	Area       string `yaml:"area"`       // dotted area under the root (e.g. AcmeApplication.CustomerAuthenticate)
+	Namespace  string `yaml:"namespace"`  // root namespace (e.g. SampleBackendApi)
+	Area       string `yaml:"area"`       // dotted area under the root (e.g. SampleApplication.SampleFeature)
 	Component  string `yaml:"component"`  // class stem: <Component>Controller/Service/Repository/Queries/DTO
 	ApiVersion string `yaml:"apiVersion"` // [ApiVersion("1.0")] — default 1.0
 	RequestDTO string `yaml:"requestDTO"` // shared request type the actions take (default object)
@@ -52,7 +52,7 @@ type Mapping struct {
 	Endpoints []Endpoint `yaml:"endpoints"`
 
 	// RequestFields maps a bind host var to the request property that
-	// supplies it (sql_customer_no: MobileNo → request.MobileNo).
+	// supplies it (sql_record_no: ItemNo → request.ItemNo).
 	RequestFields map[string]string `yaml:"requestFields"`
 	// ParamNames maps a bind host var to the named Oracle parameter
 	// (defaults to the request property, else a deterministic name).

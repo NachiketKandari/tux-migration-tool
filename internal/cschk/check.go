@@ -259,7 +259,7 @@ func normalizeSQL(sql string) string {
 // render is deterministic).
 // countOracleParams counts the OracleParameter constructions inside the
 // repo method that calls the query's const. The count is method-scoped: a
-// merged endpoint's queries can share a bind name (two PX_COMPANIES shapes
+// merged endpoint's queries can share a bind name (two SAMPLE_ENTITIES shapes
 // both bind c_enable_d2u_flg), and a file-wide count would double.
 func countOracleParams(content string, qp csplan.QueryPlan) int {
 	idx := strings.Index(content, "."+qp.Name+",")

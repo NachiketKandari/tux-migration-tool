@@ -27,7 +27,7 @@ Usage::
     externals.call_batch("bat_t_followup", inputs=NO_INPUTS)
     externals.call_batch("bat_t_archive", inputs={"process_date": day},
                          mode="detached")
-    externals.call_service("SVC_TARGET", payload={"account_key": key},
+    externals.call_service("SVC_TARGET", payload={"item_key": key},
                            async_=True, no_tran=True, required=False)
     externals.run_script("mail", args=["job_failure"])
 """

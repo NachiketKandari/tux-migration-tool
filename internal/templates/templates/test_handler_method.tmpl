@@ -85,7 +85,7 @@ func (suite *{{.SuiteName}}) Test{{.Name}}() {
 					// nil check is on the dereferenced value: that is where
 					// the nil pointer or nil slice lives. Asserting on the
 					// pointer itself was "Expected nil, but got:
-					// (**models.AssessQnAResponse)(0x…)" on every empty case.
+					// (**models.SubmitReviewResponse)(0x…)" on every empty case.
 					assert.Nil(t, *actualResponse)
 				} else {
 					assert.Equal(t, testCase.mockInput[0], *actualResponse)

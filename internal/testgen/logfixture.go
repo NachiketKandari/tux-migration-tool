@@ -265,7 +265,7 @@ func (l *LogFixtureSource) FieldValues(structName string) [][2]string {
 // The declared type always comes from the models inventory — the log records
 // JSON, which carries no Go type — but the VALUE comes from the log when it
 // holds one. That is the whole point of the log route: a logged
-// AnswerID: ["a","b"] is real fixture data, and rendering it as a scalar
+// ItemID: ["a","b"] is real fixture data, and rendering it as a scalar
 // placeholder would throw away the realism the log exists to supply.
 //
 // A logged array whose elements do not fit the declared element type is

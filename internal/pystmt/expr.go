@@ -13,20 +13,20 @@ import (
 // this corpus — a call argument list, an assignment right-hand side, a for
 // header. Its grammar rejects arithmetic continuation by design
 // (`pred.parseCmp` fails on `+ - * / ? :`), so
-// `TO_DATE(:tmp_strt_date,'DD-MM-YYYY')+1` or `mnth_val[i_row][j]>0` would
+// `TO_DATE(:sample_date,'DD-MM-YYYY')+1` or `sample_val[i_row][j]>0` would
 // arrive as one opaque Raw string. So conditions keep `pred.Expr` and
 // everything else gets the tree below.
 //
 // The parser is a precedence climber over C's operator table, with two
 // constructs that this corpus cannot do without:
 //
-//   - **Casts.** `(char *)c_strt_date`, `(TPINIT*)tpalloc(…)`, `(long)i`. Without
+//   - **Casts.** `(char *)c_sample_date`, `(TPINIT*)tpalloc(…)`, `(long)i`. Without
 //     cast handling roughly half the argument expressions here degrade to Raw,
 //     which would make the IR a string table again. A parenthesised run of
 //     type words and `*` is a cast; anything with an operator or a comma
 //     inside is a grouping paren.
-//   - **Subscript and member chains.** `mnth_val[i_row][j]`, `c_Event_msg`,
-//     `ptr_tpinfo->grpname`, `sql_msi_intvl_start_dt.arr` are how this batch
+//   - **Subscript and member chains.** `sample_val[i_row][j]`, `c_event_msg`,
+//     `ptr_sample->group_name`, `sql_sample_start_dt.arr` are how this batch
 //     reads arrays and Pro*C structs. They are the shape every loop bound and
 //     debug log in the file is written in.
 //
@@ -52,7 +52,7 @@ const (
 // Expr is one node. Which fields are set depends on Kind:
 //
 //	ident  Name              lit     Text
-//	index  L, Args[0]        member  L, Name (`.arr` / `->grpname`)
+//	index  L, Args[0]        member  L, Name (`.arr` / `->field`)
 //	call   Name, Args        cast    Name (type), L
 //	unary  Op, L             binary  Op, L, R
 //	assign Op, L, R          ternary L, Args[0] (then), Args[1] (else)

@@ -12,7 +12,7 @@ import type { ScenarioBundle } from "@/lib/jobs";
 import { previewFilter, type FilterPreview } from "@/lib/api-client";
 
 function parseScenarioName(name: string): { key: string; value: string } {
-  // SVC_X.trn_cd_A.pc → key "trn_cd=A"
+  // SVC_X.sample_cd_A.pc → key "sample_cd=A"
   const base = name.replace(/\.pc$/i, "");
   const dot = base.indexOf(".");
   const rest = dot >= 0 ? base.slice(dot + 1) : base;
@@ -208,7 +208,7 @@ export function ScenarioExplorer({
               Scenarios — one slice per dispatch value
             </CardTitle>
             <CardDescription>
-              The entry folds on its dispatch axis (e.g. trn_cd). Each arm becomes an isolated slice with its own
+              The entry folds on its dispatch axis (e.g. sample_cd). Each arm becomes an isolated slice with its own
               FML census and queries — the unit a mapping endpoint covers.
             </CardDescription>
           </CardHeader>

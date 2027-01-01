@@ -31,7 +31,7 @@ var ansiRe = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 
 // logCallerRe recognizes service callers:
 //
-//	root-folder/pkg/services/dummyprofile/db.(*store).ViewQuestions
+//	root-folder/pkg/services/sample/db.(*store).ListRecords
 //	root-folder/pkg/services/item/controller.(itemController).ItemList
 //
 // Service segment and layer are captured for matching; receiver name and
@@ -50,8 +50,8 @@ type LogCaller struct {
 }
 
 // LogDBCall is one db-layer call inside a trace. HasVal reports whether the
-// line carried a result payload; Key names the payload key (`result:`,
-// `QuestionID:`, `Exists:`, …) and Raw is its JSON value.
+// line carried a result payload; Key names the payload key (`result:`, `<key>:`,
+// …) and Raw is its JSON value.
 type LogDBCall struct {
 	Method string
 	Key    string
@@ -113,7 +113,7 @@ func (t *LogTrace) ErrorFor(service, method string) (string, bool) {
 }
 
 // ErrorForLayer is ErrorFor restricted to one layer when layer != "" — the
-// same method name lives in every layer (ViewQuestions is handler,
+// same method name lives in every layer (ListRecords is handler,
 // controller and db), so method-level error attribution must pin the layer.
 func (t *LogTrace) ErrorForLayer(service, layer, method string) (string, bool) {
 	for _, e := range t.Errors {
@@ -247,7 +247,7 @@ func ParseLog(name string, data []byte) *LogData {
 // entry debug line (message == method name) opens a call, a result line
 // attaches its payload, and the next entry or the next valued line opens the
 // following call. DML calls log only entry + progress messages, repeat-result
-// reads (GetMarks) log only payload lines — both come out one-per-call.
+// reads (GetItem) log only payload lines — both come out one-per-call.
 func mergeDBCalls(method string, calls []LogDBCall) []LogDBCall {
 	var out []LogDBCall
 	for _, c := range calls {
@@ -340,16 +340,12 @@ func payloadRequestID(payload map[string]json.RawMessage) (string, bool) {
 // keys win in a fixed order (deterministic); any other single non-control key
 // is accepted so method-specific probes (a future `Count:` etc.) still work.
 func logDBValue(payload map[string]json.RawMessage) (string, json.RawMessage, bool) {
-	for _, key := range []string{"result:", "QuestionID:", "Exists:"} {
-		if raw, ok := payload[key]; ok {
-			return key, raw, true
-		}
+	if raw, ok := payload["result:"]; ok {
+		return "result:", raw, true
 	}
 	var extra []string
 	for k := range payload {
-		switch k {
-		case "requestID", "matchAccount":
-		default:
+		if k != "requestID" {
 			extra = append(extra, k)
 		}
 	}

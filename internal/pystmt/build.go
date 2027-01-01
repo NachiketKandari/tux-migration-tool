@@ -149,7 +149,7 @@ type region struct {
 	// bodyCol is the 1-based column the first body statement starts at, and 0
 	// when it starts at the line's first code column. It is non-zero only for
 	// an unbraced arm whose body shares the header's line
-	// (`if(strcmp(…)=="M00") i_row=0;`) — 24 of those on dtcmpt.pc. Without
+	// (`if(strcmp(…)=="A00") i_row=0;`) — 24 of those on the sample source. Without
 	// it the region's first line is classified from the line's first code
 	// column, which is the `if` itself, so the arm's body reads as the whole
 	// header and the assignment it was supposed to carry is never seen.
@@ -229,7 +229,7 @@ func (b *builder) function(fn *scanner.FunctionDef) Func {
 }
 
 // params collects the function's parameters from the scanner's Param records.
-// A signature may wrap: fn_helper.pc:44-45 puts five parameters on the first
+// A signature may wrap: sample.pc:44-45 puts five parameters on the first
 // line and four more on the next. Filtering on StartLine alone silently
 // dropped the continuation, and the emitted service then read parameters it
 // never declared. The body's opening brace is the upper bound.
@@ -389,11 +389,11 @@ func contains(outerStart, outerEnd, start, end int) bool {
 
 // branchRegions builds one region per if/else-if/else arm.
 //
-// An unbraced arm (`if(strcmp(…)=="M00") i_row=0;`, 24 of them on dtcmpt.pc)
+// An unbraced arm (`if(strcmp(…)=="A00") i_row=0;`, 24 of them on the sample source)
 // has no BlockStart/BlockEnd from the scanner — the field is 0. Its body is
 // whatever single statement follows the header's closing paren, on the same
 // line or the next. Deriving that extent here is what keeps the 24
-// frequency-ladder assignments inside their arms instead of leaking them into
+// assignments inside their arms instead of leaking them into
 // the enclosing loop body.
 func (b *builder) branchRegions(fn *scanner.FunctionDef, start, end int) []*region {
 	var out []*region
@@ -440,7 +440,7 @@ func chainOf(k scanner.BranchKind) Chain {
 // unbracedBody finds the single statement that is an unbraced arm's body, and
 // the column it starts at on that line (0 when the body is on a later line).
 //
-// The column matters: `if(strcmp(…)=="M00") i_row=0;` puts the header and the
+// The column matters: `if(strcmp(…)=="A00") i_row=0;` puts the header and the
 // body on one line, and classifying from the line's first code column reads
 // the header as the statement. It is 1-based and points just past the closing
 // paren, so the caller records it as the region's bodyCol.
@@ -603,8 +603,8 @@ func condOf(text string) *pred.Expr {
 // region per switch and per case label inside it.
 //
 // It does NOT use SourceFacts.Switches. That field is declared additive but
-// arrives empty on dtcmpt.pc even though the file has
-// `switch(sql_msi_intvl_sch_typ)` at :386 with four arms — a skeleton built
+// arrives empty on the sample source even though the file has
+// `switch(sample_type)` at :386 with four arms — a skeleton built
 // from it would omit the exact dispatch whose 'D' arm is the §6.2 defect. The
 // scan below is the same decision pycensus makes, for the same reason, and it
 // is why the IR and the census agree on the arm count.
@@ -670,8 +670,8 @@ func (b *builder) switchHeader(line int) (string, bool) {
 //
 // An arm's extent is its own brace block when it has one, and otherwise the
 // run of lines up to the next label or the switch's closing brace. The
-// unbraced case is not hypothetical: dtcmpt.pc:1259's `default :` is followed
-// by two statements and no braces at all, and a parser that assumed braces
+// unbraced case is not hypothetical: the sample source's `default :` is
+// followed by two statements and no braces at all, and a parser that assumed braces
 // would attribute them to nothing.
 func (b *builder) armRegions(head, close int) []*region {
 	var labels []armLabel
@@ -1174,7 +1174,7 @@ func (b *builder) noteRange(from, to int) {
 }
 
 // callAt returns the scanner's call fact starting at a line, or nil. Only the
-// leftmost fact is considered: `strcpy(x, tuxgetenv("ORA_GRP"))` records two
+// leftmost fact is considered: `strcpy(x, tuxgetenv("APP_GRP"))` records two
 // calls on one line, and the statement is the outer one.
 func (b *builder) callAt(line int) *scanner.FunctionCall {
 	var best *scanner.FunctionCall
@@ -1220,7 +1220,7 @@ func (b *builder) claimCondition(line, col int) {
 //
 // The fallback is not redundant. The scanner's vocabulary deliberately excludes
 // pointer declarations (`walk.go`: "pointer declarations are not VarDecls"), so
-// `TPINIT* ptr_tpinfo;` at dtcmpt.pc:101 has no fact at all; a skeleton that
+// `TPINIT* ptr_sample;` has no fact at all; a skeleton that
 // trusted the fact alone would report that line as unaccounted — which is
 // exactly the kind of residue the census exists to make visible rather than
 // absorb.
@@ -1287,7 +1287,7 @@ func isAllCapsWord(word string) bool {
 // Every key is lowercase: the lookup lowercases its probe, so a mixed-case key
 // here can never match. That is not a cosmetic slip — `TPINIT` used to be
 // spelled in caps and was therefore unreachable, which turned
-// `TPINIT* ptr_tpinfo;` into an unclassified expression and hid a real
+// `TPINIT* ptr_sample;` into an unclassified expression and hid a real
 // declaration from the accounting entirely.
 var declHeads = map[string]bool{
 	"char": true, "short": true, "int": true, "long": true,

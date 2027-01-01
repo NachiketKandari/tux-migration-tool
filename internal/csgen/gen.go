@@ -114,8 +114,8 @@ type QData struct {
 	MethodName string // repo method
 	SQL        string
 	Params     []csplan.Param
-	SigArgs    string // "string MobileNo, " ("" when none)
-	Args       string // "request.MobileNo, " ("" when none)
+	SigArgs    string // "string ItemNo, " ("" when none)
+	Args       string // "request.ItemNo, " ("" when none)
 	OracleArgs string // new OracleParameter("bind", Name), ...
 	CallLHS    string // var tblRes / var affected
 	VarName    string
@@ -457,7 +457,7 @@ func policyNote(qp csplan.QueryPlan) string {
 	return "" // no guard: nothing to record, and nothing claimed
 }
 
-// sigArgs renders the repo method's parameter list: "string MobileNo, "
+// sigArgs renders the repo method's parameter list: "string ItemNo, "
 // per mapped param ("" when the query binds nothing).
 func sigArgs(q csplan.QueryPlan) string {
 	var sb strings.Builder

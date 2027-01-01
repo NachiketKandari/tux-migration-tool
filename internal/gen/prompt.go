@@ -272,7 +272,7 @@ func (s *Service) ControllerPromptContext(endpoint string, p *plan.Plan, storeMe
 }
 
 // compactFields renders contract fields as bare names with their FML source:
-// "CompCd [FML_ACCOUNT_CD], Account [FML_ACCOUNT]" — exact Go names for the
+// "ItemCd [FML_ITEM_CD], Item [FML_ITEM]" — exact Go names for the
 // body, FML tags for traceability against the view's Fget/Fadd lines.
 func compactFields(fields []templates.FieldSpec) string {
 	parts := make([]string, 0, len(fields))

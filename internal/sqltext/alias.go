@@ -106,7 +106,7 @@ func IsComputedItem(item string) bool {
 // AliasFor renders the deterministic alias for a computed column:
 // TUXC_<SERVICE>_<UNIT>_<N> with N the 1-based select-list ordinal,
 // sanitized (non-identifier bytes → `_`, so fn-namespaced ids like
-// `fn_gene_otp:q2` stay safe) and capped at 30 bytes (the Oracle identifier
+// `fn_sample_helper:q2` stay safe) and capped at 30 bytes (the Oracle identifier
 // limit) with a deterministic hash suffix when truncating. Pure function,
 // no registry — worker-pool safe. Uniqueness across a staged run falls out
 // of (service, canonical unit, ordinal): dedup resolves duplicates to one

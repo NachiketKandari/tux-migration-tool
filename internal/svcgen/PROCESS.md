@@ -35,9 +35,13 @@ Status of the shared layer:
 1. **No literals from the input.** No field name, column name, table name,
    business remark text, or error code may appear in generator source, templates,
    or tests. All of it is data parsed from the `.pc`.
-2. **SQL is copied, never rewritten.** The statement text is emitted byte-faithful
-   from the source span; binds are derived from the *emitted* text so the constant
-   and its caller cannot disagree.
+2. **SQL is canonicalized, never semantically rewritten.** Statements keep
+   their token text and source order, but go through the shared
+   `sqltext.CanonicalSQL`: the Pro*C SELECT host-variable `INTO` list is
+   stripped (the row shape still carries those targets), spaced binds collapse,
+   the trailing semicolon is trimmed and layout is formatted. Oracle's
+   executable `RETURNING … INTO` is kept. Binds are derived from the *emitted*
+   text so the constant and its caller cannot disagree.
 3. **Every citation is derived.** Line references in generated comments come from
    parse spans. Hand-typed references drift (observed: four wrong in the
    reference port).
@@ -182,7 +186,9 @@ denylist. Fixtures use synthetic tokens.
 ## 10. Acceptance gates
 
 1. Emitted package imports cleanly and its generated suite passes.
-2. Every statement is proven byte-identical to its source span.
+2. Every statement is proven equivalent to its source span after the
+   documented executable-SQL canonicalization (SELECT INTO removal, bind-space
+   collapse, semicolon trim and layout formatting).
 3. Every ledger quirk has exactly one test.
 4. The literal guard is green.
 5. Re-running the pipeline on the same input is a no-op (deterministic output).

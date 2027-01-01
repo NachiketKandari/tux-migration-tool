@@ -348,7 +348,7 @@ func guardBodyFacts(facts *tsscan.SourceFacts, b *tsscan.Branch) (code string, c
 
 // errlogCode extracts the message id from an errlog argument list. errlog's
 // second argument is the code — a literal "S3nnnn" message id in the legacy
-// source. The code is returned as read; nothing about a particular customer's
+// source. The code is returned as read; nothing about a particular caller's
 // error catalogue is written into this package.
 func errlogCode(args string) string {
 	fields := splitTopLevelArgs(args)

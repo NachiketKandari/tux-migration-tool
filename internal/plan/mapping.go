@@ -35,7 +35,7 @@ type MethodPin struct {
 // candidate key from `tuxconv discover` — "c<n>" for a top-level condition,
 // "c<n>.<k>" for a qualifying nested branch. ScenarioRef is the
 // dispatch-axis alternative (PRD-2026-09-12 SCEN-5): "var=value" — the
-// scenario slice the flow fold derives (e.g. "trn_cd=A"). ScenarioFilter
+// scenario slice the flow fold derives (e.g. "sample_cd=A"). ScenarioFilter
 // is the scenario-filter alternative (scenario-filter plan §5): a boolean
 // over the detected dispatch axes (`c_flag == 'F' || c_flag == 'I'`,
 // `c_flag == 'H' && new_flag == 'K'`) re-folded as one endpoint. Exactly
@@ -63,13 +63,13 @@ func (e Endpoint) RefOrIndex() string {
 	return fmt.Sprintf("condition %d", e.Condition)
 }
 
-// ParseScenarioRef splits a scenarioRef ("trn_cd=A") into its axis-key
+// ParseScenarioRef splits a scenarioRef ("sample_cd=A") into its axis-key
 // identifier and value (SCEN-D7). The schema home for the draft key format:
 // a non-empty identifier, '=', and a non-empty verbatim value.
 func ParseScenarioRef(ref string) (key, value string, err error) {
 	key, value, ok := strings.Cut(ref, "=")
 	if !ok || strings.TrimSpace(key) == "" || strings.TrimSpace(value) == "" {
-		return "", "", fmt.Errorf("scenarioRef %q must be <key>=<value> (e.g. trn_cd=A)", ref)
+		return "", "", fmt.Errorf("scenarioRef %q must be <key>=<value> (e.g. sample_cd=A)", ref)
 	}
 	if i := strings.IndexAny(key, " \t"); i >= 0 {
 		return "", "", fmt.Errorf("scenarioRef %q — the key must be a bare identifier", ref)

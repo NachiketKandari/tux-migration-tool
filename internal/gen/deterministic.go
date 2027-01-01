@@ -26,6 +26,7 @@ import (
 
 	"tux-migration-tool/internal/budget"
 	"tux-migration-tool/internal/common"
+	"tux-migration-tool/internal/flow"
 	"tux-migration-tool/internal/ir"
 	"tux-migration-tool/internal/plan"
 	"tux-migration-tool/internal/templates"
@@ -93,6 +94,7 @@ type detHelper struct {
 	line   int // absolute source line of first occurrence (legacy order)
 	goName string
 	args   []string
+	pre    []string // local declarations required by out-params before the call
 	retInt bool
 	cap    string
 }
@@ -100,13 +102,14 @@ type detHelper struct {
 // detFieldMap is one response-field assignment from a row field.
 type detFieldMap struct {
 	Resp string // response Go field
-	Row  string // row Go field
+	Row  string // row Go field (when sourced from a read)
+	Expr string // direct Go expression (when sourced from a local/argument)
 }
 
 // detProducer is one earlier read a later call's string arg can reference.
 type detProducer struct {
 	capture string // getItemHistoryRows
-	field   string // DemoCompCd (sql.NullString — read via .String)
+	field   string // SampleItemCd (sql.NullString — read via .String)
 }
 
 // DeterministicControllerBody synthesizes one endpoint's controller body
@@ -133,7 +136,7 @@ func (s *Service) DeterministicControllerBody(endpoint string, p *plan.Plan) (st
 	adds := detAdds(c)
 	respType := s.responseType(endpoint)
 	byName := detFieldSet(reqFields)
-	reqMap := detRequestMap(s, c)
+	reqMap := detFilterReqMap(detRequestMap(s, c), byName)
 	branchSrc := s.branchSource(c.StartLine, c.EndLine)
 
 	// Resolve every call's argument expressions in legacy order so later
@@ -146,9 +149,51 @@ func (s *Service) DeterministicControllerBody(endpoint string, p *plan.Plan) (st
 		dc.call.Args = detCallArgs(dc, reqMap, byName, producers, argTODOs)
 		detRegisterProducer(producers, dc)
 	}
-	helpers := detHelperCalls(p, branchSrc, c.StartLine, reqMap, byName, argTODOs)
+	helperRes := newDetResolver(reqMap, byName, producers, nil)
+	helpers := detHelperCallsFrom(p, branchSrc, c.StartLine, helperRes, argTODOs)
 	stubTODOs := detStubTODOs(p, branchSrc)
 	tpTODOs := detTpTODOs(p, c)
+
+	tree := s.treeFor()
+	condCtx := detCondCtx{
+		reqByHost: detFilterReqMap(detCondRequestMap(s, c, reqMap), byName),
+		byName:    byName,
+		producers: producers,
+		locals:    helperRes.locals,
+	}
+	flowR := newDetFlowRenderer(s, detFlowController, tree, condCtx, ordered, helpers, endpoint)
+	var captureVars []string
+	for _, dc := range ordered {
+		if dc.shape != "single" && dc.shape != "rows" && dc.shape != "scalar" {
+			continue
+		}
+		if !detLineNested(tree, dc.line) {
+			continue
+		}
+		typ := detCaptureType(dc)
+		if typ == "" {
+			continue
+		}
+		flowR.predecl[dc] = true
+		captureVars = append(captureVars, "var "+dc.capture+" "+typ)
+	}
+	lo, hi := 0, 1<<30
+	if tree != nil {
+		lo, hi = c.StartLine, c.EndLine
+	}
+	flowBody, flowTODOs, helperPre := flowR.render(lo, hi)
+
+	shapeCtx := &detShapeCtx{
+		reqMap:    reqMap,
+		producers: producers,
+		locals:    helperRes.locals,
+		source:    s.source,
+		fn:        s.Main.Entry,
+		main:      s.Main,
+	}
+	inner := &strings.Builder{}
+	inner.WriteString(flowBody)
+	detEmitShapingTree(inner, ordered, adds, respFields, respType, detScope(ordered), tree, helperRes.locals, shapeCtx)
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "// %s %s — no-llm best-effort body (store calls + row→response mapping); an LLM-enabled resume upgrades it\n",
@@ -173,9 +218,15 @@ func (s *Service) DeterministicControllerBody(endpoint string, p *plan.Plan) (st
 			sb.WriteString(t + "\n")
 		}
 	}
-
-	inner := &strings.Builder{}
-	detEmitControllerEvents(inner, s, ordered, helpers, adds, respFields, respType, detScope(ordered))
+	for _, t := range flowTODOs {
+		sb.WriteString(t + "\n")
+	}
+	for _, v := range captureVars {
+		sb.WriteString(v + "\n")
+	}
+	for _, v := range helperPre {
+		sb.WriteString(v + "\n")
+	}
 
 	if !detHasTx(ordered) {
 		sb.WriteString(strings.TrimRight(inner.String(), "\n") + "\n")
@@ -222,7 +273,13 @@ func (s *Service) DeterministicFnHelperBody(goName string, p *plan.Plan) (string
 		dc.call.Args = detFnCallArgs(dc, h.Params, producers, argTODOs)
 		detRegisterProducer(producers, dc)
 	}
-	nested := detNestedHelperCalls(p, fnSrc, h, argTODOs)
+	var declared []string
+	for _, pr := range h.Params {
+		declared = append(declared, pr.Name)
+	}
+	nestedRes := newDetResolver(nil, nil, producers, declared)
+	nestedRes.todoKind = "param"
+	nested := detNestedHelperCallsFrom(p, fnSrc, h, nestedRes, argTODOs)
 	stubTODOs := detStubTODOs(p, fnSrc)
 
 	decl := "func (" + common.GoCtrlRecv + " *" + structName + ") " + h.GoName + "(" + common.GoCtx + " context.Context"
@@ -235,6 +292,40 @@ func (s *Service) DeterministicFnHelperBody(goName string, p *plan.Plan) (string
 	}
 	voidRet := h.Return == ""
 	outs := outParams(h.Params)
+
+	tree := s.helperFlowTree(h.Name)
+	tx := detHasTx(ordered)
+	condCtx := detCondCtx{
+		producers: producers,
+		declared:  h.Params,
+		locals:    nestedRes.locals,
+	}
+	flowR := newDetFlowRenderer(s, detFlowFnHelper, tree, condCtx, ordered, nested, goName)
+	flowR.setFnHelper(outs, voidRet, tx)
+	preErr := false
+	if len(ordered) > 0 && !tx {
+		flowR.errDecl = true
+		preErr = true
+	}
+	lo, hi := 0, 1<<30
+	if tree != nil {
+		lo, hi = h.StartLine, h.EndLine
+	}
+	flowBody, _, helperPre := flowR.render(lo, hi)
+	var emittedOrdered []*detCall
+	for _, dc := range ordered {
+		if flowR.emittedCalls[dc] {
+			emittedOrdered = append(emittedOrdered, dc)
+		}
+	}
+	var emittedNested []detHelper
+	for i := range nested {
+		if flowR.emittedHelpers[&nested[i]] {
+			emittedNested = append(emittedNested, nested[i])
+		}
+	}
+	cfTODOs := s.detFnControlFlowRendered(h, ordered, nested, flowR.renderedLines, emittedOrdered, emittedNested).TODOs(goName)
+	needsErr := preErr && (strings.HasPrefix(flowBody, "err =") || strings.Contains(flowBody, "\nerr ="))
 
 	var sb strings.Builder
 	sb.WriteString(decl + " {\n")
@@ -253,13 +344,10 @@ func (s *Service) DeterministicFnHelperBody(goName string, p *plan.Plan) (string
 			sb.WriteString(t + "\n")
 		}
 	}
-	// Control-flow accounting (P2). The store-call walk above is a flat
-	// statement list, so a helper whose legacy body branches or loops
-	// rendered as just its SQL and helper calls — the branches were not
-	// missing from the parse, they were never consulted. This makes each
-	// one of them either accounted for (rendered, or elided by a named flow
-	// rule) or counted as a gap.
-	for _, t := range s.detFnControlFlow(h, ordered, nested).TODOs(goName) {
+	// Control-flow accounting (P2). Constructs the structured walker rendered
+	// are marked rendered; a construct it could not project stays a counted
+	// R-CONTROL-FLOW-NOT-RENDERED gap.
+	for _, t := range cfTODOs {
 		sb.WriteString(t + "\n")
 	}
 	// tpcall accounting (P4, Option A). The entry-scoped placeholder path
@@ -271,10 +359,14 @@ func (s *Service) DeterministicFnHelperBody(goName string, p *plan.Plan) (string
 	for _, t := range detFnTPCallTODOs(goName, tps) {
 		sb.WriteString(t + "\n")
 	}
+	if needsErr {
+		sb.WriteString("var err error\n")
+	}
+	for _, v := range helperPre {
+		sb.WriteString(v + "\n")
+	}
 
-	inner := &strings.Builder{}
-	detEmitFnEvents(inner, ordered, nested, outs, voidRet, false)
-	body := strings.TrimRight(inner.String(), "\n")
+	body := strings.TrimRight(flowBody, "\n")
 
 	// A helper whose body came out empty is a helper we understood and could
 	// not render. Say so, with a reason code, instead of emitting a bare
@@ -305,15 +397,13 @@ func (s *Service) DeterministicFnHelperBody(goName string, p *plan.Plan) (string
 		tail = detFnTPCallTail(h)
 	}
 
-	if !detHasTx(ordered) {
+	if !tx {
 		sb.WriteString(body + "\n")
 		sb.WriteString(tail + "\n}")
 		return sb.String(), nil
 	}
 	sb.WriteString("err := utils.ExecTransaction(" + common.GoCtx + ", " + common.GoStoreCallPrefix() + "GetDB(), func(" + common.GoTx + " *sqlx.Tx) error {\n")
-	closure := &strings.Builder{}
-	detEmitFnEvents(closure, ordered, nested, outs, voidRet, true)
-	for _, line := range strings.Split(strings.TrimRight(closure.String(), "\n"), "\n") {
+	for _, line := range strings.Split(strings.TrimRight(flowBody, "\n"), "\n") {
 		sb.WriteString(detClosureLineFn(line) + "\n")
 	}
 	sb.WriteString("return nil\n})")
@@ -486,10 +576,10 @@ func detCaptureName(method, shape string, used map[string]int) string {
 // Output-buffer only. A response field is a write to the endpoint's Obuffer;
 // an Fadd32 against the Ibuffer writes the *request* buffer, which is a read
 // guard or a default, never the response value. Admitting Ibuffer adds here
-// is what let the shared preamble's `Fadd32(ptr_fml_Ibuffer, FML_POINT_TYPE,
-// &sql_urf_mm_opt_stts_2)` shadow the real per-branch
-// `Fadd32(ptr_fml_Obuffer, FML_POINT_TYPE, &sql_rpam_answer_id)` and leave
-// PointType unmapped on every endpoint (P3B). flow.resolveResponses already
+// is what let the shared preamble's `Fadd32(ptr_fml_Ibuffer, FML_X,
+// &sql_sample_id)` shadow the real per-branch
+// `Fadd32(ptr_fml_Obuffer, FML_X, &sql_sample_id)` and leave
+// SampleField unmapped on every endpoint (P3B). flow.resolveResponses already
 // draws the same line (SCEN-D9); this makes the shaping path agree with it.
 func detAdds(c *ir.Condition) []ir.FmlOp {
 	var out []ir.FmlOp
@@ -703,7 +793,7 @@ func detZero(typ string) string {
 // Args resolve against reqMap, the same normalized-host → request-field map
 // the store calls use. That matters more than it looks: a helper parameter
 // keeps its LEGACY C spelling (plan/helperSignature preserves it so the
-// helper body reads naturally), so FnFindDummyProfile's parameter is
+// helper body reads naturally), so FnFindSampleItem's parameter is
 // `c_user_id`, not `UsrId`. Matching that against the request struct's Go
 // field names — which is what this did before — never matches anything,
 // because `c_user_id` and `UsrId` have nothing in common but their meaning.
@@ -714,36 +804,51 @@ func detZero(typ string) string {
 // really is named after a Go request field. reqMap is tried first because it
 // is provenance-backed and byName is a coincidence of naming.
 func detHelperCalls(p *plan.Plan, branchSrc string, baseLine int, reqMap, byName map[string]string, todos map[string][]string) []detHelper {
+	res := newDetResolver(reqMap, byName, nil, nil)
+	return detHelperCallsFrom(p, branchSrc, baseLine, res, todos)
+}
+
+// detHelperCallsFrom is detHelperCalls with a shared provenance resolver. It
+// binds kept call-site arguments positionally (call-site provenance first),
+// declares locals for pointer out-params, and keeps the legacy parameter-name
+// fallback only for parameters a short/manual call site left unbound.
+func detHelperCallsFrom(p *plan.Plan, branchSrc string, baseLine int, res *detResolver, todos map[string][]string) []detHelper {
 	if p == nil || branchSrc == "" {
 		return nil
 	}
-	lines := strings.Split(branchSrc, "\n")
 	var out []detHelper
 	used := map[string]int{}
 	for _, h := range p.FnHelpers {
-		line := -1
-		for i, ln := range lines {
-			if strings.Contains(ln, h.Name+"(") {
-				line = baseLine + i
-				break
-			}
-		}
-		if line < 0 {
+		sites := findDetCallSites(branchSrc, baseLine, h.Name)
+		if len(sites) == 0 {
 			continue
 		}
-		dh := detHelper{line: line, goName: h.GoName, retInt: h.Return == "int"}
-		for _, pr := range h.Params {
-			if f, ok := reqMap[normHost(pr.Name)]; ok && f != "" {
+		site := sites[0]
+		bound := bindKeptCallArgs(h, site.args)
+		res.goName = h.GoName
+		res.todoKind = "request"
+		res.keepNames = keepNamesMap(h)
+		dh := detHelper{line: site.line, goName: h.GoName, retInt: h.Return == "int"}
+		for i, pr := range h.Params {
+			raw := ""
+			if i < len(bound) {
+				raw = bound[i]
+			}
+			if raw != "" {
+				dh.args = append(dh.args, res.arg(raw, pr, &dh.pre, todos))
+				continue
+			}
+			// No positional argument (short call or hand-built plan):
+			// preserve the legacy provenance/name fallback.
+			if f, ok := res.reqByHost[normHost(pr.Name)]; ok && f != "" {
 				dh.args = append(dh.args, "request."+f)
 				continue
 			}
-			if f, ok := byName[strings.ToLower(pr.Name)]; ok {
+			if f, ok := res.byName[strings.ToLower(pr.Name)]; ok {
 				dh.args = append(dh.args, "request."+f)
 				continue
 			}
-			dh.args = append(dh.args, detZero(pr.Type))
-			todos["helper:"+h.GoName] = append(todos["helper:"+h.GoName], fmt.Sprintf(
-				"// tuxconv:TODO %s(%s): no request-field provenance — zero value passed; LLM maps it", h.GoName, pr.Name))
+			dh.args = append(dh.args, res.unresolved(pr, pr.Name, todos))
 		}
 		cap := common.LowerFirst(h.GoName) + "St"
 		if n := used[cap]; n > 0 {
@@ -760,39 +865,52 @@ func detHelperCalls(p *plan.Plan, branchSrc string, baseLine int, reqMap, byName
 // detNestedHelperCalls finds same-file helper calls inside a fn helper's
 // own source (args resolve against the helper's params).
 func detNestedHelperCalls(p *plan.Plan, fnSrc string, h *plan.FnHelper, todos map[string][]string) []detHelper {
-	if p == nil || fnSrc == "" {
-		return nil
-	}
 	var declared []string
 	for _, pr := range h.Params {
 		declared = append(declared, pr.Name)
 	}
-	lines := strings.Split(fnSrc, "\n")
+	res := newDetResolver(nil, nil, nil, declared)
+	res.todoKind = "param"
+	return detNestedHelperCallsFrom(p, fnSrc, h, res, todos)
+}
+
+// detNestedHelperCallsFrom is the nested-helper counterpart of
+// detHelperCallsFrom: positional call-site binding against the enclosing
+// helper's params/locals, with the declaration-name fallback for short calls.
+func detNestedHelperCallsFrom(p *plan.Plan, fnSrc string, h *plan.FnHelper, res *detResolver, todos map[string][]string) []detHelper {
+	if p == nil || fnSrc == "" {
+		return nil
+	}
 	var out []detHelper
 	used := map[string]int{}
 	for _, nh := range p.FnHelpers {
 		if nh.GoName == h.GoName {
 			continue
 		}
-		line := -1
-		for i, ln := range lines {
-			if strings.Contains(ln, nh.Name+"(") {
-				line = h.StartLine + i
-				break
-			}
-		}
-		if line < 0 {
+		sites := findDetCallSites(fnSrc, h.StartLine, nh.Name)
+		if len(sites) == 0 {
 			continue
 		}
-		dh := detHelper{line: line, goName: nh.GoName, retInt: nh.Return == "int"}
-		for _, pr := range nh.Params {
-			if name := detMatchIdent(pr.Name, declared); name != "" {
+		site := sites[0]
+		bound := bindKeptCallArgs(nh, site.args)
+		res.goName = nh.GoName
+		res.todoKind = "param"
+		res.keepNames = keepNamesMap(nh)
+		dh := detHelper{line: site.line, goName: nh.GoName, retInt: nh.Return == "int"}
+		for i, pr := range nh.Params {
+			raw := ""
+			if i < len(bound) {
+				raw = bound[i]
+			}
+			if raw != "" {
+				dh.args = append(dh.args, res.arg(raw, pr, &dh.pre, todos))
+				continue
+			}
+			if name := detMatchIdent(pr.Name, res.declared); name != "" {
 				dh.args = append(dh.args, name)
 				continue
 			}
-			dh.args = append(dh.args, detZero(pr.Type))
-			todos["helper:"+nh.GoName] = append(todos["helper:"+nh.GoName], fmt.Sprintf(
-				"// tuxconv:TODO %s(%s): no helper-param provenance — zero value passed; LLM maps it", nh.GoName, pr.Name))
+			dh.args = append(dh.args, res.unresolved(pr, pr.Name, todos))
 		}
 		cap := common.LowerFirst(nh.GoName) + "St"
 		if n := used[cap]; n > 0 {
@@ -874,7 +992,7 @@ func detCallLine(dc *detCall) string {
 // legacy order plus the response shaping. outerErr reports whether an err
 // variable is already in scope (the controller's named return): without
 // one, the first error-only call declares it; reads always capture with :=.
-func detEmitControllerEvents(sb *strings.Builder, s *Service, ordered []*detCall, helpers []detHelper, adds []ir.FmlOp, respFields []templates.FieldSpec, respType string, scope *walk.Scope) {
+func detEmitControllerEvents(sb *strings.Builder, s *Service, ordered []*detCall, helpers []detHelper, adds []ir.FmlOp, respFields []templates.FieldSpec, respType string, scope *walk.Scope, tree *flow.Tree, locals map[string]detLocal) {
 	type event struct {
 		line int
 		kind int // 0 = store, 1 = helper
@@ -902,7 +1020,7 @@ func detEmitControllerEvents(sb *strings.Builder, s *Service, ordered []*detCall
 		}
 		detEmitStoreCall(sb, ev.dc, &errDecl, true)
 	}
-	detEmitShaping(sb, ordered, adds, respFields, respType, scope)
+	detEmitShapingTree(sb, ordered, adds, respFields, respType, scope, tree, locals)
 }
 
 // detEmitStoreCall renders one checked store call: error-only assigns err,
@@ -927,6 +1045,9 @@ func detEmitStoreCall(sb *strings.Builder, dc *detCall, errDecl *bool, outerErr 
 // detEmitHelper renders one same-file helper call: int-status helpers check
 // -1 with a named error, void helpers are fire-and-forget.
 func detEmitHelper(sb *strings.Builder, h *detHelper) {
+	for _, pre := range h.pre {
+		sb.WriteString(pre + "\n")
+	}
 	call := common.GoCtrlRecv + "." + h.goName + "(" + common.GoCtx
 	for _, a := range h.args {
 		call += ", " + a
@@ -972,6 +1093,74 @@ func detRowSources(adds []ir.FmlOp, respFields []templates.FieldSpec, scope *wal
 		}
 	}
 	return owned
+}
+
+// detLocalPairs resolves response fields whose FML-add target is a local
+// established by a helper's out-parameter (for example a helper that wrote
+// sql_out_qty and the response adds FML_QTY from it).
+func detLocalPairs(adds []ir.FmlOp, respFields []templates.FieldSpec, locals map[string]detLocal, owned map[string]int) []detFieldMap {
+	if len(locals) == 0 {
+		return nil
+	}
+	targetOf := map[string]string{}
+	for _, op := range adds {
+		name := fieldFromFML(op.Field)
+		if _, seen := targetOf[name]; !seen && op.Target != "" {
+			targetOf[name] = op.Target
+		}
+	}
+	var out []detFieldMap
+	for _, rf := range respFields {
+		if _, hasRow := owned[rf.Name]; hasRow {
+			continue
+		}
+		host := normHost(targetOf[rf.Name])
+		loc, ok := locals[host]
+		if !ok || loc.goName == "" {
+			continue
+		}
+		expr := loc.goName
+		if loc.typ != "" && loc.typ != "string" {
+			expr = "fmt.Sprintf(\"%v\", " + loc.goName + ")"
+		}
+		out = append(out, detFieldMap{Resp: rf.Name, Expr: expr})
+	}
+	return out
+}
+
+// detUnsourcedExcept returns response fields neither a read nor a local (or
+// another direct provenance pair) sources.
+func detUnsourcedExcept(owned map[string]int, localPairs []detFieldMap, respFields []templates.FieldSpec, extra ...[]detFieldMap) []string {
+	have := map[string]bool{}
+	for _, p := range localPairs {
+		have[p.Resp] = true
+	}
+	for _, list := range extra {
+		for _, p := range list {
+			have[p.Resp] = true
+		}
+	}
+	var out []string
+	for _, rf := range respFields {
+		if _, ok := owned[rf.Name]; ok {
+			continue
+		}
+		if have[rf.Name] {
+			continue
+		}
+		out = append(out, rf.Name)
+	}
+	return out
+}
+
+// detMergePairs concatenates pair lists into one fresh slice (never mutating
+// a caller's backing array).
+func detMergePairs(lists ...[]detFieldMap) []detFieldMap {
+	var out []detFieldMap
+	for _, l := range lists {
+		out = append(out, l...)
+	}
+	return out
 }
 
 // detUnsourced returns the response fields no read in the endpoint produces,
@@ -1063,6 +1252,26 @@ func detReadCouldSourceUnsourced(dc *detCall, adds []ir.FmlOp, unsourced []strin
 // the read-less empty append. A response field no read can source rides a
 // single TODO for the endpoint.
 func detEmitShaping(sb *strings.Builder, ordered []*detCall, adds []ir.FmlOp, respFields []templates.FieldSpec, respType string, scope *walk.Scope) {
+	detEmitShapingTree(sb, ordered, adds, respFields, respType, scope, nil, nil)
+}
+
+// detEmitShapingTree is detEmitShaping with the entry flow tree available.
+// When every read feeding the response is a co-active single-row read (the
+// common multi-lookup endpoint shape), the fields are aggregated into ONE
+// response object instead of one array element per read. Reads in mutually
+// exclusive branches are never merged; that would fabricate a record from two
+// arms that cannot co-execute.
+func detEmitShapingTree(sb *strings.Builder, ordered []*detCall, adds []ir.FmlOp, respFields []templates.FieldSpec, respType string, scope *walk.Scope, tree *flow.Tree, locals map[string]detLocal, extra ...*detShapeCtx) {
+	var ctx *detShapeCtx
+	if len(extra) > 0 && extra[0] != nil {
+		ctx = extra[0]
+	}
+	if ctx == nil {
+		ctx = &detShapeCtx{}
+	}
+	if ctx.locals == nil {
+		ctx.locals = locals
+	}
 	var rows, singles []*detCall
 	var scalars []*detCall
 	for _, dc := range ordered {
@@ -1075,19 +1284,43 @@ func detEmitShaping(sb *strings.Builder, ordered []*detCall, adds []ir.FmlOp, re
 			scalars = append(scalars, dc)
 		}
 	}
+	// Endpoint-wide attribution, computed once.
+	owned := detRowSources(adds, respFields, scope)
+	localPairs := detLocalPairs(adds, respFields, locals, owned)
+	directPairs := detDirectPairs(adds, respFields, owned, localPairs, ctx)
+	allDirect := detMergePairs(localPairs, directPairs)
+	unsourced := detUnsourcedExcept(owned, localPairs, respFields, directPairs)
 	if len(rows) == 0 && len(singles) == 0 && len(scalars) == 0 {
+		if len(allDirect) > 0 {
+			sb.WriteString("data = append(data, " + detLiteral(respType, allDirect, "") + ")\n")
+			if len(unsourced) > 0 {
+				sb.WriteString("// tuxconv:TODO response fields without row source (zero values): " + strings.Join(unsourced, ", ") + "\n")
+			}
+			return
+		}
 		detEmitReadless(sb, ordered, respFields, respType)
 		return
 	}
-	// Endpoint-wide attribution, computed once.
-	owned := detRowSources(adds, respFields, scope)
-	unsourced := detUnsourced(owned, respFields)
+
+	// Co-active single-row reads that together feed one response are
+	// aggregated into one object. Only when there are no multi-row/scalar
+	// reads (those keep their own loop/positional shape) and the flow tree
+	// proves every pair co-active.
+	if len(rows) == 0 && len(scalars) == 0 && len(singles) > 1 && tree != nil {
+		if groups := detCoActiveSingleGroups(singles, owned, scope, tree); len(groups) > 0 && detGroupsCanAggregate(groups, scope) {
+			detEmitAggregatedSingles(sb, groups, adds, respFields, respType, scope, owned, unsourced, ordered, localPairs, directPairs)
+			return
+		}
+	}
+
+	emittedAny := false
 	for _, dc := range rows {
-		pairs := detRowPairs(dc, adds, respFields, scope, owned)
+		pairs := detMergePairs(detRowPairs(dc, adds, respFields, scope, owned), localPairs, directPairs)
 		detEmitRows(sb, dc.capture, respType, pairs, "row")
+		emittedAny = true
 	}
 	for _, dc := range singles {
-		pairs := detRowPairs(dc, adds, respFields, scope, owned)
+		pairs := detMergePairs(detRowPairs(dc, adds, respFields, scope, owned), localPairs, directPairs)
 		if !detReadFeedsResponse(dc, owned, scope) {
 			// No response field is attributed to this read. Two very
 			// different situations wear this shape, and P3C splits them:
@@ -1123,11 +1356,20 @@ func detEmitShaping(sb *strings.Builder, ordered []*detCall, adds []ir.FmlOp, re
 		sb.WriteString("if " + dc.capture + " != nil {\n")
 		sb.WriteString("\tdata = append(data, " + detLiteral(respType, pairs, dc.capture) + ")\n")
 		sb.WriteString("}\n")
+		emittedAny = true
 	}
 	for i, dc := range scalars {
 		if i == 0 && len(rows) == 0 && len(singles) == 0 && len(respFields) > 0 {
 			sb.WriteString("// tuxconv:TODO scalar " + dc.capture + " mapped to " + respFields[0].Name + " by position — verify\n")
-			sb.WriteString("data = append(data, &models." + respType + "{" + respFields[0].Name + ": fmt.Sprintf(\"%d\", " + dc.capture + ")})\n")
+			var sp []detFieldMap
+			sp = append(sp, detFieldMap{Resp: respFields[0].Name, Expr: "fmt.Sprintf(\"%d\", " + dc.capture + ")"})
+			for _, pr := range directPairs {
+				if pr.Resp != respFields[0].Name {
+					sp = append(sp, pr)
+				}
+			}
+			sb.WriteString("data = append(data, " + detLiteral(respType, sp, "") + ")\n")
+			emittedAny = true
 			continue
 		}
 		// Every capture must be used: a merged/multi-count slice reaches
@@ -1136,8 +1378,121 @@ func detEmitShaping(sb *strings.Builder, ordered []*detCall, adds []ir.FmlOp, re
 		sb.WriteString("// tuxconv:TODO scalar " + dc.capture + " unused in shaping — LLM maps its branch role\n")
 		sb.WriteString("_ = " + dc.capture + "\n")
 	}
+	if !emittedAny && len(directPairs) > 0 {
+		sb.WriteString("data = append(data, " + detLiteral(respType, directPairs, "") + ")\n")
+	}
 	// One gap for the endpoint, naming the fields nothing in the walk
 	// produces. Emitted after the appends so it reads as the summary it is.
+	if len(unsourced) > 0 {
+		sb.WriteString("// tuxconv:TODO response fields without row source (zero values): " + strings.Join(unsourced, ", ") + "\n")
+	}
+}
+
+// detCoActiveSingleGroups partitions single-row reads into groups whose
+// members are not in mutually exclusive branches. First-fit keeps the
+// deterministic order (ordered/singles are already legacy order).
+func detCoActiveSingleGroups(singles []*detCall, owned map[string]int, scope *walk.Scope, tree *flow.Tree) [][]*detCall {
+	var groups [][]*detCall
+	for _, dc := range singles {
+		if !detReadFeedsResponse(dc, owned, scope) {
+			continue
+		}
+		placed := false
+		for gi := range groups {
+			compatible := true
+			for _, other := range groups[gi] {
+				if flow.ExclusiveBranch(tree, dc.line, other.line) {
+					compatible = false
+					break
+				}
+			}
+			if compatible {
+				groups[gi] = append(groups[gi], dc)
+				placed = true
+				break
+			}
+		}
+		if !placed {
+			groups = append(groups, []*detCall{dc})
+		}
+	}
+	return groups
+}
+
+// detGroupsCanAggregate is true when there is at least one multi-read group;
+// a set of singleton groups is the old per-read emission and should stay on
+// that path byte-for-byte.
+func detGroupsCanAggregate(groups [][]*detCall, scope *walk.Scope) bool {
+	_ = scope
+	for _, g := range groups {
+		if len(g) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// detEmitAggregatedSingles emits one response object per co-active group.
+// Reads that feed no response field still visit the existing kept/gap path
+// before the group appends so their side-effect accounting is not lost.
+func detEmitAggregatedSingles(sb *strings.Builder, groups [][]*detCall, adds []ir.FmlOp, respFields []templates.FieldSpec, respType string, scope *walk.Scope, owned map[string]int, unsourced []string, ordered []*detCall, localPairs []detFieldMap, extraDirect ...[]detFieldMap) {
+	directPairs := detMergePairs(extraDirect...)
+	// Non-feeding single reads keep their P3C accounting.
+	for _, dc := range ordered {
+		if dc.shape != "single" || detReadFeedsResponse(dc, owned, scope) {
+			continue
+		}
+		if detReadCouldSourceUnsourced(dc, adds, unsourced) {
+			sb.WriteString("// tuxconv:TODO response fields without row source (zero values): " +
+				strings.Join(unsourced, ", ") + " — " + dc.capture + " (" + dc.rowName +
+				") carries the value but shaping did not place it\n")
+			sb.WriteString("_ = " + dc.capture + "\n")
+			continue
+		}
+		sb.WriteString("// tuxconv:TODO " + ResponseReadKeptMark + ": " + dc.capture + " (" + dc.rowName +
+			") feeds no response field — the walk keeps it for its own sake; LLM need not map it\n")
+		sb.WriteString("_ = " + dc.capture + "\n")
+	}
+	respIdx := 0
+	for _, group := range groups {
+		if len(group) == 0 {
+			continue
+		}
+		if len(group) == 1 {
+			dc := group[0]
+			pairs := detMergePairs(detRowPairs(dc, adds, respFields, scope, owned), localPairs, directPairs)
+			if len(pairs) == 0 {
+				sb.WriteString("_ = " + dc.capture + "\n")
+				continue
+			}
+			sb.WriteString("if " + dc.capture + " != nil {\n")
+			sb.WriteString("\tdata = append(data, " + detLiteral(respType, pairs, dc.capture) + ")\n")
+			sb.WriteString("}\n")
+			continue
+		}
+		respIdx++
+		name := "resp"
+		if respIdx > 1 {
+			name = fmt.Sprintf("resp%d", respIdx)
+		}
+		sb.WriteString(name + " := &models." + respType + "{}\n")
+		for _, pr := range detMergePairs(localPairs, directPairs) {
+			sb.WriteString(name + "." + pr.Resp + " = " + pr.Expr + "\n")
+		}
+		for _, dc := range group {
+			pairs := detRowPairs(dc, adds, respFields, scope, owned)
+			if len(pairs) == 0 {
+				sb.WriteString("_ = " + dc.capture + "\n")
+				continue
+			}
+			sb.WriteString("if " + dc.capture + " != nil {\n")
+			for _, pr := range pairs {
+				sb.WriteString("\t" + name + "." + pr.Resp + " = " + dc.capture + "." + pr.Row + ".String\n")
+			}
+			sb.WriteString("}\n")
+		}
+		sb.WriteString("data = append(data, " + name + ")\n")
+	}
 	if len(unsourced) > 0 {
 		sb.WriteString("// tuxconv:TODO response fields without row source (zero values): " + strings.Join(unsourced, ", ") + "\n")
 	}
@@ -1229,7 +1584,11 @@ func detLiteral(respType string, pairs []detFieldMap, recv string) string {
 		if i > 0 {
 			sb.WriteString(", ")
 		}
-		sb.WriteString(pr.Resp + ": " + recv + "." + pr.Row + ".String")
+		if pr.Expr != "" {
+			sb.WriteString(pr.Resp + ": " + pr.Expr)
+		} else {
+			sb.WriteString(pr.Resp + ": " + recv + "." + pr.Row + ".String")
+		}
 	}
 	sb.WriteString("}")
 	return sb.String()
@@ -1349,6 +1708,9 @@ func detEmitFnStoreCall(sb *strings.Builder, dc *detCall, outs []plan.FnParam, v
 // detEmitFnHelper renders one nested helper call under the int-status
 // contract.
 func detEmitFnHelper(sb *strings.Builder, h *detHelper, outs []plan.FnParam, voidRet, inClosure bool) {
+	for _, pre := range h.pre {
+		sb.WriteString(pre + "\n")
+	}
 	call := common.GoCtrlRecv + "." + h.goName + "(" + common.GoCtx
 	for _, a := range h.args {
 		call += ", " + a
@@ -1412,7 +1774,7 @@ func detFnSuccessRet(fnSrc string) string {
 		rest := strings.TrimSpace(strings.TrimPrefix(t, "return"))
 		rest = strings.TrimSpace(strings.TrimSuffix(rest, ";"))
 		// C writes the literal either bare or parenthesised, and this
-		// corpus uses both: `return 1;` in fn_insert_into_ura,
+		// corpus uses both: `return 1;` in fn_sample_helper,
 		// `return(1);` in both tpcall helpers. Without this the
 		// parenthesised form fails the digit check below, contributes no
 		// value, and the function silently falls back to 0 — a status the

@@ -617,7 +617,7 @@ func buildHostVars(facts *tsscan.SourceFacts, f *File) []HostVar {
 }
 
 // baseName strips an array-occurrence subscript from a host-variable
-// reference ("px_jthldr[0]" -> "px_jthldr").
+// reference ("sample_item[0]" -> "sample_item").
 func baseName(name string) string {
 	if idx := strings.IndexByte(name, '['); idx >= 0 {
 		return name[:idx]

@@ -66,9 +66,9 @@ production monolith from the local corpus parses with **zero** error nodes.
    the comment early per C lexical rules; the debris is masked (dangling
    `*/` detection) so the grammar still sees the directives and functions
    after it. A `#define` with unbalanced parens is handled the same way.
-5. **Factual detail**: subscripts kept in row shapes (`px_jthldr[0]`),
+5. **Factual detail**: subscripts kept in row shapes (`sample_item[0]`),
    indicator variables dropped from row shapes, struct member targets kept
-   (`st_gst.d_cgst_amt`), FML targets named for member/subscript writes,
+   (`sample_row.sample_amt`), FML targets named for member/subscript writes,
    pointer parameters typed for host variables, 2-D varchar decls typed,
    `long char`-style mangled types never emitted.
 6. **Provable balance** — brace accounting happens outside comments and
@@ -78,12 +78,12 @@ production monolith from the local corpus parses with **zero** error nodes.
    construction; anything unparseable survives as `ParseErrors` /
    `Unbalanced` records, never a silent drop, never a panic.
 
-### Demo-fixture fidelity
+### Sample-fixture fidelity
 
 Every synthetic fixture (item 982-liner, merge, tpcall, comment traps,
 unbalanced, fragment, the stripped set) parses to stable, reproducible IR in
-both file and corpus mode. The item fixture is the reference: entry
-`SVC_DEMO_LIST`, **4 conditions** (H/F/I/default), **7 query units** with
+both file and corpus mode. The sample fixture is the reference: entry
+`SVC_EXAMPLE`, **4 conditions** (H/F/I/default), **7 query units** with
 `q5→q3` dedup, **75 branch headers / 142 branching factor**, preamble FML with
 dropped session fields and the FNOTPRES-optional mode flag, MERGE 3/4, fragment
 rubric, unbalanced kinds, ambiguous empty-contract tpcalls, and ghost/half
@@ -213,7 +213,7 @@ go run ./cmd/tuxconv ainames <file> -mapping <yaml> [-all]   # AI-name only the 
 go run ./cmd/tuxconv convertgo <file|dir> [-mapping <yaml|dir>] [-no-llm] [-base dir] [-fragment] [-retry-repair] [-config path] [-templates dir]
 go run ./cmd/tuxconv convertbatchpy <file|dir> [-no-llm] [-shape auto|repo] [-dml-loop batch|rowbyrow] [-out dir] [-config path] [-templates dir]
 go run ./cmd/tuxconv convertcs <file|dir> -mapping <yaml> [-no-llm] [-out dir] [-config path] [-templates dir]
-go run ./cmd/tuxconv analyze <file|dir> [-csv out.csv] [-weights csv] [-pattern px_]
+go run ./cmd/tuxconv analyze <file|dir> [-csv out.csv] [-weights csv] [-pattern sample_]
 go run ./cmd/tuxconv dbcheck [-ping]        # optional Oracle probe: reports enabled/driver/source. No DSN = offline (exit 0); conversion never needs the DB
 go run ./cmd/tuxconv gentest <converted tree> [-check-only] [-no-llm] [-layers db,controller,handler] [-out dir] [-log-file path] [--nice-names] [-in-place] [-config path] [-templates dir]
 go run ./cmd/tuxconv pygentest <file|dir> [-module-dir dir] [-out dir] [-no-run] [-strict] [-shape auto|repo] [-dml-loop batch|rowbyrow] [-python bin] [-config path] [-templates dir]   # generates AND runs the assertion suite over what convertbatchpy wrote; the exit code is the gate
@@ -519,12 +519,12 @@ default precedence):
 
 ```yaml
 convertcs:
-  input: examples/SVC_CUST_GET_DTL.pc   # target when the CLI passes none
-  mapping: mappings/cust.mapping.yaml   # mapping used when -mapping is absent
+  input: examples/SVC_EXAMPLE_GET.pc   # target when the CLI passes none
+  mapping: mappings/sample.mapping.yaml   # mapping used when -mapping is absent
   out: conversion_logs/_staged          # output root for the component tree
   noLLM: false                          # deterministic-only kill switch
-  namespace: AcmeBackendApi              # draft-time namespace default
-  area: AcmeApplication.CustomerAuthenticate   # draft-time area default
+  namespace: SampleBackendApi              # draft-time namespace default
+  area: SampleApplication.SampleFeature   # draft-time area default
 ```
 
 Coverage advisories: every reachable dispatch arm the mapping leaves

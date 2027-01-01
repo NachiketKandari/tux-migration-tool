@@ -1,0 +1,847 @@
+package gen
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"tux-migration-tool/internal/flow"
+	"tux-migration-tool/internal/ir"
+	"tux-migration-tool/internal/plan"
+)
+
+// detFlowMode selects the call-emission contract the flow walker renders.
+type detFlowMode int
+
+const (
+	detFlowController detFlowMode = iota
+	detFlowFnHelper
+)
+
+// detEvent is one store/helper call event placed in a flow node.
+type detEvent struct {
+	line int
+	kind int // 0 = store, 1 = helper
+	dc   *detCall
+	h    *detHelper
+}
+
+// detItem is a flow-tree node (or a bare event leaf) used by the renderer.
+type detItem struct {
+	node     *flow.Node
+	events   []*detEvent
+	children []*detItem
+	line     int
+}
+
+// detFlowGap records one branch/loop the renderer could not project.
+type detFlowGap struct {
+	kind string
+	line int
+	cond string
+}
+
+// detFlowRenderer walks an endpoint or helper flow tree and emits store/helper
+// calls inside their enclosing transliterable branches and loops. Constructs a
+// named flow rule elides (request guards, debug branches, cursor plumbing,
+// SQLCODE error checks, Fadd result loops) are skipped without a gap; anything
+// else that carries or guards a planned call is dropped with a stable
+// R-CONTROL-FLOW-NOT-RENDERED gap rather than hoisted out of its guard.
+type detFlowRenderer struct {
+	s    *Service
+	mode detFlowMode
+	tree *flow.Tree
+
+	cond  detCondCtx
+	hints map[int]flow.HintKind
+
+	sqlCovered   map[*flow.Node]bool
+	allEvents    []*detEvent
+	captureByQID map[string]string
+	softRoot     *flow.Node
+
+	methodName string
+	outs       []plan.FnParam
+	voidRet    bool
+	inClosure  bool
+	errDecl    bool
+
+	// predecl marks controller reads whose capture is declared at method
+	// scope because the call itself sits inside a branch/loop.
+	predecl map[*detCall]bool
+
+	preDecls []string
+	preSeen  map[string]bool
+
+	total    int
+	rendered int
+	elided   int
+	missing  int
+	gaps     []detFlowGap
+
+	renderedLines  map[int]bool
+	emittedCalls   map[*detCall]bool
+	emittedHelpers map[*detHelper]bool
+	renderedBodies int
+}
+
+func newDetFlowRenderer(s *Service, mode detFlowMode, tree *flow.Tree, ctx detCondCtx, ordered []*detCall, helpers []detHelper, methodName string) *detFlowRenderer {
+	r := &detFlowRenderer{
+		s:              s,
+		mode:           mode,
+		tree:           tree,
+		cond:           ctx,
+		hints:          map[int]flow.HintKind{},
+		sqlCovered:     map[*flow.Node]bool{},
+		captureByQID:   map[string]string{},
+		methodName:     methodName,
+		predecl:        map[*detCall]bool{},
+		preSeen:        map[string]bool{},
+		renderedLines:  map[int]bool{},
+		emittedCalls:   map[*detCall]bool{},
+		emittedHelpers: map[*detHelper]bool{},
+	}
+	if tree != nil {
+		for _, h := range flow.Match(tree) {
+			if _, seen := r.hints[h.Line]; !seen {
+				r.hints[h.Line] = h.Kind
+			}
+		}
+	}
+	for _, dc := range ordered {
+		if dc == nil {
+			continue
+		}
+		if dc.queryID != "" {
+			r.captureByQID[dc.queryID] = dc.capture
+		}
+		if dc.canonKey != "" {
+			if _, ok := r.captureByQID[dc.canonKey]; !ok {
+				r.captureByQID[dc.canonKey] = dc.capture
+			}
+		}
+	}
+	var evs []*detEvent
+	for _, dc := range ordered {
+		evs = append(evs, &detEvent{line: dc.line, kind: 0, dc: dc})
+	}
+	for i := range helpers {
+		evs = append(evs, &detEvent{line: helpers[i].line, kind: 1, h: &helpers[i]})
+	}
+	sort.SliceStable(evs, func(i, j int) bool {
+		if evs[i].line != evs[j].line {
+			return evs[i].line < evs[j].line
+		}
+		return evs[i].kind < evs[j].kind
+	})
+	r.allEvents = evs
+	if tree != nil {
+		callLines := map[int]bool{}
+		for _, dc := range ordered {
+			if dc != nil {
+				callLines[dc.line] = true
+			}
+		}
+		r.markSQLCodeCovered(tree.Root, callLines)
+	}
+	return r
+}
+
+// setFnHelper configures the fn-helper emission contract.
+func (r *detFlowRenderer) setFnHelper(outs []plan.FnParam, voidRet, inClosure bool) {
+	r.outs = outs
+	r.voidRet = voidRet
+	r.inClosure = inClosure
+}
+
+func (r *detFlowRenderer) markSQLCodeCovered(nodes []*flow.Node, callLines map[int]bool) {
+	for i, n := range nodes {
+		if n.Kind == flow.KindBranch && flow.ParseGuardPolicy(n.Cond).IsSet() {
+			if i > 0 {
+				prev := nodes[i-1]
+				covered := prev.Kind == flow.KindSQL
+				if prev.Kind == flow.KindStmt || prev.Kind == flow.KindUnknown {
+					for l := prev.Line; l <= prev.EndLine; l++ {
+						if callLines[l] {
+							covered = true
+							break
+						}
+					}
+				}
+				if callLines[prev.Line] {
+					covered = true
+				}
+				if covered {
+					r.sqlCovered[n] = true
+				}
+			}
+		}
+		r.markSQLCodeCovered(n.Children, callLines)
+	}
+}
+
+// render produces the structured body for the span [lo, hi] and returns the
+// rendered text plus the flow-gap TODOs and hoisted pre declarations.
+func (r *detFlowRenderer) render(lo, hi int) (body string, todos []string, pre []string) {
+	if r.mode == detFlowController && r.tree != nil && r.softRoot == nil {
+		for _, n := range r.tree.Root {
+			if n.Kind == flow.KindBranch && n.Line == lo && n.EndLine == hi {
+				r.softRoot = n
+				break
+			}
+		}
+	}
+	r.relocateEvents(lo, hi)
+	var sb strings.Builder
+	if r.tree == nil {
+		items := r.buildItems(nil, r.allEvents, lo, hi)
+		sb.WriteString(r.renderItems(items, ""))
+	} else {
+		items := r.buildItems(r.tree.Root, r.allEvents, lo, hi)
+		sb.WriteString(r.renderItems(items, ""))
+	}
+	body = sb.String()
+	return body, r.flowTODOs(), r.preDecls
+}
+
+func (r *detFlowRenderer) buildItems(nodes []*flow.Node, evs []*detEvent, lo, hi int) []*detItem {
+	var included []*flow.Node
+	for _, n := range nodes {
+		if n.EndLine < lo || n.Line > hi {
+			continue
+		}
+		included = append(included, n)
+	}
+	assigned := map[*flow.Node][]*detEvent{}
+	var eventOnly []*detEvent
+	for _, ev := range evs {
+		if ev.line < lo || ev.line > hi {
+			eventOnly = append(eventOnly, ev)
+			continue
+		}
+		var best *flow.Node
+		for _, n := range included {
+			if ev.line < n.Line || ev.line > n.EndLine {
+				continue
+			}
+			if best == nil || (n.EndLine-n.Line) < (best.EndLine-best.Line) {
+				best = n
+			}
+		}
+		if best == nil {
+			eventOnly = append(eventOnly, ev)
+			continue
+		}
+		assigned[best] = append(assigned[best], ev)
+	}
+	var items []*detItem
+	for _, n := range included {
+		it := &detItem{node: n, line: n.Line}
+		if n.Kind == flow.KindBranch || n.Kind == flow.KindLoop {
+			it.children = r.buildItems(n.Children, assigned[n], lo, hi)
+		} else {
+			it.events = assigned[n]
+		}
+		items = append(items, it)
+	}
+	for _, ev := range eventOnly {
+		items = append(items, &detItem{line: ev.line, events: []*detEvent{ev}})
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].line < items[j].line })
+	return items
+}
+
+// relocateEvents re-anchors call events whose source line falls outside the
+// span (a helper query can inherit its line from a duplicate main-file query)
+// onto the helper tree's SQL nodes, keeping the call under its real branch.
+func (r *detFlowRenderer) relocateEvents(lo, hi int) {
+	if r.tree == nil {
+		return
+	}
+	var sqlNodes []*flow.Node
+	var walk func(ns []*flow.Node)
+	walk = func(ns []*flow.Node) {
+		for _, n := range ns {
+			if n.Kind == flow.KindSQL && n.Line >= lo && n.Line <= hi {
+				sqlNodes = append(sqlNodes, n)
+			}
+			walk(n.Children)
+		}
+	}
+	walk(r.tree.Root)
+	if len(sqlNodes) == 0 {
+		return
+	}
+	used := map[*flow.Node]bool{}
+	for _, ev := range r.allEvents {
+		if ev.line < lo || ev.line > hi {
+			continue
+		}
+		for _, n := range sqlNodes {
+			if ev.line >= n.Line && ev.line <= n.EndLine {
+				used[n] = true
+			}
+		}
+	}
+	for _, ev := range r.allEvents {
+		if ev.line >= lo && ev.line <= hi {
+			continue
+		}
+		if ev.dc == nil {
+			continue
+		}
+		matched := false
+		for _, n := range sqlNodes {
+			if used[n] {
+				continue
+			}
+			for _, q := range n.QueryIDs {
+				if q == ev.dc.queryID || q == ev.dc.canonKey {
+					ev.line = n.Line
+					used[n] = true
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		for _, n := range sqlNodes {
+			if used[n] {
+				continue
+			}
+			ev.line = n.Line
+			used[n] = true
+			break
+		}
+	}
+}
+
+func (r *detFlowRenderer) renderItems(items []*detItem, indent string) string {
+	var sb strings.Builder
+	for i := 0; i < len(items); {
+		it := items[i]
+		if it.node != nil && it.node.Kind == flow.KindBranch && it.node.Sub == "if" {
+			j := i + 1
+			for j < len(items) {
+				n := items[j].node
+				if n != nil && n.Kind == flow.KindBranch && (n.Sub == "elseif" || n.Sub == "else") {
+					j++
+					continue
+				}
+				break
+			}
+			sb.WriteString(r.renderBranchChain(items[i:j], indent))
+			i = j
+			continue
+		}
+		sb.WriteString(r.renderItem(it, indent))
+		i++
+	}
+	return sb.String()
+}
+
+func (r *detFlowRenderer) renderItem(it *detItem, indent string) string {
+	if it.node == nil {
+		var sb strings.Builder
+		for _, ev := range it.events {
+			r.emitEvent(&sb, ev, indent)
+		}
+		return sb.String()
+	}
+	switch it.node.Kind {
+	case flow.KindBranch:
+		return r.renderBranchChain([]*detItem{it}, indent)
+	case flow.KindLoop:
+		return r.renderLoop(it, indent)
+	case flow.KindSQL:
+		var sb strings.Builder
+		for _, ev := range it.events {
+			r.emitEvent(&sb, ev, indent)
+		}
+		return sb.String()
+	default:
+		var sb strings.Builder
+		for _, ev := range it.events {
+			r.emitEvent(&sb, ev, indent)
+		}
+		return sb.String()
+	}
+}
+
+func (r *detFlowRenderer) branchCond(n *flow.Node, chainRoot bool) (string, bool) {
+	if n == nil {
+		return "", false
+	}
+	if n.Sub == "else" {
+		if !chainRoot {
+			return "", true
+		}
+		return r.deriveElseCond(n)
+	}
+	if n.Predicate != nil {
+		return detGoCond(n.Predicate, r.cond)
+	}
+	if strings.TrimSpace(n.Cond) == "" {
+		return "", false
+	}
+	e := parseDetCond(n.Cond)
+	return detGoCond(&e, r.cond)
+}
+
+func (r *detFlowRenderer) deriveElseCond(n *flow.Node) (string, bool) {
+	if r.tree == nil {
+		return "", false
+	}
+	prev, ok := findPrevChainBranches(r.tree.Root, n)
+	if !ok || len(prev) == 0 {
+		return "", false
+	}
+	var parts []string
+	for _, b := range prev {
+		if b.Predicate == nil {
+			return "", false
+		}
+		cond, ok := detGoCond(b.Predicate, r.cond)
+		if !ok {
+			return "", false
+		}
+		parts = append(parts, "!("+cond+")")
+	}
+	return strings.Join(parts, " && "), true
+}
+
+func findPrevChainBranches(nodes []*flow.Node, target *flow.Node) ([]*flow.Node, bool) {
+	for i, n := range nodes {
+		if n == target {
+			start := i
+			for start > 0 {
+				p := nodes[start-1]
+				if p.Kind == flow.KindBranch && (p.Sub == "if" || p.Sub == "elseif") {
+					start--
+					continue
+				}
+				break
+			}
+			if start == i {
+				return nil, false
+			}
+			var prev []*flow.Node
+			for j := start; j < i; j++ {
+				p := nodes[j]
+				if p.Kind != flow.KindBranch || (p.Sub != "if" && p.Sub != "elseif") {
+					return nil, false
+				}
+				prev = append(prev, p)
+			}
+			return prev, true
+		}
+		if found, ok := findPrevChainBranches(n.Children, target); ok {
+			return found, true
+		}
+	}
+	return nil, false
+}
+
+func (r *detFlowRenderer) renderBranchChain(chain []*detItem, indent string) string {
+	var sb strings.Builder
+	open := false
+	for _, it := range chain {
+		n := it.node
+		r.total++
+		if r.hints[n.Line] != "" && elidableHints[r.hints[n.Line]] {
+			r.elided++
+			continue
+		}
+		if r.sqlCovered[n] {
+			r.rendered++
+			r.renderedLines[n.Line] = true
+			continue
+		}
+		cond, ok := r.branchCond(n, !open)
+		if !ok {
+			// The condition span's own root arm is the condition the method
+			// already represents; when its predicate cannot be expressed
+			// against this endpoint's request contract, project its body
+			// rather than wrapping or dropping it.
+			if n == r.softRoot && !open {
+				body := r.renderItems(it.children, indent)
+				if body != "" {
+					sb.WriteString(body)
+					r.rendered++
+					r.renderedLines[n.Line] = true
+					r.renderedBodies++
+				}
+				continue
+			}
+			if r.shouldRecordGap(it) {
+				r.recordGap(n, "branch")
+			}
+			continue
+		}
+		body := r.renderItems(it.children, indent+"\t")
+		if body == "" {
+			// Transliterable branch with no planned work: emit no empty if.
+			r.rendered++
+			r.renderedLines[n.Line] = true
+			continue
+		}
+		switch {
+		case !open:
+			sb.WriteString(indent + "if " + cond + " {\n")
+		case n.Sub == "else":
+			sb.WriteString(indent + "} else {\n")
+		default:
+			sb.WriteString(indent + "} else if " + cond + " {\n")
+		}
+		sb.WriteString(body)
+		open = true
+		r.rendered++
+		r.renderedLines[n.Line] = true
+		r.renderedBodies++
+	}
+	if open {
+		sb.WriteString(indent + "}\n")
+	}
+	return sb.String()
+}
+
+func (r *detFlowRenderer) renderLoop(it *detItem, indent string) string {
+	n := it.node
+	r.total++
+	if r.hints[n.Line] != "" && elidableHints[r.hints[n.Line]] {
+		r.elided++
+		return ""
+	}
+	if r.isFetchLoop(n) {
+		capture := r.fetchCapture(n)
+		if capture == "" {
+			r.recordGap(n, "loop")
+			return ""
+		}
+		body := r.renderItems(it.children, indent+"\t")
+		r.rendered++
+		r.renderedLines[n.Line] = true
+		if body == "" {
+			// The store read's capture + shaping range owns the iteration.
+			return ""
+		}
+		clause := "for range " + capture + " {"
+		if strings.Contains(body, "row.") {
+			clause = "for _, row := range " + capture + " {"
+		}
+		return indent + clause + "\n" + body + indent + "}\n"
+	}
+	if n.Sub == "while" {
+		cond := ""
+		tr := strings.TrimSpace(n.Cond)
+		if tr != "1" {
+			if n.Predicate == nil {
+				r.recordGap(n, "loop")
+				return ""
+			}
+			goCond, ok := detGoCond(n.Predicate, r.cond)
+			if !ok {
+				r.recordGap(n, "loop")
+				return ""
+			}
+			cond = goCond
+		}
+		body := r.renderItems(it.children, indent+"\t")
+		if body == "" {
+			r.recordGap(n, "loop")
+			return ""
+		}
+		r.rendered++
+		r.renderedLines[n.Line] = true
+		r.renderedBodies++
+		if cond == "" {
+			return indent + "for {\n" + body + indent + "}\n"
+		}
+		return indent + "for " + cond + " {\n" + body + indent + "}\n"
+	}
+	r.recordGap(n, "loop")
+	return ""
+}
+
+func (r *detFlowRenderer) isFetchLoop(n *flow.Node) bool {
+	if r.hints[n.Line] == flow.HintFetchIterate {
+		return true
+	}
+	var has func(ns []*flow.Node) bool
+	has = func(ns []*flow.Node) bool {
+		for _, c := range ns {
+			if c.Kind == flow.KindSQL && c.Sub == "FETCH" {
+				return true
+			}
+			if c.Kind == flow.KindLoop {
+				continue
+			}
+			if has(c.Children) {
+				return true
+			}
+		}
+		return false
+	}
+	return has(n.Children)
+}
+
+func (r *detFlowRenderer) fetchCapture(n *flow.Node) string {
+	for _, q := range n.QueryIDs {
+		if cap := r.captureByQID[q]; cap != "" {
+			return cap
+		}
+	}
+	for _, ev := range r.allEvents {
+		if ev.dc != nil && ev.line >= n.Line && ev.line <= n.EndLine && ev.dc.capture != "" {
+			return ev.dc.capture
+		}
+	}
+	return ""
+}
+
+func (r *detFlowRenderer) shouldRecordGap(it *detItem) bool {
+	if it == nil {
+		return false
+	}
+	if len(it.events) > 0 {
+		return true
+	}
+	for _, c := range it.children {
+		if r.shouldRecordGap(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *detFlowRenderer) recordGap(n *flow.Node, kind string) {
+	r.missing++
+	r.gaps = append(r.gaps, detFlowGap{kind: kind, line: n.Line, cond: n.Cond})
+}
+
+func (r *detFlowRenderer) flowTODOs() []string {
+	if r.missing == 0 {
+		return nil
+	}
+	sort.SliceStable(r.gaps, func(i, j int) bool { return r.gaps[i].line < r.gaps[j].line })
+	out := []string{fmt.Sprintf(
+		"// tuxconv:TODO %s: %s — %d of %d branch/loop constructs in the legacy "+
+			"body are not rendered as Go control flow; the statements below are "+
+			"this method's whole walk, so every construct listed here is work "+
+			"this method does not do",
+		ControlFlowNotRendered, r.methodName, r.missing, r.total)}
+	for _, g := range r.gaps {
+		out = append(out, fmt.Sprintf("//   legacy %s at line %d: %s — not rendered",
+			g.kind, g.line, detCondText(g.cond)))
+	}
+	return out
+}
+
+// emitEvent renders one store or helper call event at the requested indent.
+func (r *detFlowRenderer) emitEvent(sb *strings.Builder, ev *detEvent, indent string) {
+	if ev == nil {
+		return
+	}
+	var b strings.Builder
+	if ev.kind == 1 {
+		if ev.h == nil {
+			return
+		}
+		r.emittedHelpers[ev.h] = true
+		r.recordPre(ev.h.pre)
+		h2 := *ev.h
+		h2.pre = nil
+		switch r.mode {
+		case detFlowController:
+			detEmitHelper(&b, &h2)
+		default:
+			detEmitFnHelper(&b, &h2, r.outs, r.voidRet, r.inClosure)
+		}
+	} else {
+		if ev.dc == nil {
+			return
+		}
+		r.emittedCalls[ev.dc] = true
+		switch r.mode {
+		case detFlowController:
+			detEmitControllerStoreCall(&b, ev.dc, r.predecl[ev.dc])
+		default:
+			detEmitFnStoreCall(&b, ev.dc, r.outs, r.voidRet, r.inClosure, &r.errDecl)
+		}
+	}
+	writeIndented(sb, b.String(), indent)
+}
+
+func (r *detFlowRenderer) recordPre(lines []string) {
+	for _, ln := range lines {
+		if ln == "" || r.preSeen[ln] {
+			continue
+		}
+		r.preSeen[ln] = true
+		r.preDecls = append(r.preDecls, ln)
+	}
+}
+
+func writeIndented(sb *strings.Builder, text, indent string) {
+	if text == "" {
+		return
+	}
+	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
+		sb.WriteString(indent)
+		sb.WriteString(line)
+		sb.WriteString("\n")
+	}
+}
+
+// detEmitControllerStoreCall renders one controller store call. When the
+// call sits inside a branch/loop, its capture is predeclared at method scope
+// so response shaping emitted after the flow tree still sees it.
+func detEmitControllerStoreCall(sb *strings.Builder, dc *detCall, capturePredeclared bool) {
+	call := detCallLine(dc)
+	if dc.shape == "error" {
+		sb.WriteString("err = " + call + "\n")
+		sb.WriteString("if err != nil {\n\treturn nil, err\n}\n")
+		return
+	}
+	if capturePredeclared {
+		sb.WriteString(dc.capture + ", err = " + call + "\n")
+	} else {
+		sb.WriteString(dc.capture + ", err := " + call + "\n")
+	}
+	sb.WriteString("if err != nil {\n\treturn nil, err\n}\n")
+}
+
+// detCondRequestMap widens the branch-scoped request map for predicate
+// translation: a chain's else arm (and guards whose condition lives in the
+// sibling arm's header) need the request variables read before the chain.
+// Every non-dropped Fget in the file's preamble/conditions is eligible, with
+// the branch-scoped map winning where both know a host.
+func detCondRequestMap(s *Service, c *ir.Condition, base map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range base {
+		out[k] = v
+	}
+	add := func(ops []ir.FmlOp) {
+		for _, op := range ops {
+			if op.Kind != ir.FmlGet || op.Dropped || op.Error || op.Target == "" {
+				continue
+			}
+			h := normHost(op.Target)
+			if h == "" {
+				continue
+			}
+			if _, ok := out[h]; !ok {
+				out[h] = fieldFromFML(op.Field)
+			}
+		}
+	}
+	if c != nil {
+		add(c.FmlOps)
+	}
+	if s != nil && s.Main != nil {
+		add(s.Main.FmlOps)
+		for i := range s.Main.Conditions {
+			add(s.Main.Conditions[i].FmlOps)
+		}
+	}
+	return out
+}
+
+// detFilterReqMap drops provenance entries whose Go request field is not in
+// this endpoint's request contract. Binding a condition or store arg to a
+// field the generated request struct does not declare would not compile.
+func detFilterReqMap(in map[string]string, byName map[string]string) map[string]string {
+	out := map[string]string{}
+	for host, field := range in {
+		if field == "" {
+			continue
+		}
+		if byName != nil {
+			if _, ok := byName[strings.ToLower(field)]; !ok {
+				continue
+			}
+		}
+		out[host] = field
+	}
+	return out
+}
+
+// detLineNested reports whether line sits inside any branch or loop node.
+func detLineNested(tree *flow.Tree, line int) bool {
+	if tree == nil {
+		return false
+	}
+	var walk func(ns []*flow.Node) bool
+	walk = func(ns []*flow.Node) bool {
+		for _, n := range ns {
+			if n.Line > line {
+				continue
+			}
+			if n.Line <= line && line <= n.EndLine {
+				if n.Kind == flow.KindBranch || n.Kind == flow.KindLoop {
+					return true
+				}
+				if walk(n.Children) {
+					return true
+				}
+				continue
+			}
+			if walk(n.Children) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(tree.Root)
+}
+
+// detCaptureType renders the Go type of a store call's capture variable.
+func detCaptureType(dc *detCall) string {
+	switch dc.shape {
+	case "single":
+		if dc.rowName != "" {
+			return "*models." + dc.rowName
+		}
+	case "rows":
+		if dc.rowName != "" {
+			return "[]*models." + dc.rowName
+		}
+	case "scalar":
+		return "int64"
+	}
+	return ""
+}
+
+// detFnControlFlowRendered is detFnControlFlow with the renderer's own
+// decisions supplied: a construct the structured walker rendered as Go
+// control flow is finished work, and skipped events are not guard leaks.
+func (s *Service) detFnControlFlowRendered(h *plan.FnHelper, ordered []*detCall, nested []detHelper, rendered map[int]bool, emittedOrdered []*detCall, emittedNested []detHelper) fnControlFlowReport {
+	rep := s.detFnControlFlow(h, ordered, nested)
+	if len(rendered) == 0 {
+		return rep
+	}
+	for i := range rep.items {
+		if rendered[rep.items[i].line] {
+			rep.items[i].verdict = "rendered as Go control flow"
+			rep.items[i].rendered = true
+		}
+	}
+	rep.rendered, rep.elided, rep.missing = 0, 0, 0
+	for i := range rep.items {
+		switch {
+		case rep.items[i].rendered:
+			rep.rendered++
+		case rep.items[i].verdict == verdictNotRendered:
+			rep.missing++
+		default:
+			rep.elided++
+		}
+	}
+	rep.leaks = fnFindGuardLeaks(rep.items, emittedOrdered, emittedNested)
+	return rep
+}

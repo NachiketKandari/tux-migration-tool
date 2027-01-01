@@ -28,6 +28,7 @@ func RenderServiceBody(p *Plan, src string) (methods string, extras string, ok b
 	}
 	e := newBodyEmitter(p, &unit)
 	e.src = src
+	e.computeSharedGlobals()
 	entry := e.findEntry()
 	if entry == nil {
 		return "", "", false
@@ -90,6 +91,12 @@ type bodyEmitter struct {
 	errMsgVar       string
 	paramSet        map[string]bool
 	assignedNames   map[string]bool
+
+	sharedGlobals  map[string]bool
+	globalDefaults map[string]string
+	globals        map[string]bool
+	structVars     map[string]bool
+	initialized    map[string]bool
 }
 
 func newBodyEmitter(p *Plan, unit *pystmt.Unit) *bodyEmitter {
@@ -99,7 +106,8 @@ func newBodyEmitter(p *Plan, unit *pystmt.Unit) *bodyEmitter {
 		stmtByQuery: map[string]int{}, stmtByStart: map[int]int{},
 		bufRoles:   map[string]ir.FmlBufferRole{},
 		localTypes: map[string]string{}, hostTypes: map[string]string{},
-		allTypes: map[string]string{},
+		allTypes: map[string]string{}, structVars: map[string]bool{},
+		initialized: map[string]bool{},
 	}
 	for i := range unit.Funcs {
 		fn := &unit.Funcs[i]
@@ -144,6 +152,202 @@ func newBodyEmitter(p *Plan, unit *pystmt.Unit) *bodyEmitter {
 	return e
 }
 
+// computeSharedGlobals identifies file-scope/header host variables that are
+// shared across functions. In C they are globals (one per process); keeping
+// them as per-method locals silently breaks every helper that reads state
+// established by the entry. They become service instance attributes instead.
+func (e *bodyEmitter) computeSharedGlobals() {
+	e.sharedGlobals = map[string]bool{}
+	e.globalDefaults = map[string]string{}
+	if e.p == nil || e.p.Facts == nil {
+		return
+	}
+	for _, v := range e.p.Facts.VarDecls {
+		if v.Func != "" {
+			continue
+		}
+		if py := pystmt.PyName(normalizeHostName(v.Name)); py != "_" && !isRuntimeGlobal(py) {
+			if _, ok := e.allTypes[py]; !ok && v.Type != "" {
+				e.allTypes[py] = v.Type
+			}
+		}
+	}
+	// File-scope struct hosts (e.g. `struct foo st_var;`) have fields assigned
+	// in the entry/helpers. Model MEMSET/declaration as SimpleNamespace so
+	// member writes work; the header field layout is not in the recovered .pc.
+	for _, line := range strings.Split(e.src, "\n") {
+		if m := regexp.MustCompile(`^\s*struct\s+[A-Za-z_][A-Za-z0-9_]*\s+([A-Za-z_][A-Za-z0-9_]*)`).FindStringSubmatch(line); m != nil {
+			if py := pystmt.PyName(normalizeHostName(m[1])); py != "_" {
+				e.structVars[py] = true
+				e.sharedGlobals[py] = true
+			}
+		}
+	}
+	e.sharedGlobals = collectSharedGlobals(e.p, e.src, e.allTypes)
+	// collectSharedGlobals resets sharedGlobals; merge detected structs back.
+	for py := range e.structVars {
+		e.sharedGlobals[py] = true
+	}
+	// FML buffer pointers (FBFR32 *) are file-scope Tuxedo globals. The C
+	// declaration includes a typedef pointer that Facts.VarDecls can omit, so
+	// detect them directly from file-scope declarations; otherwise helper
+	// functions reference a bare name that only exists in the entry local.
+	for _, line := range strings.Split(e.src, "\n") {
+		if m := regexp.MustCompile(`^\s*FBFR32\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)`).FindStringSubmatch(line); m != nil {
+			if py := pystmt.PyName(normalizeHostName(m[1])); py != "_" && !isRuntimeGlobal(py) {
+				e.sharedGlobals[py] = true
+			}
+		}
+	}
+	for py := range e.sharedGlobals {
+		e.globalDefaults[py] = e.defaultForPyName(py)
+	}
+}
+
+// collectSharedGlobals identifies file-scope/header host variables that are
+// shared across functions. In C they are globals (one per process); keeping
+// them as per-method locals silently breaks every helper that reads state
+// established by the entry. They become service instance attributes instead.
+func collectSharedGlobals(p *Plan, src string, allTypes map[string]string) map[string]bool {
+	shared := map[string]bool{}
+	if p == nil || p.Facts == nil {
+		return shared
+	}
+	for _, v := range p.Facts.VarDecls {
+		if v.Func != "" {
+			continue
+		}
+		py := pystmt.PyName(normalizeHostName(v.Name))
+		if py == "_" || isRuntimeGlobal(py) {
+			continue
+		}
+		shared[py] = true
+	}
+	candidates := map[string]bool{}
+	addCandidate := func(n string) {
+		n = normalizeHostName(n)
+		if n == "" {
+			return
+		}
+		if py := pystmt.PyName(n); py != "_" && !isRuntimeGlobal(py) {
+			candidates[py] = true
+		}
+	}
+	if p.IR != nil {
+		for _, h := range p.IR.HostVars {
+			addCandidate(h.Name)
+		}
+		for _, q := range p.IR.Queries {
+			for _, col := range q.RowShape {
+				addCandidate(col)
+			}
+			for _, b := range q.Binds {
+				addCandidate(strings.TrimPrefix(b, ":"))
+			}
+		}
+		for _, op := range p.IR.FmlOps {
+			addCandidate(op.Target)
+		}
+	}
+	lines := strings.Split(src, "\n")
+	for py := range candidates {
+		if shared[py] {
+			continue
+		}
+		count := 0
+		for _, fn := range p.Facts.Functions {
+			start, end := fn.BodyStartLine, fn.BodyEndLine
+			if start <= 0 || end > len(lines) {
+				continue
+			}
+			re := regexp.MustCompile(`\b` + regexp.QuoteMeta(py) + `\b`)
+			for l := start; l <= end; l++ {
+				if re.MatchString(lines[l-1]) {
+					count++
+					break
+				}
+			}
+		}
+		if count >= 2 {
+			shared[py] = true
+		}
+	}
+	return shared
+}
+
+// SharedGlobalDefaults returns the initial value map for the service
+// instance's legacy file-scope host variables.
+func SharedGlobalDefaults(p *Plan, src string) map[string]string {
+	out := map[string]string{}
+	if p == nil {
+		return out
+	}
+	types := map[string]string{}
+	if p.IR != nil {
+		for _, h := range p.IR.HostVars {
+			py := pystmt.PyName(normalizeHostName(h.Name))
+			if _, ok := types[py]; !ok {
+				types[py] = h.CType
+			}
+		}
+	}
+	if p.Facts != nil {
+		for _, v := range p.Facts.VarDecls {
+			py := pystmt.PyName(normalizeHostName(v.Name))
+			if _, ok := types[py]; !ok && v.Type != "" {
+				types[py] = v.Type
+			}
+		}
+	}
+	tmp := &bodyEmitter{allTypes: types}
+	for py := range collectSharedGlobals(p, src, types) {
+		out[py] = tmp.defaultForName(py)
+	}
+	return out
+}
+
+func (e *bodyEmitter) defaultForPyName(py string) string {
+	// defaultForName works from the C spelling; PyName is idempotent for the
+	// host-variable shapes here.
+	return e.defaultForName(py)
+}
+
+func (e *bodyEmitter) refPy(py string) string {
+	if e.globals != nil && e.globals[py] {
+		return "self." + py
+	}
+	return py
+}
+
+func (e *bodyEmitter) refName(cname string) string {
+	return e.refPy(pystmt.PyName(normalizeHostName(cname)))
+}
+
+func (e *bodyEmitter) setMethodGlobals(fn *pystmt.Func, params map[string]bool) {
+	locals := map[string]bool{}
+	for _, s := range allStmts(fn.Stmts) {
+		if s.Kind == pystmt.Decl {
+			for _, n := range e.declNames(s) {
+				locals[pystmt.PyName(n)] = true
+			}
+		}
+		// A recognised counted-for loop binds a Python loop variable locally;
+		// its body must reference that local, not a same-named C global.
+		if s.Kind == pystmt.For && s.Init != nil && s.Init.Kind == pystmt.ExprAssign &&
+			s.Init.L != nil && s.Init.L.Kind == pystmt.ExprIdent {
+			locals[pystmt.PyName(s.Init.L.Name)] = true
+		}
+	}
+	e.globals = map[string]bool{}
+	for py := range e.sharedGlobals {
+		if locals[py] || params[py] {
+			continue
+		}
+		e.globals[py] = true
+	}
+	e.exprCtx.globals = e.globals
+}
+
 func (e *bodyEmitter) findEntry() *pystmt.Func {
 	want := strings.ToLower(strings.TrimSpace(e.p.Service))
 	for i := range e.unit.Funcs {
@@ -164,6 +368,7 @@ func (e *bodyEmitter) reset() {
 	e.switchDepth = 0
 	e.loopSwitchDepth = 0
 	e.errMsgVar = ""
+	e.initialized = map[string]bool{}
 }
 
 func (e *bodyEmitter) line(format string, args ...any) {
@@ -295,6 +500,9 @@ func (e *bodyEmitter) isStringType(t string) bool {
 
 func (e *bodyEmitter) defaultForName(name string) string {
 	py := pystmt.PyName(name)
+	if e.structVars[py] {
+		return "SimpleNamespace()"
+	}
 	t := strings.ToLower(strings.TrimSpace(e.allTypes[py]))
 	switch {
 	case strings.Contains(t, "*"):
@@ -320,6 +528,10 @@ func (e *bodyEmitter) defaultForName(name string) string {
 func (e *bodyEmitter) renderEntryMethod(fn *pystmt.Func) {
 	e.collectTypes(fn.Stmts)
 	params := serviceParams(e.p)
+	// Entry params mirror the legacy file-scope host variables read from the
+	// FML buffer. Those that are shared globals are stored on self so helper
+	// methods observe the same state as in the C process.
+	e.setMethodGlobals(fn, map[string]bool{})
 	e.paramSet = map[string]bool{}
 	e.assignedNames = map[string]bool{}
 	for _, prm := range params {
@@ -339,10 +551,22 @@ func (e *bodyEmitter) renderEntryMethod(fn *pystmt.Func) {
 	e.line("def process_request(%s) -> Dict[str, Any]:", sig)
 	e.indent = 2
 	e.line("\"\"\"Translated body of %s (source order preserved).\"\"\"", docSafe(e.p.Service))
+	if len(params) > 0 {
+		// Capture the caller's arguments before the prologue resets local host
+		// variables (C MEMSET) that share their names; the FML request buffer
+		// seed below must see the incoming values, not the reset locals.
+		e.line("_entry_inputs = {")
+		e.indent++
+		for _, prm := range params {
+			e.line("%s: %s,", pyStr(prm), prm)
+		}
+		e.indent--
+		e.line("}")
+	}
 	e.emitPrologue(fn, params, true)
 	e.emitStmts(fn.Stmts)
 	if !endsWithReturn(e.b.String()) {
-		e.line("return _svc_result(TPSUCCESS, ptr_fml_Ibuffer)")
+		e.line("return _svc_result(TPSUCCESS, self.ptr_fml_Ibuffer)")
 	}
 }
 
@@ -350,14 +574,17 @@ func (e *bodyEmitter) renderHelperMethod(fn *pystmt.Func) {
 	e.collectTypes(fn.Stmts)
 	paramNames := make([]string, 0, len(fn.Params))
 	paramByC := map[string]string{}
+	paramSet := map[string]bool{}
 	e.paramSet = map[string]bool{}
 	for _, prm := range fn.Params {
 		py := pystmt.PyName(prm.Name)
 		paramNames = append(paramNames, py)
 		e.paramSet[py] = true
+		paramSet[py] = true
 		e.assignedNames[py] = true
 		paramByC[prm.Name] = py
 	}
+	e.setMethodGlobals(fn, paramSet)
 	e.collectAssigned(fn.Stmts)
 	decls := make([]string, len(paramNames))
 	for i, n := range paramNames {
@@ -534,6 +761,14 @@ func (e *bodyEmitter) emitPrologue(fn *pystmt.Func, params []string, isEntry boo
 	e.line(`SQLMSG = ""`)
 	e.line(`LIBMSG = ""`)
 	e.line("_rowcount = 0")
+	if isEntry {
+		for _, prm := range params {
+			if e.globals[prm] {
+				e.line("self.%s = %s  # legacy file-scope host variable", prm, prm)
+				e.initialized["self."+prm] = true
+			}
+		}
+	}
 	for i, st := range e.p.Statements {
 		if st.Kind == ir.QuerySelectMulti {
 			e.line("_cursor_%d = None", i+1)
@@ -552,11 +787,13 @@ func (e *bodyEmitter) emitPrologue(fn *pystmt.Func, params []string, isEntry boo
 		if py == "_" || paramSet[py] || localSet[py] || emitted[py] {
 			return
 		}
-		if isRuntimeGlobal(py) {
+		if isRuntimeGlobal(py) || e.globals[py] {
+			// Shared globals live on self and are initialised once in __init__.
 			return
 		}
 		emitted[py] = true
 		e.line("%s = %s", py, e.defaultForName(cname))
+		e.initialized[py] = true
 	}
 	if e.p.IR != nil {
 		for _, h := range e.p.IR.HostVars {
@@ -631,7 +868,7 @@ func (e *bodyEmitter) emitStmts(stmts []pystmt.Stmt) {
 				end := e.findTxEnd(stmts, i+1)
 				if end < 0 {
 					e.comment("source %d: legacy transaction begin without matching commit", s.Span.StartLine)
-					if lhs := assignmentLHS(s); lhs != "" {
+					if lhs := e.assignmentLHS(s); lhs != "" {
 						e.line("%s = 0", lhs)
 					}
 					continue
@@ -639,7 +876,7 @@ func (e *bodyEmitter) emitStmts(stmts []pystmt.Stmt) {
 				e.comment("legacy transaction opens at source %d", s.Span.StartLine)
 				e.line("with self.repo.transaction():")
 				e.indent++
-				if lhs := assignmentLHS(s); lhs != "" {
+				if lhs := e.assignmentLHS(s); lhs != "" {
 					e.line("%s = 0", lhs)
 				}
 				if s.Kind == pystmt.If {
@@ -650,7 +887,7 @@ func (e *bodyEmitter) emitStmts(stmts []pystmt.Stmt) {
 				e.emitStmts(stmts[i+1 : end])
 				e.indent--
 				e.comment("legacy transaction closes at source %d", stmts[end].Span.StartLine)
-				if lhs := assignmentLHS(&stmts[end]); lhs != "" {
+				if lhs := e.assignmentLHS(&stmts[end]); lhs != "" {
 					e.line("%s = 0  # legacy commit succeeded", lhs)
 				} else if stmts[end].Kind == pystmt.If {
 					e.comment("legacy commit-failure arm at source %d is owned by the repository exception path", stmts[end].Span.StartLine)
@@ -660,7 +897,7 @@ func (e *bodyEmitter) emitStmts(stmts []pystmt.Stmt) {
 				i = end
 				continue
 			case txEnd:
-				if lhs := assignmentLHS(s); lhs != "" {
+				if lhs := e.assignmentLHS(s); lhs != "" {
 					e.line("%s = 0  # legacy transaction commit", lhs)
 				} else if s.Kind == pystmt.If {
 					e.comment("legacy commit-failure arm at source %d is owned by the repository exception path", s.Span.StartLine)
@@ -762,14 +999,15 @@ func (e *bodyEmitter) findTxEnd(stmts []pystmt.Stmt, from int) int {
 	return abort
 }
 
-func assignmentLHS(s *pystmt.Stmt) string {
+func (e *bodyEmitter) assignmentLHS(s *pystmt.Stmt) string {
 	if s == nil || s.Kind != pystmt.Assign || s.LHS == nil {
 		return ""
 	}
-	// rendered by the caller's context would be nicer, but this shape is a
-	// bare local identifier in every transaction marker.
+	// Transaction markers assign a bare identifier that may be a shared C
+	// global (e.g. i_returncode); resolve it through refPy so writes and
+	// later reads use the same self. attribute.
 	if s.LHS.Kind == pystmt.ExprIdent {
-		return pystmt.PyName(s.LHS.Name)
+		return e.refPy(pystmt.PyName(s.LHS.Name))
 	}
 	return ""
 }
@@ -779,7 +1017,7 @@ func (e *bodyEmitter) emitTxAbort(s *pystmt.Stmt) {
 	e.indent++
 	e.line("self.repo.rollback_only()")
 	e.indent--
-	if lhs := assignmentLHS(s); lhs != "" {
+	if lhs := e.assignmentLHS(s); lhs != "" {
 		e.line("%s = -1", lhs)
 	}
 }
@@ -891,10 +1129,12 @@ func (e *bodyEmitter) emitAssign(s *pystmt.Stmt) {
 	lhs := e.lvalue(s.LHS)
 	if s.Op == "++" {
 		e.line("%s += 1", lhs)
+		e.initialized[lhs] = true
 		return
 	}
 	if s.Op == "--" {
 		e.line("%s -= 1", lhs)
+		e.initialized[lhs] = true
 		return
 	}
 	rhsAst := unwrapCasts(s.RHS)
@@ -921,12 +1161,26 @@ func (e *bodyEmitter) emitAssign(s *pystmt.Stmt) {
 		e.emitSeedInputBuffer(lhs)
 		return
 	}
+	// Character-array element write, e.g. c_sip_id[0] = '0'. Python str is
+	// immutable; rebuild the value at the character offset instead. This
+	// runs after Fget/Fadd/Fchg so indexed status writes are not caught.
+	if cur := unwrapCasts(s.LHS); cur != nil && cur.Kind == pystmt.ExprIndex && cur.L != nil && len(cur.Args) > 0 {
+		if e.targetIsString(cur.L) {
+			base := e.lvalue(cur.L)
+			pos := e.exprCtx.renderExpr(&cur.Args[0])
+			rhs := e.exprCtx.renderExpr(s.RHS)
+			e.line("%s = %s + _text(%s)[(%s) + 1:]  # legacy char-array element assignment at source %d", base, rhs, base, pos, s.Span.StartLine)
+			e.initialized[base] = true
+			return
+		}
+	}
 	op := s.Op
 	if op == "" {
 		op = "="
 	}
 	rhs := e.exprCtx.renderExpr(s.RHS)
 	e.line("%s %s %s  # source %d", lhs, op, rhs, s.Span.StartLine)
+	e.initialized[lhs] = true
 }
 
 func isRqstData(expr *pystmt.Expr) bool {
@@ -951,11 +1205,14 @@ func (e *bodyEmitter) emitSeedInputBuffer(lhs string) {
 	e.line("field: value for field, value in {")
 	e.indent++
 	for i, f := range e.p.Inputs {
+		// Read the captured entry argument (the caller's input buffer), not
+		// the local/instance variable: the translated body resets some hosts
+		// from MEMSET before this seeding statement runs.
 		param := pyIdent(strings.TrimSpace(f.Source))
 		if i < len(params) {
 			param = params[i]
 		}
-		e.line("%s: %s,", pyStr(f.FML), param)
+		e.line("%s: _entry_inputs[%s],", pyStr(f.FML), pyStr(param))
 	}
 	e.indent--
 	e.line("}.items() if value is not None")
@@ -1019,6 +1276,15 @@ func (e *bodyEmitter) emitCall(s *pystmt.Stmt) {
 			return
 		}
 		e.todoCall(s)
+	case "rtrim":
+		if len(args) >= 1 {
+			dst := e.lvalue(&args[0])
+			e.line("%s = _text(%s).rstrip()  # legacy rtrim at source %d", dst, dst, line)
+			return
+		}
+		e.todoCall(s)
+	case "initdbglvl":
+		e.comment("source %d: legacy INITDBGLVL — debug level is owned by the module logger", line)
 	case "sprintf", "snprintf":
 		e.emitSprintf(args, line)
 	case "memset":
@@ -1175,7 +1441,7 @@ func (e *bodyEmitter) bufferRef(expr *pystmt.Expr) string {
 		cur = cur.L
 	}
 	if cur.Kind == pystmt.ExprIdent {
-		return pystmt.PyName(cur.Name)
+		return e.refPy(pystmt.PyName(cur.Name))
 	}
 	return e.exprCtx.renderExpr(cur)
 }
@@ -1219,6 +1485,11 @@ func (e *bodyEmitter) targetIsString(expr *pystmt.Expr) bool {
 		return true
 	}
 	if cur.Kind == pystmt.ExprUnary && cur.Op == "&" {
+		// `(char *)&single_char_var` is still a string target; only numeric
+		// host variables use _number/float conversion.
+		if cur.L != nil {
+			return e.targetIsString(cur.L)
+		}
 		return false
 	}
 	if cur.Kind == pystmt.ExprMember && strings.EqualFold(cur.Name, "arr") {
@@ -1387,6 +1658,7 @@ func (e *bodyEmitter) emitFml(s *pystmt.Stmt, name string, args []pystmt.Expr, s
 	e.line("if %s.has(%s):  # legacy %s read at source %d", buf, field, name, line)
 	e.indent++
 	e.line("%s = %s", target, conv(fmt.Sprintf("%s.get(%s)", buf, field)))
+	e.initialized[target] = true
 	if statusLHS != "" {
 		e.line("%s = 0", statusLHS)
 	}
@@ -1394,7 +1666,13 @@ func (e *bodyEmitter) emitFml(s *pystmt.Stmt, name string, args []pystmt.Expr, s
 	e.indent--
 	e.line("else:")
 	e.indent++
-	e.line("%s = %s", target, fallback)
+	// Tuxedo Fget32 leaves the destination untouched when the field is
+	// absent (FNOTPRES). Only assign a fallback when the target was never
+	// initialised earlier in the method.
+	if !e.initialized[target] {
+		e.line("%s = %s", target, fallback)
+		e.initialized[target] = true
+	}
 	if statusLHS != "" {
 		e.line("%s = -1", statusLHS)
 	}
@@ -1493,7 +1771,7 @@ func (e *bodyEmitter) renderBinds(st *Statement) string {
 	parts := make([]string, 0, len(st.Binds))
 	for _, b := range st.Binds {
 		name := normalizeHostName(strings.TrimPrefix(b, ":"))
-		parts = append(parts, fmt.Sprintf("%s: %s", pyStr(b), pystmt.PyName(name)))
+		parts = append(parts, fmt.Sprintf("%s: %s", pyStr(b), e.refPy(pystmt.PyName(name))))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }
@@ -1538,14 +1816,14 @@ func (e *bodyEmitter) emitSQL(s *pystmt.Stmt) {
 			e.comment("tuxconv:TODO[svcgen]: arity refusal leaves the row map unavailable: %s", oneLine(st.ArityErr))
 		}
 		for _, col := range st.RowShape {
-			target := pystmt.PyName(normalizeHostName(col))
+			target := e.refPy(pystmt.PyName(normalizeHostName(col)))
 			e.line("%s = _row.get(%s)", target, pyStr(col))
 		}
 		e.indent--
 		e.indent--
 		e.line("except Exception as _ex:")
 		e.indent++
-		e.line("SQLCODE = -1")
+		e.line("SQLCODE = int(getattr(_ex, \"sqlcode\", -1))")
 		e.line("SQLMSG = _text(_ex)")
 		e.indent--
 	default:
@@ -1556,7 +1834,7 @@ func (e *bodyEmitter) emitSQL(s *pystmt.Stmt) {
 		e.indent--
 		e.line("except Exception as _ex:")
 		e.indent++
-		e.line("SQLCODE = -1")
+		e.line("SQLCODE = int(getattr(_ex, \"sqlcode\", -1))")
 		e.line("SQLMSG = _text(_ex)")
 		e.indent--
 	}
@@ -1630,7 +1908,7 @@ func (e *bodyEmitter) hoistConditionPrelude(s *pystmt.Stmt) string {
 	// C assignment-inside-condition: hoist a simple `(x = rhs)` group.
 	if lhs, rhs, cond, ok := splitAssignInCond(text); ok {
 		r := e.exprCtx.renderExpr(parseExprPtr(rhs))
-		e.line("%s = %s  # legacy assignment inside condition", pystmt.PyName(lhs), r)
+		e.line("%s = %s  # legacy assignment inside condition", e.refPy(pystmt.PyName(lhs)), r)
 		text = cond
 	}
 	// tpcall/tpacall inside a condition: call it before the branch and compare

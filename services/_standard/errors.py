@@ -29,7 +29,7 @@ class RepositoryError(BatchError):
     """A database operation failed.
 
     ``operation`` is the SQL constant name (for example
-    ``UPDATE_ACCOUNT_STATUS_QUERY``) or the repository method name. It is the
+    ``UPDATE_ITEM_STATUS_QUERY``) or the repository method name. It is the
     stable identifier a test asserts and a log line shows.
     """
 

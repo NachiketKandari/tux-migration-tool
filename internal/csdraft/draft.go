@@ -246,7 +246,7 @@ func draftQueryOrder(f *ir.File, scens []*flow.Scenario) []*ir.Query {
 }
 
 // ComponentOf derives the class stem from the entry name: the SVC_ prefix
-// dropped, snake segments Pascal-joined (SVC_CUST_GET_DTL → CustGetDtl).
+// dropped, snake segments Pascal-joined (SVC_EXAMPLE_GET → ExampleGet).
 func ComponentOf(stem string) string {
 	s := strings.TrimPrefix(stem, "SVC_")
 	parts := strings.Split(s, "_")
@@ -266,7 +266,7 @@ func ComponentOf(stem string) string {
 }
 
 // routeStemOf renders the route prefix: the stem minus the SVC_ prefix,
-// lowercased with underscores kept (CUST_GET_DTL → cust_get_dtl).
+// lowercased with underscores kept (EXAMPLE_GET → example_get).
 func routeStemOf(stem string) string {
 	return strings.ToLower(strings.TrimPrefix(stem, "SVC_"))
 }

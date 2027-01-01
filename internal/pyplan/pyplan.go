@@ -107,8 +107,8 @@ type RepoMethod struct {
 	// into this method (Phase 1 consolidation): identical statement, spelled
 	// with different inter-token whitespace. Orchestration reads them so a
 	// method whose sites sit in different dispatch arms is still required in
-	// every block that calls it — on dtcmpt.pc one holiday probe folds from
-	// lines 450, 608 and 965, i.e. from three different case arms.
+	// every block that calls it — a query in the sample source folds from
+	// three lines in three different case arms.
 	MergedSrcLines []int
 	// MergedQueryIDs are the IR query ids folded into this method, the
 	// retained one first. They are the fold's audit trail: every query id in
@@ -514,7 +514,7 @@ func firstTable(q *ir.Query) string {
 	if len(q.Tables) == 0 {
 		return "row"
 	}
-	// DB-link-qualified tables (SCHEME@CONTENT_DB) and schema-qualified
+	// DB-link-qualified tables (SCHEMA@DB_LINK) and schema-qualified
 	// names sanitize to Python-safe identifiers.
 	return cleanPyName(strings.ToLower(common.PyIdent(q.Tables[0])))
 }
@@ -614,10 +614,10 @@ func isWordByte(b byte) bool {
 }
 
 // columnToken extracts the first column reference from a clause. SQL
-// function calls are transparent to it (`NVL(T_ACCOUNT_ID,0)` yields
-// `account_id`), a dotted alias takes its last segment, and a short table
+// function calls are transparent to it (`NVL(T_ITEM_ID,0)` yields
+// `item_id`), a dotted alias takes its last segment, and a short table
 // prefix is dropped when enough segments remain
-// (`T_ACCOUNT_STATUS_FLG` -> `status_flg`).
+// (`T_ITEM_STATUS_FLG` -> `item_status_flg`).
 func columnToken(clause string) string {
 	token := firstColumnRef(clause)
 	if token == "" {
@@ -790,8 +790,8 @@ func bindIdx(binds, rowShape []string) []int {
 	return out
 }
 
-// Camel converts snake/dashed identifiers to CamelCase (bat_px_demo_rt →
-// BatPxDemoRt).
+// Camel converts snake/dashed identifiers to CamelCase (bat_sample_item →
+// BatSampleItem).
 // CodeView renders the entry body for the LLM seam (BP-6, the batch analogue
 // of the query-replaced branch view): every EXEC SQL span becomes one
 // placeholder line naming the deterministic call or cursor op, dropped
@@ -866,8 +866,8 @@ func (p *Plan) Orchestration(src string) []OrchestrationBlock {
 		b.View = strings.Join(texts, "\n")
 		for _, m := range p.Repo {
 			// A folded method must be required in every block that calls it,
-			// not just the block holding its retained site's line: on
-			// dtcmpt.pc the holiday probe folds from three lines in three
+			// not just the block holding its retained site's line: a query
+			// in the sample source folds from three lines in three
 			// different switch arms.
 			if m.calledIn(r.start, r.end) {
 				b.Methods = append(b.Methods, m.Name)

@@ -43,7 +43,7 @@ type Prop struct {
 type QueryPlan struct {
 	ID       string  `json:"id"`
 	Kind     string  `json:"kind"` // select-single | select-multi | dml | merge
-	Name     string  `json:"name"` // const name (GetCUSTDetailsQuery)
+	Name     string  `json:"name"` // const name (GetItemDetailsQuery)
 	SQL      string  `json:"sql"`
 	Params   []Param `json:"params"`
 	RowProps []Prop  `json:"row_props,omitempty"`
@@ -63,7 +63,7 @@ type QueryPlan struct {
 	// "S3nnnn" literal in the legacy errlog call), so the emitted exception
 	// can name the operator-visible code rather than only the driver's
 	// message. It is a runtime value read from the source, not a constant
-	// written here, so no customer's code is baked into this package.
+	// written here, so no input-specific code is baked into this package.
 	ErrCode string `json:"err_code,omitempty"`
 	// GuardLine is the legacy line the guard itself starts on. It is NOT the
 	// query's end line: the two differ by the whitespace and any comment
@@ -567,7 +567,7 @@ func cleanSQL(sql string) string {
 func propNameOf(bind string) string { return common.UpperSnake(bind) }
 
 // pascalOf derives a parameter name from a host var when the mapping
-// leaves it unset (sql_customer_no → CustomerNo).
+// leaves it unset (sql_record_no → RecordNo).
 // It delegates to common.Pascal (uniform-ir plan §3.3/Phase 4: one shared
 // rule promoted from here, so the plan and CsNamer cannot drift).
 func pascalOf(bind string) string { return common.Pascal(bind) }

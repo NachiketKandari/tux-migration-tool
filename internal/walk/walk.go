@@ -30,13 +30,13 @@ import (
 // package emits for it. Either may be shorter than the other when a row shape
 // is only partly known; index both defensively.
 type Read struct {
-	// QueryID is the IR query id ("q4", "cur_get_tblc_dtls"); "" when the
+	// QueryID is the IR query id ("q4", "cur_get_sample_rows"); "" when the
 	// call has no IR record.
 	QueryID string
 	// Capture is the Go variable the read's result binds to
-	// ("getGetTblcDtlsRows").
+	// ("getSampleRows").
 	Capture string
-	// RowType is the models row struct name ("GetTblcDtls").
+	// RowType is the models row struct name ("SampleRow").
 	RowType string
 	// Hosts are the legacy host variables of the row shape, in select-list
 	// order. Normalized on the way in.

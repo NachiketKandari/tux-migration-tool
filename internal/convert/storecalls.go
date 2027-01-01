@@ -12,7 +12,7 @@ import (
 )
 
 // Store-call capture rendering (deterministic view shaping): ReplaceQueries
-// inserts bare calls (`s.store.UpdateDummyProfile(c, tx, …)`), and models
+// inserts bare calls (`s.store.UpdateItem(c, tx, …)`), and models
 // copy that shape — the following `if err != nil` then checks a stale err.
 // The gates reject a discarded result, but the view should teach the
 // accepted shape up front: error-only calls become `err = s.store.X(…)`,

@@ -180,7 +180,7 @@ type Convertcs struct {
 	// set (empty keeps the editable TODO placeholder).
 	Namespace string `yaml:"namespace"`
 	// Area is the draft-time dotted-area default under the root
-	// (convertcs.area: AcmeApplication.CustomerAuthenticate).
+	// (convertcs.area: SampleApplication.SampleFeature).
 	Area string `yaml:"area"`
 }
 
@@ -215,7 +215,7 @@ type Batchpy struct {
 	// OutDir is the default output directory for generated modules.
 	OutDir string `yaml:"outDir"`
 	// FileFilter scopes directory targets to .pc/.pcf files whose base name
-	// contains the substring (case-insensitive) — e.g. "bat_px_" picks only
+	// contains the substring (case-insensitive) — e.g. "bat_sample_" picks only
 	// that family. Empty (default) converts every file in the directory.
 	// Applies only when the target is a directory; an explicitly passed file
 	// always converts.
@@ -450,8 +450,8 @@ type Convert struct {
 	// Mapping is the user endpoint-mapping YAML used when -mapping is absent.
 	Mapping string `yaml:"mapping"`
 	// FileFilter scopes directory targets to .pc/.pcf files whose base name
-	// contains the substring (case-insensitive) — e.g. "px_" picks up
-	// SVC_PX_*.pc and px_*.pc alike. Empty (default) converts every file in
+	// contains the substring (case-insensitive) — e.g. "sample_" picks up
+	// SVC_SAMPLE_*.pc and sample_*.pc alike. Empty (default) converts every file in
 	// the directory. Applies only when the target is a directory; an
 	// explicitly passed file always converts.
 	FileFilter string `yaml:"fileFilter"`

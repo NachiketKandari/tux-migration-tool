@@ -66,7 +66,7 @@ func LowerFirst(s string) string {
 }
 
 // CamelGo renders a delimited identifier as exported CamelCase, lowercasing
-// each segment first ("DEMO_ACC", "demo.acc", "demo acc" → "DemoAcc").
+// each segment first ("SAMPLE_ITEM", "sample.item", "sample item" → "SampleItem").
 // Splits on '_' '.' ' '. The Go-path policy (plan.camel) — byte-identical
 // moves only; the other casing policies are deliberately distinct (AD3).
 func CamelGo(s string) string {
@@ -82,7 +82,7 @@ func CamelGo(s string) string {
 }
 
 // FieldFromFML derives the host field name for an FML field name —
-// FML_ACCOUNT_CD → CompCd. The single naming policy every target path (Go
+// FML_ITEM_CD → ItemCd. The single naming policy every target path (Go
 // request structs, CS request DTOs) reads; readers that must recognize a
 // translated FML read use it instead of re-spelling the convention.
 func FieldFromFML(fml string) string {
@@ -90,7 +90,7 @@ func FieldFromFML(fml string) string {
 }
 
 // CamelLowerGo renders a snake_case identifier with the first segment kept
-// verbatim and later segments capitalized ("account_cd" → "compCd"). The Go
+// verbatim and later segments capitalized ("item_cd" → "itemCd"). The Go
 // field-name policy (gen.camelLower) — the inverse of Export∘CamelGo.
 func CamelLowerGo(s string) string {
 	parts := strings.Split(s, "_")
@@ -109,7 +109,7 @@ func CamelLowerGo(s string) string {
 }
 
 // CamelPy renders an identifier as CamelCase preserving inner case, after
-// sanitizing non-identifier bytes to '_' ("FML_PX-ITEM" → "FMLPxItem"-shaped).
+// sanitizing non-identifier bytes to '_' ("FML_SAMPLE-ITEM" → "FMLSampleItem"-shaped).
 // The Python-path policy (pyplan.Camel) — case-preserving where CamelGo
 // lowercases; splits on '_' '-' '.' (AD3: the policies are load-bearing
 // and distinct).
@@ -144,7 +144,7 @@ func PyIdent(s string) string {
 // Pascal renders a delimited identifier as PascalCase, stripping the corpus
 // Hungarian/type prefixes (sql_, vc_, v_, c_, l_, d_, i_, f_) first
 // (uniform-ir plan §3.3: promoted from csplan.pascalOf so every backend
-// shares one rule). "sql_customer_no" → "CustomerNo".
+// shares one rule). "sql_record_no" → "RecordNo".
 func Pascal(s string) string {
 	name := StripHungarianPrefix(strings.TrimPrefix(s, ":"))
 	parts := strings.Split(name, "_")
@@ -178,7 +178,7 @@ func UpperSnake(s string) string {
 }
 
 // Snake renders an identifier as lower_snake, sanitizing non-identifier
-// bytes to '_' first ("FML_PX-ITEM" → "fml_px_item").
+// bytes to '_' first ("FML_SAMPLE-ITEM" → "fml_sample_item").
 func Snake(s string) string {
 	return strings.ToLower(PyIdent(s))
 }

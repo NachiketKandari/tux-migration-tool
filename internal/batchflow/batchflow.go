@@ -27,7 +27,7 @@ type DropKind string
 const (
 	DropTuxedo       DropKind = "tuxedo"       // tpalloc/tpinit/tpbegin/tpcommit/…, tuxgetenv
 	DropFML          DropKind = "fml"          // Fadd32/Fchg32/Fget32/MEMSET/SETNULL
-	DropRegistration DropKind = "registration" // fn_rgstr_bat/fn_bat_pst_msg
+	DropRegistration DropKind = "registration" // batch registration helpers
 	DropDebug        DropKind = "debug"        // INITBATDBGLVL
 	DropErrorLog     DropKind = "errorlog"     // errlog — folded into exception handlers
 )
@@ -219,7 +219,7 @@ func Build(f *ir.File, facts *scanner.SourceFacts, src string) *Flow {
 	// Rebuild pairing is a narrow idiom: a TRUNCATE immediately followed by
 	// an INSERT of the same table (≤15 source lines, no statement between).
 	// A truncate outside that window is a standalone statement and keeps its
-	// own repository method — the reference reg conversion keeps
+	// own repository method — a reference conversion keeps
 	// standalone TRUNCATE separate from the insert even though the two
 	// sit in the same C-mode block.
 	truncByQuery := map[*ir.Query]*ir.Query{}

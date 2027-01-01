@@ -62,7 +62,7 @@ func GoStoreCallPrefix() string {
 // instead.
 //
 // Matching is exact-token, never prefix: the corpus is full of binds like
-// c_mtch_accnt and c_user_id, which derive to cMtchAccnt/cUserId and are
+// c_item_code and c_user_id, which derive to cItemCode/cUserId and are
 // perfectly legal beside a ctx parameter.
 var goReservedParams = map[string]bool{
 	GoStoreRecv:   true,
@@ -81,7 +81,7 @@ var goReservedParams = map[string]bool{
 
 // GoParamReserved reports whether name is already spent by a generated method's
 // own signature — receiver, context, tx handle, or a named return / local the
-// template body binds. Exact-token only: c_mtch_accnt → cMtchAccnt is legal
+// template body binds. Exact-token only: c_item_code → cItemCode is legal
 // beside a ctx parameter.
 func GoParamReserved(name string) bool {
 	return goReservedParams[name]

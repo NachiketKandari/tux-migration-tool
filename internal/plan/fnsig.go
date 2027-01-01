@@ -24,13 +24,14 @@ type FnParam struct {
 // localHelper is one same-file helper discovered by Build: its span, the
 // deterministic signature, and the canonical query IDs its body owns.
 type localHelper struct {
-	name   string
-	goName string
-	start  int
-	end    int
-	params []FnParam
-	ret    string
-	qids   []string
+	name     string
+	goName   string
+	start    int
+	end      int
+	params   []FnParam
+	paramIdx []int // kept params' original C declaration positions
+	ret      string
+	qids     []string
 }
 
 // helperDropParams are the middleware-owned identifiers a helper signature
@@ -50,29 +51,40 @@ var helperDropParams = map[string]bool{
 // declaration cannot be read confidently — the caller keeps the fn's
 // legacy drop/stub handling instead of guessing a signature.
 func helperSignature(def scanner.FunctionDef, src string) ([]FnParam, string, bool) {
+	params, _, ret, ok := helperSignatureDetailed(def, src)
+	return params, ret, ok
+}
+
+// helperSignatureDetailed is helperSignature plus each kept parameter's
+// original C declaration position. Callers bind a legacy call site's kept
+// arguments positionally; keeping the positions means a signature that drops
+// middleware arguments can still align its remaining parameters exactly.
+func helperSignatureDetailed(def scanner.FunctionDef, src string) ([]FnParam, []int, string, bool) {
 	lines := strings.Split(src, "\n")
 	if def.StartLine < 1 || def.BodyStartLine <= def.StartLine || def.BodyStartLine > len(lines) {
-		return nil, "", false
+		return nil, nil, "", false
 	}
 	decl := strings.Join(lines[def.StartLine-1:def.BodyStartLine-1], "\n")
 	nameIdx := strings.Index(decl, def.Name)
 	if nameIdx < 0 {
-		return nil, "", false
+		return nil, nil, "", false
 	}
 	open := strings.Index(decl[nameIdx+len(def.Name):], "(")
 	if open < 0 {
-		return nil, "", false
+		return nil, nil, "", false
 	}
 	open += nameIdx + len(def.Name)
 	content, _, ok := fnBalancedParens(decl, open)
 	if !ok {
-		return nil, "", false
+		return nil, nil, "", false
 	}
 	ret, ok := helperGoType(def.ReturnType)
 	if !ok {
-		return nil, "", false
+		return nil, nil, "", false
 	}
 	var params []FnParam
+	var indexes []int
+	origIdx := 0
 	for _, raw := range fnSplitTopCommas(content) {
 		p := strings.TrimSpace(raw)
 		if p == "" || strings.EqualFold(p, "void") {
@@ -81,25 +93,28 @@ func helperSignature(def scanner.FunctionDef, src string) ([]FnParam, string, bo
 		p = strings.TrimSpace(strings.TrimPrefix(p, "const "))
 		name := fnLastIdent(p)
 		if name == "" || name == p {
-			return nil, "", false // unnamed or malformed parameter
+			return nil, nil, "", false // unnamed or malformed parameter
 		}
 		typ := strings.TrimSpace(p[:strings.LastIndex(p, name)])
 		if typ == "" || helperDropParams[name] {
 			if typ == "" {
-				return nil, "", false
+				return nil, nil, "", false
 			}
+			origIdx++
 			continue
 		}
 		gt, ok := helperGoType(typ)
 		if !ok {
-			return nil, "", false
+			return nil, nil, "", false
 		}
 		if gt == "" {
-			return nil, "", false // a void parameter is never a value
+			return nil, nil, "", false // a void parameter is never a value
 		}
 		params = append(params, FnParam{Name: name, Type: gt})
+		indexes = append(indexes, origIdx)
+		origIdx++
 	}
-	return params, ret, true
+	return params, indexes, ret, true
 }
 
 // helperGoType maps a C declaration type to its Go spelling. Pointer depth

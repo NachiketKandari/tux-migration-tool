@@ -7,7 +7,7 @@
 // — that is the differential oracle's job (§6.2). What it does buy is turning
 // today's silent loss into a number: the drop table (`batchflow.dropKinds`) is
 // undifferentiated and silent, so a construct nobody classified — `exit` on
-// dtcmpt.pc — leaves no trace at all. This package is where it leaves one.
+// the sample source — leaves no trace at all. This package is where it leaves one.
 //
 // Phase 0 of the plan lands it report-only: Compute never gates and never
 // changes emitted output. Phase 3 promotes Findings into hard failures.
@@ -219,7 +219,7 @@ type Input struct {
 }
 
 // exitCalls are process-termination calls. They are absent from
-// batchflow.dropKinds — 38 sites on dtcmpt.pc — which is precisely why the
+// batchflow.dropKinds — many sites on the sample source — which is precisely why the
 // census exists: an unclassified construct that leaves no trace anywhere.
 var exitCalls = map[string]bool{"exit": true, "_exit": true, "abort": true, "longjmp": true}
 
@@ -409,8 +409,8 @@ func statementAccounting(in Input) (StatementAccounting, []Call) {
 	// A registration call whose result is assigned to a variable that a
 	// branch then compares is a guard, not a bare statement:
 	//
-	//	i_returncode = fn_rgstr_bat(...);   // :157
-	//	if (i_returncode != 1) { … }        // :159
+	//	i_returncode = fn_rgstr_bat(...);
+	//	if (i_returncode != 1) { … }
 	//
 	// §3.2: that is a single-instance concurrency control, and it must not
 	// hide inside the same silent bucket as the log call. Matching on the
@@ -444,7 +444,7 @@ func statementAccounting(in Input) (StatementAccounting, []Call) {
 			if !ok {
 				// A function defined in this same file is part of the
 				// batch's own logic — it becomes a service method
-				// (func_spill_over_date on dtcmpt.pc). A C library
+				// (a helper defined in the sample source). A C library
 				// idiom becomes service logic too. Anything else is
 				// genuinely unaccounted for.
 				if idiomCalls[c.Name] || locallyDefined(in.Facts, c.Name) {
@@ -539,7 +539,7 @@ func lastIdent(s string) (string, bool) {
 var registrationNames = []string{"fn_rgstr_bat", "fn_bat_pst_msg"}
 
 // locallyDefined reports whether the name is a function this file defines.
-// Those calls are the batch's own logic (func_spill_over_date), not an
+// Those calls are the batch's own logic (a helper defined in the same file), not an
 // unresolved external — §3.2's "already in SourceFacts.Functions" case.
 func locallyDefined(facts *scanner.SourceFacts, name string) bool {
 	for _, f := range facts.Functions {
@@ -644,8 +644,8 @@ func indefinite(cond string) bool {
 // dispatchAccounting reads each switch's case labels out of the source.
 //
 // It does NOT use SourceFacts.Switches: that field is declared "additive" in
-// the scanner's pinned vocabulary but is empty on dtcmpt.pc even though the
-// file has `switch(sql_msi_intvl_sch_typ)` at line 386 with four arms. A
+// the scanner's pinned vocabulary but is empty on the sample source even though the
+// file has `switch(sample_type)` with four arms. A
 // census that trusted an unpopulated field would report "0 switches, nothing
 // to account for" on exactly the fixture whose case-'D' arm is the defect
 // §6.2 records. Phase 0 adds no scanner field, so the switches are located
@@ -881,7 +881,7 @@ func scanAssignRead(lines []string, d scanner.VarDecl, flow *batchflow.Flow, sql
 	for l := flow.BodyStart; l <= flow.BodyEnd && l-1 < len(lines); l++ {
 		if l == d.Line {
 			// A declaration with an initializer writes the variable
-			// (`int mnth_val[25][12] = {{…}}` spans lines, but the `=`
+			// (`int sample_val[25][12] = {{…}}` spans lines, but the `=`
 			// is on the declaration line).
 			if hasInitializer(lines[l-1], d.Name) {
 				return true, 0

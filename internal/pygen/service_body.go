@@ -640,7 +640,7 @@ func (e *svcEmitter) emitRowFields(b *strings.Builder, m pyplan.RepoMethod) {
 	}
 	// Pro*C leaves INTO/FETCH host variables unchanged when no row arrives.
 	// Assign only inside the not-None arm so a tolerant query keeps the
-	// default the source set immediately before it (reg's tm_status = 'N').
+	// default the source set immediately before it (e.g. the source's item_status = 'N').
 	e.line(b, "if row is not None:")
 	e.indent++
 	for i, name := range m.RowShape {
@@ -1441,7 +1441,7 @@ func (e *svcEmitter) emitLog(b *strings.Builder, level string, args []pystmt.Exp
 
 func (e *svcEmitter) emitErrlog(b *strings.Builder, s *pystmt.Stmt) {
 	// errlog(service, code, text, user, session, message)
-	// The code (S31xxx) selects SQLMSG/TPMSG at the legacy site; it is not a
+	// The code (an error code) selects SQLMSG/TPMSG at the legacy site; it is not a
 	// severity taxonomy and is not carried into the generated log line.
 	if len(s.Args) >= 6 {
 		if _, ok := pystmt.LiteralString(&s.Args[1]); ok {
@@ -1494,7 +1494,7 @@ func (e *svcEmitter) emitStrnCopy(b *strings.Builder, s *pystmt.Stmt) {
 }
 
 // hostString recognises a C host string (`x.arr`) and a constant byte offset
-// into it (`x.arr+8`). The corpus splits a 16-character DP id with exactly
+// into it (`x.arr+8`). The corpus splits a fixed-width record id with exactly
 // this shape; rendering it as `(x + 8)` would add eight to the value.
 func hostString(e *pystmt.Expr) (base string, off int, ok bool) {
 	if e == nil {

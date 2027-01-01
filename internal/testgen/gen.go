@@ -983,7 +983,7 @@ func ifaceFromFile(path string) string {
 // dbCtorCall renders the suite's store construction.
 //
 // A service may hold more than one sqlx.DB — a read handle and a write handle,
-// e.g. NewDummyProfileStore(db, writeDb *sqlx.DB) — and the old code emitted a
+// e.g. NewSampleStore(db, writeDb *sqlx.DB) — and the old code emitted a
 // single argument, so every read ran against a nil *sqlx.DB and the suite
 // panicked before its first assertion.
 //
@@ -999,7 +999,7 @@ func ifaceFromFile(path string) string {
 // the majority path never touches them". That reasoning is wrong, and the
 // grown fixture is what proved it: a generated db suite exercises EVERY method,
 // so a store with a write handle has its write method nil-panic. Measured, not
-// assumed — AddOrder (on g.writeDb) panicked at demo.go:89 with a nil
+// assumed — CreateRecord (on g.writeDb) panicked at sample.go:89 with a nil
 // *sqlx.DB while the reads on g.db passed.
 //
 // A non-sqlx parameter (a config struct, a logger) still gets nil, which
@@ -1036,8 +1036,8 @@ func isSQLXHandle(typ string) bool {
 // ctrlCtorCall renders the suite's controller construction.
 //
 // A converted controller frequently takes more than its own store — the corpus
-// ctor is NewDummyProfileController(store db.DummyProfileStore, userStore
-// commonDB.UserStore) — so hardcoding the single argument produced "not enough
+// ctor is NewSampleController(store db.SampleStore, recordStore
+// commonDB.RecordStore) — so hardcoding the single argument produced "not enough
 // arguments in call" and no controller suite compiled at all.
 //
 // One argument is rendered per declared parameter, mirroring dbCtorCall so both
@@ -1046,7 +1046,7 @@ func isSQLXHandle(typ string) bool {
 //
 // nil rather than a discovered mock is a deliberate limit, not an oversight.
 // gentest only generates mocks for the service's own two interfaces, so a
-// cross-package collaborator (commonDB.UserStore) has no mock to hand over.
+// cross-package collaborator (commonDB.RecordStore) has no mock to hand over.
 // nil compiles, and a method that actually dereferences it fails loudly at the
 // call rather than silently asserting against a stub the tool invented.
 // Generating those mocks is a feature; discovering cross-package interfaces to
@@ -1081,7 +1081,7 @@ func ctrlCtorCall(sc *serviceCtx) string {
 // It used to be a bare `nil` for every parameter that was neither a sqlx handle
 // nor one of this service's own store interfaces. That is right for an interface
 // or a pointer, and every corpus and fixture constructor takes exactly those
-// (*sqlx.DB, db.DummyProfileStore, commonDB.UserStore) — which is why the bug
+// (*sqlx.DB, db.SampleStore, commonDB.RecordStore) — which is why the bug
 // never showed up in a measurement.
 //
 // For a struct it is the worst failure shape available. `nil` compiles, so
@@ -1144,7 +1144,7 @@ func ctorZeroValue(typ string, mi *modelsInfo) string {
 // dbIfaceName reads the db layer's interface declaration and is the
 // authoritative answer, but it synthesizes a fallback name when the
 // declaration cannot be read. The db constructor's own name carries the same
-// information independently: NewDummyProfileStore implies DummyProfileStore, and
+// information independently: NewSampleStore implies SampleStore, and
 // the converted code always derives one from the other.
 //
 // Matching only one of them is how a correct signature still rendered as nil:
@@ -1166,7 +1166,7 @@ func ownStoreNames(sc *serviceCtx) map[string]bool {
 }
 
 // ifaceBaseName strips the package qualifier from a possibly-qualified type
-// name, so `db.DummyProfileStore` and `DummyProfileStore` compare equal. A
+// name, so `db.SampleStore` and `SampleStore` compare equal. A
 // constructor may declare its own store either way depending on whether the
 // layer files import their sibling package, and matching on the qualified form
 // alone would silently fall through to nil for the one argument that matters.
@@ -1270,9 +1270,9 @@ func importsGomock(dir, path string) bool {
 // is a mutation of the user's own module and never a safe default:
 //
 //   - The package may already declare Mock<Iface>. A converted service that
-//     shipped its own doubles (the dummyprofile corpus hand-writes
+//     shipped its own doubles (the sample corpus hand-writes
 //     db/interface_mock.go) would get a second declaration of the same type
-//     and stop compiling — "MockDummyProfileStore redeclared in this block".
+//     and stop compiling — "MockSampleStore redeclared in this block".
 //     The existing mock already satisfies what the generated tests import, so
 //     skipping is both correct and cheaper. Note this is not a *filename*
 //     collision: mock_store.go and interface_mock.go are different files in

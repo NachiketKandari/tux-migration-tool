@@ -23,8 +23,8 @@ runtime debugging does not need a debugger::
 
     Traceback (most recent call last): ...
     last 3 statement(s):
-      #2 UPDATE_ACCOUNT_STATUS_QUERY write rowcount=0 OK
-      #3 INSERT_LEDGER_QUERY write rowcount=1 OK
+      #2 UPDATE_ITEM_STATUS_QUERY write rowcount=0 OK
+      #3 INSERT_ITEM_DETAIL_QUERY write rowcount=1 OK
 """
 
 from __future__ import annotations

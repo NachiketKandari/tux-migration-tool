@@ -56,7 +56,7 @@ export interface FlowReport {
 }
 
 export interface ScenarioArtifact {
-  /** File name relative to the scenarios/ dir, e.g. SVC_X.trn_cd_A.pc */
+  /** File name relative to the scenarios/ dir, e.g. SVC_X.sample_cd_A.pc */
   name: string;
   /** Rendered flattened source — the whole file, uncapped, held in the job bundle. */
   content: string;

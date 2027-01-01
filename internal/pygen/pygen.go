@@ -452,6 +452,6 @@ func projection(prefix string, idx []int) string {
 	return out
 }
 
-// resultKey converts a cursor name to its result-dict key (px_reject →
-// px_reject_records).
+// resultKey converts a cursor name to its result-dict key (sample_reject →
+// sample_reject_records).
 func resultKey(cursor string) string { return cursor + "_records" }

@@ -11,9 +11,9 @@ import (
 // Repository consolidation — Phase 1 of docs/pybatchpy-logic-plan.md.
 //
 // The pre-Phase-1 plan emitted one SQL constant and one repository method per
-// IR query unit, which on dtcmpt.pc meant 16 constants and 16 methods for 16
+// IR query unit, which on a sample source meant 16 constants and 16 methods for 16
 // distinct statements: eight named `fetch_dual*` (named after `FROM DUAL`,
-// which is not a table), four near-identical `fetch_hlm_hldy_mstr*` probes,
+// which is not a table), four near-identical `fetch_sample_record*` probes,
 // and two byte-different spellings of one `INSERT`. This file is the fix and
 // the two rules it needs:
 //
@@ -57,7 +57,7 @@ const foldSep = "\x00"
 //
 // The key is deliberately *stronger* than "equivalent SQL": two statements
 // share it only when their token sequences are identical. The live `-1`
-// holiday probe (dtcmpt.pc:790, case 'B') and the plain probe carry different
+// probe (sample source, case 'B') and the plain probe carry different
 // tokens and therefore keep different methods — which is exactly the §6.2
 // defect-1 class a loose key would happily collapse.
 func foldKey(sql, rowShape, kind string, truncate bool) string {
@@ -96,7 +96,7 @@ func rowShapeOf(q *ir.Query) string {
 //
 // Upper-casing bare identifiers is sound because an unquoted SQL identifier
 // is case-insensitive; string literals and `"quoted"` identifiers keep their
-// bytes, so `'PX'` and `'MI'` never merge. Bind names stay case-sensitive
+// bytes, so `'A'` and `'B'` never merge. Bind names stay case-sensitive
 // because a Pro*C host variable is a C identifier and the emitted Python
 // takes it as a keyword argument name.
 func foldTokens(sql string) []string {
@@ -265,7 +265,7 @@ var dualReserved = map[string]bool{
 //	only builtin calls           → no user function with hidden side effects
 //
 // **The bind conjunct is load-bearing, and it is why `SELECT
-// TO_NUMBER(TO_CHAR(SYSDATE,'YYYY'))` (:196) stays a repository method.** A
+// TO_NUMBER(TO_CHAR(SYSDATE,'YYYY'))` stays a repository method.** A
 // bind-free dual query reads the *database clock*. That is real state owned
 // by the database — its timezone, its notion of "now" — and swapping it for
 // the Python host clock would silently change the run's epoch. It is not
@@ -380,14 +380,14 @@ func itoa(n int) string { return strconv.Itoa(n) }
 
 // hostVarPrefixes are the Pro*C host-variable type prefixes this corpus uses.
 // Stripping them makes a derived name describe the value rather than the
-// C variable (`l_currnt_year` → `currnt_year`).
+// C variable (`l_sample_year` → `sample_year`).
 var hostVarPrefixes = []string{"sql_", "tmp_", "rev_", "l_", "c_", "n_", "d_", "v_", "i_", "s_"}
 
 // dualScope names a `FROM DUAL` statement after the host variable its scalar
-// lands in, instead of after `FROM DUAL` (which is not a table and made eight
-// methods on dtcmpt.pc read `fetch_dual_1` … `fetch_dual_8`).
+// lands in, instead of after `FROM DUAL` (which is not a table and made the
+// methods on the sample source read `fetch_dual_1` … `fetch_dual_8`).
 //
-// The reference port calls the :196 statement `get_current_year()`. That name
+// The reference port calls that statement `get_sample_year()`. That name
 // is a reading of what `TO_NUMBER(TO_CHAR(SYSDATE,'YYYY'))` *means*, and
 // mechanical naming cannot recover meaning from a projection — so this
 // returns the honest mechanical name instead.

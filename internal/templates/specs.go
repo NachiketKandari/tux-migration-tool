@@ -17,12 +17,12 @@ import (
 // FieldSpec is one struct field in a models struct (PRD §4.8.3: json tags =
 // raw FML field names; db tags = SELECT aliases; gin binding validators).
 type FieldSpec struct {
-	Name      string // Go field name, e.g. CompCode
+	Name      string // Go field name, e.g. ItemCode
 	Type      string // string, sql.NullString, sql.NullTime, int64, ...
-	JSONTag   string // raw FML name, e.g. FML_ACCOUNT_CD (request/response fields)
+	JSONTag   string // raw FML name, e.g. FML_ITEM_CD (request/response fields)
 	OmitEmpty bool   // response fields carry ,omitempty
-	DBTag     string // SELECT alias, e.g. ACCOUNT_CD (row-struct fields)
-	Binding   string // gin validator list, e.g. "required,matchaccount"
+	DBTag     string // SELECT alias, e.g. ITEM_CD (row-struct fields)
+	Binding   string // gin validator list, e.g. "required,numeric"
 	ErrMsg    string // custom validator message rendered as error:"..."
 }
 
@@ -92,7 +92,7 @@ type DBMethodData struct {
 	CtxName    string // ctx (common.GoCtx)
 	Params     []ParamSpec
 	Query      string // backtick-free SQL body placed inside a raw string literal
-	VarName    string // scan target variable, e.g. itemDetails / dateinfo / count
+	VarName    string // scan target variable, e.g. itemDetails / status / count
 	RowType    string // models.ItemDetails ("" for scalar results)
 	Scalar     string // int64 etc. when RowType == ""
 	Multi      bool   // SelectContext into []*T
@@ -173,7 +173,7 @@ type DBInterfaceData struct {
 // would render NewXStore() against a one-param ctor and not compile. Point it
 // at a field your target repo actually has (repo.Databases.ReadDatabase.<name>),
 // or set readDBs in the mapping to override it per service.
-const DefaultReadDB = "PX"
+const DefaultReadDB = "PRIMARY"
 
 // ReadDBsOrDefault returns the configured read DBs, falling back to the single
 // DefaultReadDB so the store ctor and its call site can never disagree on
@@ -304,7 +304,7 @@ type HandlerInterfaceData struct {
 	// SAME package and were importing each other by different paths.
 	ControllerPkg string   // "root-folder/controller"
 	DBPkg         string   // "root-folder/db"
-	ReadDBs       []string // "EBATEST", "PX"
+	ReadDBs       []string // "PRIMARY", "REPORTING"
 	Methods       []string
 	CtxName       string // "ctx" (common.GoCtx) — the gin context parameter
 }
@@ -334,20 +334,20 @@ type HandlerMethodData struct {
 	ControllerField string // "controller"
 }
 
-// DBSelectTxData renders a tx-variant single-row read (GetMarks shape in
+// DBSelectTxData renders a tx-variant single-row read (GetItem shape in
 // examples/dbTransactionEx.txt): a mid-flow read inside a sequential-crux flow
 // runs on tx, takes `tx *sqlx.Tx` as its second parameter (PRD §4.2.3 variant
 // rule) and propagates every error — including sql.ErrNoRows — to the flow.
 type DBSelectTxData struct {
 	Receiver  string // g
 	StoreType string // store
-	Name      string // GetMarks
+	Name      string // GetItem
 	CtxName   string // ctx
 	Params    []ParamSpec
 	Query     string
-	VarName   string // "marks"
+	VarName   string // "item"
 	ScanType  string // "sql.NullString"
-	Extract   string // "marks.String"
+	Extract   string // "item.String"
 	Zero      string // `""` — zero-value return on the error path
 	Return    string // "string"
 	// ErrPolicy is the failure contract the legacy SQLCODE guard declared.
@@ -372,17 +372,17 @@ func (d DBSelectTxData) ArgList() string {
 }
 
 // ControllerTxMethodData renders a controller endpoint that wraps a
-// sequential-crux flow in utils.ExecTransaction (AssessQnA shape in
+// sequential-crux flow in utils.ExecTransaction (SubmitReview shape in
 // examples/controllerTxSignature.txt; decision 27): pre-flow reads run outside
 // the tx, every call inside the closure takes tx, post-commit reads assemble
 // the response.
 type ControllerTxMethodData struct {
 	Receiver     string // "c"
 	StructName   string // "controller"
-	Name         string // "AssessQnA"
+	Name         string // "SubmitReview"
 	CtxName      string // "ctx"
-	RequestType  string // "models.AssessQnARequest"
-	ResponseType string // "models.AssessQnAResponse"
+	RequestType  string // "models.SubmitReviewRequest"
+	ResponseType string // "models.SubmitReviewResponse"
 	PreFlow      string // code before the tx opens (errors → return nil, err)
 	TxBody       string // crux sequence; ends with `return nil`
 	PostFlow     string // code after the wrapper; ends with the return statement
@@ -390,7 +390,7 @@ type ControllerTxMethodData struct {
 
 // RouteSpec is one router entry.
 type RouteSpec struct {
-	Path    string // "/pxitemhistory"
+	Path    string // "/sampleitems"
 	Handler string // "ItemHistory"
 }
 
@@ -542,7 +542,7 @@ type TestDBMethodData struct {
 	// Success-NoRows with no expected error, false emits NoRows with the
 	// method's own error. It is decided by the body's zero-rows error and
 	// nothing else — the field used to be called DeleteTx and derived from
-	// the SQL verb, which the corpus contradicts (dummyprofile's DeleteQuestion
+	// the SQL verb, which the corpus contradicts (a sample service's DeleteRecord
 	// is a DELETE-tx that returns an error on zero rows).
 	ToleratesNoRows bool
 	// GT-7: the first failed complete trace's row as a second case.
@@ -562,13 +562,13 @@ type TestControllerFileData struct {
 	DBPkg     string // db package import (Mock<StoreIface> lives there)
 	LoggerPkg string
 	ModelsPkg string
-	SuiteName string // DemoControllerSuiteController
-	StoreVar  string // demoStore (the db.Mock<StoreIface> field)
-	CtrlVar   string // demoController (controller under test)
-	CtrlIface string // DemoController
-	MockType  string // db.MockDemoStore
-	MockCtor  string // db.NewMockDemoStore(suite.mockController)
-	CtorCall  string // NewDemoController(suite.demoStore)
+	SuiteName string // SampleControllerSuiteController
+	StoreVar  string // sampleStore (the db.Mock<StoreIface> field)
+	CtrlVar   string // sampleController (controller under test)
+	CtrlIface string // SampleController
+	MockType  string // db.MockSampleStore
+	MockCtor  string // db.NewMockSampleStore(suite.mockController)
+	CtorCall  string // NewSampleController(suite.sampleStore)
 	NeedsSQL  bool   // database/sql import (sql.Null* mock-row literals)
 	NeedsTime bool   // time import (sql.NullTime / time.Now literals)
 	// GomockPkg is the gomock import path, or "" for the uber-go default. See
@@ -582,7 +582,7 @@ type TestControllerFileData struct {
 // mock method, the EXPECT args after the ctx matcher, and the generated case
 // field carrying its Return payload.
 type CtrlCall struct {
-	Method string   // GetOrderDetails
+	Method string   // GetItemDetails
 	Args   []string // args after the ctx matcher (concrete literal or gomock.Any())
 	Field  string   // mockInput, mockInput2, ...
 	// TakesCtx reports whether the store method declares a ctx parameter. A
@@ -602,7 +602,7 @@ type CtrlCaseField struct {
 	// empty meaning string. Literal, when set, replaces the quoted Value
 	// entirely — a slice or struct value cannot survive being embedded
 	// between quotes, which is how a []string field became the compile error
-	// "cannot use testCase.AnswerID (variable of type string) as []string
+	// "cannot use testCase.ItemID (variable of type string) as []string
 	// value".
 	Type    string
 	Literal string
@@ -681,14 +681,14 @@ func (d TestHandlerMethodData) CasesOrDerived() []HandlerCase {
 // order, request built from the case fields, ErrorContains / NoError+Equal
 // validations.
 type TestControllerMethodData struct {
-	SuiteName string     // DemoControllerSuiteController
-	StoreVar  string     // demoStore
-	CtrlVar   string     // demoController
-	Name      string     // OrderDirect
-	StoreCall string     // store dependency (GetOrderDetails)
+	SuiteName string     // SampleControllerSuiteController
+	StoreVar  string     // sampleStore
+	CtrlVar   string     // sampleController
+	Name      string     // ItemList
+	StoreCall string     // store dependency (GetItemDetails)
 	StoreArgs []string   // EXPECT args after ctx (concrete literals)
 	ReqFields []ReqField // request fields driving the case struct
-	ReqExpr   string     // models.OrderRequest{CompCode: testCase.CompCode} — pointer added by the template
+	ReqExpr   string     // models.ItemRequest{ItemCode: testCase.ItemCode} — pointer added by the template
 	// NoRequest marks a controller method that takes no request. The template
 	// then builds no request and calls it with ctx alone.
 	//
@@ -700,7 +700,7 @@ type TestControllerMethodData struct {
 	// takes no request must not be given one.
 	NoRequest  bool
 	MockReturn string // []any{<store row literal>, nil} — pre-rendered
-	ExpectType string // []*models.OrderResponse
+	ExpectType string // []*models.ItemResponse
 	ExpectExpr string // success expectedOutput literal — pre-rendered
 	// GT-7: multi-call deterministic rendering. Calls is one entry per store
 	// call occurrence; Cases is the case table (StoreError / Success / and
@@ -814,7 +814,7 @@ type TestHandlerFileData struct {
 // declared `string` or embedded between quotes, and both defaults are what
 // produced F5's compile error on the corpus's []string request fields.
 type ReqField struct {
-	Name    string // CompCode
+	Name    string // ItemCode
 	Value   string // assumed fixture value
 	Type    string // declared Go type; empty means string
 	Literal string // pre-rendered literal replacing the quoted Value
@@ -838,7 +838,7 @@ type TestHandlerMethodData struct {
 	Name        string // ItemList — the HANDLER's own name
 	// CtrlMethod is the controller method the handler invokes, which the
 	// mock's EXPECT() must name. It usually equals Name but not always:
-	// handler.GetCustomerDummyProfile calls controller.GetCustomerRP, and
+	// handler.HandleSample calls controller.GetSampleRecord, and
 	// expecting the handler's name produced a method the mock does not have.
 	CtrlMethod string
 	// CtrlCallArgs are the arguments the controller call actually receives,
@@ -846,7 +846,7 @@ type TestHandlerMethodData struct {
 	// why it cannot be inferred from the handler's local request var.
 	CtrlCallArgs []string
 	ReqFields    []ReqField    // request fields driving the case struct
-	ReqInit      string        // models.ItemRequest{CompCode: testCase.CompCode}
+	ReqInit      string        // models.ItemRequest{ItemCode: testCase.ItemCode}
 	SuccessInput string        // []any{<response literal>, nil} — pre-rendered
 	RespType     string        // []*models.ItemResponse
 	Cases        []HandlerCase // GT-7 case table

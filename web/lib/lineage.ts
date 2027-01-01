@@ -323,7 +323,7 @@ export function buildLineage(
       (tok) => `row/bind ${tok} in file`
     );
     // Ledger first: the backend Map joins on source lines (q1 L61-66 →
-    // GetMinAccounts → db/…). Heuristic stays as fallback.
+    // GetMinItems → db/…). Heuristic stays as fallback.
     const qStart = Number(q.start_line ?? q.startLine ?? 0) || 0;
     const qEnd = Number(q.end_line ?? q.endLine ?? 0) || qStart;
     const verified = qStart ? ledgerTargetsFor(qStart, qEnd, id) : [];
@@ -376,7 +376,7 @@ export function buildLineage(
       }
     }
     const rank: Record<Confidence, number> = { exact: 0, derived: 1, related: 2 };
-    // Ledger-verified arm links first (c1 L51-73 → GetAccId → controller/…),
+    // Ledger-verified arm links first (c1 L51-73 → GetItemId → controller/…),
     // then the transitive query/FML ownership as fallback. Verified links
     // keep confidence exact so the UI can badge them.
     const verifiedArm = start ? ledgerTargetsFor(start, end || start, id) : [];

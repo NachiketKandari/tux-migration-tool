@@ -68,9 +68,9 @@ func (b *guardBindings) clone() *guardBindings {
 }
 
 // extendFromAssigns adds body-declared locals that are derived from an
-// already-bound spelling (`axis := request.PxGrowthFlg`,
-// `flag := cFlag`), fixpoint over chains. This keeps the local-variable
-// idiom (the real run declared `c_flag := request.PxGrowthFlg`) bound
+// already-bound spelling (`axis := request.SampleFlag`,
+// `flag := sampleFlag`), fixpoint over chains. This keeps the local-variable
+// idiom (the real run declared `sample_flag := request.SampleFlag`) bound
 // without accepting unrelated names.
 func (b *guardBindings) extendFromAssigns(assigns [][2]string) {
 	for pass := 0; pass < 4; pass++ {

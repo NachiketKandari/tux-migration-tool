@@ -347,9 +347,9 @@ func excerptLines(blocks []flow.LineBlock) int {
 }
 
 // deterministicSuggestion picks draft defaults without any model: the best
-// semantic token source wins — a cursor query's name (cur_px_item_hist →
-// GetPxItemHist), then the first response field (FML_PX_ITEM_DATE →
-// GetPxItemDate), then the first read, then the fallback key. The one home
+// semantic token source wins — a cursor query's name (cur_sample_item_hist →
+// GetSampleItemHist), then the first response field (FML_SAMPLE_ITEM_DATE →
+// GetSampleItemDate), then the first read, then the fallback key. The one home
 // for census-shaped naming: candidates and scenario slices feed it alike.
 func deterministicSuggestion(queryIDs, adds, gets []string, fallback string) aiSuggestion {
 	name := ""
@@ -382,8 +382,8 @@ func deterministicSuggestion(queryIDs, adds, gets []string, fallback string) aiS
 	return sug
 }
 
-// kebabName renders a Go name as a route segment ("GetPxItemHist" →
-// "px-item-hist").
+// kebabName renders a Go name as a route segment ("GetSampleItemHist" →
+// "sample-item-hist").
 func kebabName(name string) string {
 	var sb strings.Builder
 	for i, r := range name {

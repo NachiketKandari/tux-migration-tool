@@ -8,7 +8,7 @@ import (
 
 // ParseCode parses a Go/C# boolean condition into the same tree as Parse:
 // dotted selector chains collapse to their last segment
-// (`request.PxGrowthFlg` → `PxGrowthFlg`) and char/rune literals become
+// (`request.SampleFlag` → `SampleFlag`) and char/rune literals become
 // double-quoted strings, so translated runtime guards land in the legacy
 // predicate grammar without losing their identifier names.
 func ParseCode(text string) Expr {
@@ -79,7 +79,7 @@ func rewriteCode(text string) string {
 // IdentKey is the spelling-insensitive key two identifiers share when they
 // name the same legacy variable in a host language: lowercased CamelLowerGo
 // so snake/camel/Pascal renderings of the SAME name match while distinct
-// legacy names (c_flag vs px_growth_flg) keep their own identity. Callers
+// legacy names (c_flag vs sample_flag) keep their own identity. Callers
 // build their accepted-spelling maps on this key.
 func IdentKey(s string) string {
 	return strings.ToLower(common.CamelLowerGo(s))

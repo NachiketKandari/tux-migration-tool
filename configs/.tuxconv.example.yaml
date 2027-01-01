@@ -101,13 +101,13 @@ buffers:                     # FML buffer-role registry (PF-4.1): variable names
 
 convert:                     # defaults for convert so repeat runs need no CLI arguments
   input: ""                  # Pro*C (.pc/.pcf/.spz/.spc) file or directory converted when the CLI passes no
-                             # positional target (e.g. tux/SVC_DEMO_LIST.pc)
+                             # positional target (e.g. tux/SVC_EXAMPLE.pc)
   mapping: ""                # endpoint-mapping YAML (or mapping directory) used when -mapping
                              # is absent; when both are empty, convert looks in mappings/
                              # and drafts one if nothing is there — review, then re-run
   fileFilter: ""             # directory targets only: convert only the entries whose file
-                             # name contains this substring, case-insensitively — e.g. "px_"
-                             # picks up SVC_PX_*.pc (your services) and skips the rest.
+                             # name contains this substring, case-insensitively — e.g. "sample_"
+                             # picks up SVC_SAMPLE_*.pc (your services) and skips the rest.
                              # Empty (default) = every entry. Helper/fn libs never need to
                              # match (they stay in the resolution pool)
   flowDraft: true            # feed the deterministic flow-tree draft into the controller
@@ -127,7 +127,7 @@ convert:                     # defaults for convert so repeat runs need no CLI a
 batchpy:                     # batch→Python conventions (PRD-2026-09-08 BP-7)
   input: ""                  # Pro*C (.pc/.pcf/.spz/.spc) file or directory converted when the CLI passes no
                              # positional target (mirrors convert.input for the Go path)
-  fileFilter: ""             # directory targets only: substring match on file names, e.g. "bat_px_"
+  fileFilter: ""             # directory targets only: substring match on file names, e.g. "bat_sample_"
   helpers: auto              # auto = also convert sibling fn_*.pc helpers called by a
                              # single-file target | none = convert only the target
   wrapperModule: core.db_router   # the generated import of the db-router wrapper
@@ -147,7 +147,7 @@ convertcs:                   # .NET Core target defaults (flag > config > defaul
   out: ""                    # output root for the component tree (fallback: paths.staged)
   noLLM: false               # deterministic-only kill switch (-no-llm ORs on top)
   namespace: ""              # draft-time root namespace (empty keeps the TODO placeholder)
-  area: ""                   # draft-time dotted area, e.g. AcmeApplication.CustomerAuthenticate
+  area: ""                   # draft-time dotted area, e.g. SampleApplication.SampleFeature
 
 templates:                   # user template overlay (also -templates <dir> on
   dir: ""                    # convertgo/convertbatchpy/convertcs/gentest)

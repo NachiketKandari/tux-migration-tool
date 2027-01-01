@@ -172,7 +172,7 @@ func collisionName(path string) string {
 }
 
 // checklistFile is the structural checklist against the human reference
-// suites (dummyPipelineTest/rpdbtest.txt, rptestcontroller.txt,
+// suites (samplePipelineTest/sampletest.txt, samplecontroller.txt,
 // handler_test.txt): the template-shape markers a generated file must carry
 // for its layer. Findings are advisory only — the plan asks for guidelines,
 // not byte comparison — and never fail a run.

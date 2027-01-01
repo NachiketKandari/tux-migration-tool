@@ -92,7 +92,7 @@ func tokenize(sql string) []sqlToken {
 			}
 		case c == ':':
 			// Pro*C tolerates whitespace between the colon and the host-var
-			// name (`: c_from_date`); the canonical spelling is contiguous.
+			// name (`: c_sample_date`); the canonical spelling is contiguous.
 			j := i + 1
 			for j < len(sql) && (sql[j] == ' ' || sql[j] == '\t') {
 				j++
@@ -155,7 +155,7 @@ func isWordChar(c byte) bool {
 		(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
-// normalizeSQL tokenizes and canonicalizes table aliases: `FROM DEMO_PRICE p`
+// normalizeSQL tokenizes and canonicalizes table aliases: `FROM SAMPLE_TABLE p`
 // rewrites every later bare `p` to the table, so a renamed alias disappears
 // from the comparison while a renamed table still flags (PF-6.2). Pro*C
 // host-variable INTO lists (`SELECT ... INTO :a, :b FROM`) are dropped from

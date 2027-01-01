@@ -115,14 +115,19 @@ func txHelperRole(name string) string {
 // the helper seam and its callers receive it verbatim, so the two
 // independent LLM outputs agree.
 type FnHelper struct {
-	Name      string `json:"name"`    // legacy fn name (fn_is_demo_active)
-	GoName    string `json:"go_name"` // the unit's method name (FnIsDemoActive)
+	Name      string `json:"name"`    // legacy fn name (fn_is_item_active)
+	GoName    string `json:"go_name"` // the unit's method name (FnIsItemActive)
 	StartLine int    `json:"start_line"`
 	EndLine   int    `json:"end_line"`
 	// Params is the kept legacy parameter list in order, with Go types.
 	// Empty when the declaration could not be read (fn-lib mode keeps its
 	// legacy behavior then).
 	Params []FnParam `json:"params,omitempty"`
+	// ParamIndexes maps each kept Params entry to its position in the
+	// legacy C declaration. Call sites bind positionally after dropping
+	// middleware-owned args; empty on older/manual plans, where the
+	// emitter falls back to name-based alignment.
+	ParamIndexes []int `json:"param_indexes,omitempty"`
 	// Return is the Go return type ("int" for the legacy status contract,
 	// "" for void).
 	Return string `json:"return,omitempty"`
@@ -373,7 +378,7 @@ func Build(opts Options) (*Plan, error) {
 			if def.Name == opts.Main.Entry || strings.HasPrefix(def.Name, "chk_") || !called[def.Name] {
 				continue
 			}
-			params, ret, ok := helperSignature(def, opts.Source)
+			params, paramIdx, ret, ok := helperSignatureDetailed(def, opts.Source)
 			if !ok {
 				p.Warnings = append(p.Warnings, fmt.Sprintf(
 					"%s is a same-file helper but its declaration could not be read — its calls keep the legacy drop handling", def.Name))
@@ -388,7 +393,7 @@ func Build(opts Options) (*Plan, error) {
 				goName += "X"
 			}
 			goNames[goName] = true
-			h := localHelper{name: def.Name, goName: goName, start: def.BodyStartLine, end: end, params: params, ret: ret}
+			h := localHelper{name: def.Name, goName: goName, start: def.BodyStartLine, end: end, params: params, paramIdx: paramIdx, ret: ret}
 			for _, q := range opts.Main.Queries {
 				if q.OwningFunction != def.Name {
 					continue
@@ -644,7 +649,7 @@ func Build(opts Options) (*Plan, error) {
 		})
 		p.FnHelpers = append(p.FnHelpers, FnHelper{
 			Name: h.name, GoName: h.goName, StartLine: h.start, EndLine: h.end,
-			Params: h.params, Return: h.ret, Fixed: true,
+			Params: h.params, ParamIndexes: h.paramIdx, Return: h.ret, Fixed: true,
 		})
 	}
 	if len(p.Stubs) > 0 {
@@ -836,7 +841,7 @@ func dmlTxOf(votes map[string][]bool, id string) bool {
 	return tx
 }
 
-// camel turns snake/dotted segments into exported CamelCase (DEMO_ACC_X → DemoAccX).
+// camel turns snake/dotted segments into exported CamelCase (SAMPLE_ITEM_X → SampleItemX).
 // queriesIn derives a condition's query IDs by line overlap when the
 // inventory's explicit references are absent.
 func queriesIn(f *ir.File, c *ir.Condition) []string {

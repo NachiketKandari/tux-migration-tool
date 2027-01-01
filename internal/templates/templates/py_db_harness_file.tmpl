@@ -11,10 +11,10 @@ A suite uses four things:
     import sys
     from _pygentest_harness import Suite, {{.RouterClass}}, {{.ModeClass}}, load, normalise
 
-    M = load("bat_t_account.py")               # import by path, fakes injected
+    M = load("bat_t_item.py")                  # import by path, fakes injected
     router = {{.RouterClass}}(pending=[row])     # rows served to SELECTs, FIFO
-    repo = M.BatPxMkrChkrRepository(router)      # the real generated code runs
-    suite = Suite("bat_t_account")
+    repo = M.BatSampleRepository(router)          # the real generated code runs
+    suite = Suite("bat_t_item")
     ...
     sys.exit(suite.finish())
 

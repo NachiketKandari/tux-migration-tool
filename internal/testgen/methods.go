@@ -152,8 +152,8 @@ func firstWord(s string) string {
 //
 // The answer comes from the body and nowhere else. The tool used to decide this
 // from the SQL verb — "a DELETE-tx discards its result" — which the corpus
-// contradicts twice over: dummyprofile's DeleteQuestion IS a DELETE-tx that
-// checks RowsAffected and returns errors.New("unable to delete the question"),
+// contradicts twice over: a sample service's DeleteRecord IS a DELETE-tx that
+// checks RowsAffected and returns errors.New("unable to delete the record"),
 // and its zero-rows cases then failed with "Received unexpected error".
 //
 // A method whose body states no zero-rows error has no code path that turns
@@ -176,8 +176,8 @@ func dmlNoRowsError(f *dbFact) string {
 }
 
 // dbExpectType renders the expectedOutput Go type. Scalar reads that scan
-// into a sql.Null* return the extracted Go type (GetMarks: NullString scan,
-// string return; QuestionNumberExists: NullInt16 scan, bool return) — the
+// into a sql.Null* return the extracted Go type (GetItem: NullString scan,
+// string return; RecordNumberExists: NullInt16 scan, bool return) — the
 // return type is what the method's callers see, and the human reference
 // suite asserts exactly that.
 func dbExpectType(f *dbFact) string {
@@ -255,7 +255,7 @@ func rowLiteral(sc *serviceCtx, rowType string) string {
 
 // dbExpectExpr renders the Success expectedOutput literal. Tx scalar reads
 // return the extracted type, not the Null* scan var — the fixture zero of
-// the return type matches what the method returns (GetMarks: "").
+// the return type matches what the method returns (GetItem: "").
 func dbExpectExpr(sc *serviceCtx, f *dbFact) string {
 	switch f.Shape {
 	case "multi":
@@ -500,9 +500,9 @@ func zeroExpectLiteral(fx FixtureSource, responseType string) string {
 // declaration.
 //
 // The two-element (value, error) form is right for every read shape and wrong
-// for a method whose only result is `error` — dummyprofile's EditMarks is
-// `EditMarks(ctx, …) error`, and all three payload sites produced
-// "wrong number of arguments to Return for MockDummyProfileStore.EditMarks:
+// for a method whose only result is `error` — a sample service's UpdateItem is
+// `UpdateItem(ctx, …) error`, and all three payload sites produced
+// "wrong number of arguments to Return for MockSampleStore.UpdateItem:
 // got 2, want 1". Routing all three through here is the point: they each
 // carried their own copy of the assumption, and fixing one left the other two
 // broken.
@@ -523,12 +523,12 @@ func storeReturnLiteral(sc *serviceCtx, method, value, errExpr string) string {
 // The element COUNT is the declared result count, with the error last. That is
 // simpler than the special cases it replaces, and each one was a symptom:
 //
-//   - Results == 1 && error → one element. `EditMarks(ctx, …) error` produced
+//   - Results == 1 && error → one element. `UpdateItem(ctx, …) error` produced
 //     "wrong number of arguments to Return … got 2, want 1".
 //   - Results == 1 && anything else → one element too. `GetDB() *sqlx.DB`
 //     produced the same error, and a rule keyed on "error" missed it.
 //   - Results >= 2 → the value placeholder may not be nil for a scalar first
-//     result: `QuestionIdExists(ctx, …) (bool, error)` and `AddQuestion(…)
+//     result: `RecordIdExists(ctx, …) (bool, error)` and `CreateRecord(…)
 //     (string, error)` both produced "argument 0 … is nil, but bool/string is
 //     not nillable".
 //
@@ -623,13 +623,13 @@ func ctrlCaseInputs(sc *serviceCtx, calls []storeCall, trace *LogTrace) []string
 			// path-dependent and the tool has no model of the path:
 			//
 			//	err = utils.ExecTransaction(ctx, c.store.GetDB(), func(…) {
-			//	    if err := c.store.DeleteQnA(…); err != nil { return err }
+			//	    if err := c.store.DeleteRecord(…); err != nil { return err }
 			//
-			// GetDB is an ARGUMENT, reached only after DeleteQnA succeeds. A
-			// StoreError case makes DeleteQnA fail, so GetDB is never called
+			// GetDB is an ARGUMENT, reached only after DeleteRecord succeeds. A
+			// StoreError case makes DeleteRecord fail, so GetDB is never called
 			// and an EXPECT for it can never be satisfied:
 			//
-			//	missing call(s) to *db.MockDummyProfileStore.GetDB()
+			//	missing call(s) to *db.MockSampleStore.GetDB()
 			//
 			// Same failure count either way, one fewer special case. Modelling
 			// the path is real work, not a bug fix — see the plan's open items.
@@ -717,7 +717,7 @@ func renderCtrlMethod(u *unit) (string, error) {
 	expectExpr := responseLiteral(sc, fx, f.ResponseType)
 	// A scalar response has no fields to map, so responseLiteral falls back to
 	// the type's zero value — which asserted "" against a method whose own body
-	// says `return "Marks Edited Successfully", nil`. The log route supplies a
+	// says `return "Item Updated Successfully", nil`. The log route supplies a
 	// real value and wins; this is the assumed-route's third source, and the
 	// equality test is what identifies that the zero was a fallback rather than
 	// a deliberate constant.
@@ -897,8 +897,8 @@ func renderHandlerMethod(u *unit) (string, error) {
 	// one call site, so the value has to be forced to that branch's literal —
 	// otherwise the mock is asked for a method the request never calls:
 	//
-	//	Unexpected call to Mock…Controller.ViewQuestions: there are no
-	//	expected calls of the method "ViewQuestions"
+	//	Unexpected call to Mock…Controller.ListRecords: there are no
+	//	expected calls of the method "ListRecords"
 	guardField, guardValue := routingGuardFor(f)
 	for _, fv := range reqValues {
 		typ, lit := fx.FieldLit(reqBase, fv[0])
@@ -919,8 +919,8 @@ func renderHandlerMethod(u *unit) (string, error) {
 	// returning only `error` needs one element, and one returning a `string`
 	// rejects nil for its value —
 	//
-	//	argument 0 to Return for *controller.MockDummyProfileController
-	//	  .AddQuestion is nil, but string is not nillable
+	//	argument 0 to Return for *controller.MockSampleController
+	//	  .CreateRecord is nil, but string is not nillable
 	//
 	// so all three cases go through returnPayloadLiteral like the store's do.
 	sig := sc.ctrlIface[f.CtrlCall]

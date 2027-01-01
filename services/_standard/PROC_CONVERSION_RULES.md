@@ -197,7 +197,7 @@ Never put SQL, a cursor, or a commit in the service.
    identifiers so a committed artifact need not contain a real schema name.
    Never rewrite the SQL text; fidelity is the contract.
 9. **Census gate** — fail on SQL residue, on uncapped loops without a recorded
-   reason, and on a helper statement that has no accounting rule.
+   reason, and on a helper statement that has no ownership rule.
 
 ## 6. Verification
 

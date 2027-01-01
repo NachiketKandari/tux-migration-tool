@@ -73,7 +73,7 @@ Analyze selectors:
 ./tuxconv analyze <dir> "a.pc, b.pc"
 ./tuxconv analyze <dir> a.pc b.pc
 ./tuxconv analyze files.txt
-./tuxconv analyze <dir> -pattern px_
+./tuxconv analyze <dir> -pattern sample_
 ./tuxconv analyze <dir> -csv out.csv
 ./tuxconv analyze <dir> -weights out.csv -csv rescored.csv
 ```

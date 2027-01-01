@@ -14,11 +14,11 @@ import (
 // FixtureSource provides assumed fixture values for one service.
 type FixtureSource interface {
 	// FieldLit returns the Go type of a json-tagged field and a literal of that
-	// type for the case struct, e.g. ("[]string", `[]string{"answerid"}`).
+	// type for the case struct, e.g. ("[]string", `[]string{"itemid"}`).
 	//
 	// It exists because FieldValues cannot express a non-string field: the
 	// generated case struct declared every field `string`, so a slice-typed
-	// request field produced "cannot use testCase.AnswerID (variable of type
+	// request field produced "cannot use testCase.ItemID (variable of type
 	// string) as []string value". A literal rather than a bare value because
 	// the template embeds it unquoted, which a []string cannot survive.
 	//
@@ -29,10 +29,10 @@ type FixtureSource interface {
 	// RowValues returns one mock row for the db-tag columns, in order.
 	RowValues(cols []string) []string
 	// ColExpr renders the expected-struct field literal for a db column of
-	// the given Go type, e.g. sql.NullString{String: "account_cd", Valid: true}.
+	// the given Go type, e.g. sql.NullString{String: "sample_value", Valid: true}.
 	ColExpr(col, typ string) string
 	// ArgValue renders a store-call bind literal for a param of the given
-	// type, e.g. "account_cd" / time.Now() / 0.
+	// type, e.g. "sample_value" / time.Now() / 0.
 	ArgValue(name, typ string) string
 	// FieldValues returns the json-tagged fields of a models struct as
 	// (field name, assumed value) pairs, in declaration order.
@@ -116,7 +116,7 @@ func (a *AssumedFixtureSource) ArgValue(name, typ string) string {
 //
 // A slice becomes a one-element literal over its element type, and a struct
 // element becomes a composite literal over that struct's own fields, so
-// []models.QnA expands into the fields QnA actually declares rather than a
+// []models.Item expands into the fields Item actually declares rather than a
 // placeholder that would not compile.
 func (a *AssumedFixtureSource) FieldLit(structName, field string) (string, string) {
 	typ, elem, isSlice := a.fieldType(structName, field)
@@ -126,8 +126,8 @@ func (a *AssumedFixtureSource) FieldLit(structName, field string) (string, strin
 	case isSlice:
 		// The TYPE is qualified too, not just the literal. The generated
 		// case struct lives in the db/controller/handler package and the
-		// models file declares its own types unqualified (`QnA []QnA`), so a
-		// raw `[]QnA` as the field declaration is "undefined: QnA" in the
+		// models file declares its own types unqualified (`Item []Item`), so a
+		// raw `[]Item` as the field declaration is "undefined: Item" in the
 		// generated suite. Qualifying only the value would have left the
 		// declaration broken while the literal looked right.
 		q := a.qualified(elem)
@@ -147,8 +147,8 @@ func (a *AssumedFixtureSource) FieldLit(structName, field string) (string, strin
 }
 
 // qualified renders a model type name as the generated test must spell it.
-// A models file declares its own types unqualified (`QnA []QnA`), but the test
-// lives in the db/controller package and refers to them as models.QnA — so an
+// A models file declares its own types unqualified (`Item []Item`), but the test
+// lives in the db/controller package and refers to them as models.Item — so an
 // unqualified name that the inventory knows about gets the package prefix.
 // A name the inventory does not know is already qualified and passes through.
 func (a *AssumedFixtureSource) qualified(name string) string {
@@ -169,7 +169,7 @@ func (a *AssumedFixtureSource) qualified(name string) string {
 //
 // elem stays as written in models; FieldLit qualifies it before rendering,
 // because the generated case struct lives in another package and needs
-// `models.QnA` where the model says `QnA`.
+// `models.Item` where the model says `Item`.
 func (a *AssumedFixtureSource) fieldType(structName, field string) (typ, elem string, isSlice bool) {
 	if a.Models == nil {
 		return "", "", false
@@ -182,7 +182,7 @@ func (a *AssumedFixtureSource) fieldType(structName, field string) (typ, elem st
 		if strings.HasPrefix(t, "[]") {
 			// The element stays as DECLARED. FieldLit qualifies it itself
 			// before rendering, and pre-qualifying here made it look up
-			// "models.QnA" in the struct table, miss, and return an empty
+			// "models.Item" in the struct table, miss, and return an empty
 			// composite literal where the element's own fields belong.
 			return t, t[2:], true
 		}

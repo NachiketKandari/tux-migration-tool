@@ -1,13 +1,13 @@
 """``unittest`` base classes for the two case tables.
 
-    class TestAccountRepository(RepositoryContractTest):
-        module = account_repository
-        repository = account_repository.AccountRepository
+    class TestItemRepository(RepositoryContractTest):
+        module = item_repository
+        repository = item_repository.ItemRepository
         CASES = (...)
         make_repository = lambda self, router: self.repository(router)
 
-    class TestAccountService(ServiceContractTest):
-        service = account_service.AccountService
+    class TestItemService(ServiceContractTest):
+        service = item_service.ItemService
         CASES = (...)
 
 Each row runs in its own ``subTest``, so one broken contract does not hide

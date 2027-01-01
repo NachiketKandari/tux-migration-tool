@@ -61,6 +61,9 @@ examples/
 /dummyPipelineTest/
 /excalidraw_notes/
 /EntireGoPipeline.excalidraw
+/pipeline/
+/scripts/
+/testing new things/
 # local working-copy run config (literals allowed here, never commit them)
 .tuxconv.yaml
 .tuxconv.yaml.*
@@ -81,7 +84,6 @@ examples/
 # local-only Comp sources, their derived goldens and run artifacts — never
 # committed. The tests that pin against them skip when they are absent.
 /test/
-/dt_cmpt/
 
 # Service-reference bundle and the real tree split out of it. They carry
 # proprietary schema identifiers; they are a local working copy only.
@@ -100,6 +102,9 @@ examples/
 !/services/_test_support/**
 !/services/_standard/
 !/services/_standard/**
+# Service tests stay local-only as well.
+/services/_standard/test_*.py
+/services/_standard/example/test_*.py
 # The reference test tree is local-only too (it carries production names).
 /tests/
 /log/
@@ -114,14 +119,15 @@ examples/
 # machine-path and tracked-but-ignored guards no longer run from a fresh clone.
 *_test.go
 
-# Test fixtures and the demo corpus — Pro*C inputs, pinned IR JSON, expected
+# Test fixtures and the sample corpus — Pro*C inputs, pinned IR JSON, expected
 # generator output, the gentest mini-module and its gap report, and the
 # pygentest probe scripts. All stay on disk, so `go test ./...` and the docs'
-# examples still work here; the published tree ships the tool, not demo inputs.
+# examples still work here; the published tree ships the tool, not sample inputs.
 /testdata/
 /internal/pygentest/testdata/
 *.test.mjs
 
-# Keep caches out even under directories re-included above (last rule wins).
+# Keep caches and OS noise out even under directories re-included above (last rule wins).
 **/__pycache__/
 *.pyc
+**/.DS_Store

@@ -11,7 +11,7 @@ import (
 // The statement layer needs three things the scanner's fact vocabulary does
 // not carry: the byte offset behind a line/column pair, the extent of a
 // statement that starts mid-line (Pro*C writes `if(x) i_idx = 0;` on one line
-// 24 times on legacy.pc), and whether a line carries anything but whitespace
+// many times in the sample source), and whether a line carries anything but whitespace
 // and comments. All three are mechanical, so they live here rather than
 // growing the shared scanner — tsscan is a pinned vocabulary and Phase 2 must
 // not perturb it.
@@ -146,11 +146,11 @@ func (s *source) hasCode(line int) bool { return s.codeOnly(line) != "" }
 // no terminator — the end of the last line it occupies up to `limit`.
 //
 // It stops only at `;`, never at `{`. That is what lets a brace-initialised
-// declaration (`int grid_val[25][12] = {{…}};`, legacy.pc:71-95, 25 lines of
+// declaration (`int sample_val[25][12] = {{…}};` in the sample source, 25 lines of
 // initialiser) come back as one statement spanning all of them instead of
 // being cut at the first row.
 //
-// Bracket depth, not paren depth alone, is tracked because `grid_val[i_idx][j]`
+// Bracket depth, not paren depth alone, is tracked because `sample_val[i_idx][j]`
 // and `argv[1]` are ordinary here.
 func (s *source) stmtExtent(line, col, limit int) (int, int) {
 	depth := 0
@@ -188,8 +188,8 @@ func (s *source) stmtExtent(line, col, limit int) (int, int) {
 
 // headerEnd returns the column just past the closing paren of a control
 // header on one line — `if (a == b)` → the column after `)`. It is what
-// separates an unbraced arm's body from its condition, 24 times over on
-// legacy.pc:361-384 (`if(strcmp(…,"X00") == 0) i_idx=0;`).
+// separates an unbraced arm's body from its condition, repeated on the
+// sample source (`if(strcmp(…,"A00") == 0) i_idx=0;`).
 //
 // It returns 0 when the header does not close on this line, which is the
 // caller's signal that the body starts on a later line and that the header
@@ -301,7 +301,7 @@ func (s *source) braceBlock(line, col, limit int) (open, close int, ok bool) {
 
 // blockBraceCol returns the 1-based column of the `{` that opens a control
 // header's body on the header line itself, or 0 when the brace is not there
-// (the `{` is on the next line — the shape legacy.pc uses for every `if`).
+// (the `{` is on the next line — the shape the sample source uses for every `if`).
 func (s *source) blockBraceCol(line, col int) int {
 	text := s.line(line)
 	for i := col - 1; i < len(text); i++ {

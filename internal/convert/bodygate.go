@@ -479,7 +479,7 @@ func identAllowed(name string, allow map[string]bool) bool {
 }
 
 // uncapturedStoreErrs rejects store calls whose result is discarded: the
-// model's bare-call shape (`s.store.UpdateDummyProfile(c, tx, …)`) drops the
+// model's bare-call shape (`s.store.UpdateItem(c, tx, …)`) drops the
 // returned error, and the `if err != nil` that follows then checks a stale
 // err — a real logic drop Tier A cannot see. Accepted bodies assign or test
 // the result (`err = s.store.X(…)`, `rows, err := s.store.X(…)`,

@@ -14,7 +14,7 @@ import (
 // It exists because the alternative was worse than silence. The tpcall
 // placeholder path (internal/convert renderTPCallPlaceholders) is
 // entry-scoped: it reads plan.KindTPCall units, and plan builds those from
-// the entry service's own tpcalls. The corpus entry SVC_DUMMY_PRFL has zero
+// the entry service's own tpcalls. The corpus entry SVC_EXAMPLE has zero
 // tpcalls — both of the file's tpcalls live inside fn helpers. So the
 // placeholder never fired, and a tpcall reached the emitted tree as nothing
 // at all: no call, no TODO, no reason code. A reader of the generated Go
@@ -72,7 +72,7 @@ func detFnTPCallTODOs(goName string, tps []ir.TPCall) []string {
 // the generated callers test the legacy status convention — `== -1` for
 // failure — so returning the legacy SUCCESS value lets execution walk straight
 // past the check. In the corpus that path ends at
-// UpdateRpdDummyProfileDevationq59, which writes the dummy profile to the
+// UpdateSampleRecord, which writes the sample record to the
 // database: a stub that silently succeeds and persists data it never fetched
 // is worse than no stub at all.
 //

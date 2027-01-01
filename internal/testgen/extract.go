@@ -54,7 +54,7 @@ type dbFact struct {
 	// error against a method that returns one.
 	NoRowsContract string
 	// NoRowsError is the error a DML method returns when RowsAffected == 0,
-	// as written in its body: a domain message ("unable to add the question")
+	// as written in its body: a domain message ("unable to add the record")
 	// for the count-check shape, or "sql: no rows in result set" for the
 	// `return sql.ErrNoRows` shape. Empty means the method tolerates zero
 	// rows (the DELETE-tx variant discards the result) and no case is emitted.
@@ -85,7 +85,7 @@ type dbIfaceSig struct {
 	// Results is the declared result COUNT. A DML method that returns only
 	// `error` takes Return(nil), not Return(nil, nil) — the generated
 	// controller suite failed with "wrong number of arguments to Return for
-	// MockDummyProfileStore.EditMarks: got 2, want 1". The first result's TYPE
+	// SampleStore.UpdateItem: got 2, want 1". The first result's TYPE
 	// cannot answer this: `error` is a type like any other, and knowing it is
 	// the only result is what the arity depends on.
 	Results int
@@ -154,7 +154,7 @@ type ctrlFact struct {
 	Paths       []ctrlPath
 	Passthrough bool // body returns the store result without field mapping
 	// ScalarResponse is a basic-literal value the body returns on SUCCESS,
-	// e.g. `return "Marks Edited Successfully", nil`. It is only set when
+	// e.g. `return "Item Updated Successfully", nil`. It is only set when
 	// ResponseType is a basic scalar, where a struct-mapping expectation is
 	// meaningless and the only alternative was the zero value.
 	//
@@ -201,30 +201,30 @@ type handlerFact struct {
 	Name        string
 	RequestType string
 	// CtrlCall is the controller method the handler actually invokes, which
-	// is not always the handler's own name: handler.GetCustomerDummyProfile
-	// calls controller.GetCustomerRP. The generated EXPECT() has to name the
+	// is not always the handler's own name: handler.GetSampleRecord
+	// calls controller.HandleSampleRecord. The generated EXPECT() has to name the
 	// method that exists on the mock.
 	CtrlCall string
 	// CtrlCallArgs is the controller call's arguments after ctx, as written.
 	// It is read from the call site rather than inferred from the handler's
-	// local `var request models.X`, because those two disagree: DisplayMarks
+	// local `var request models.X`, because those two disagree: DisplayItems
 	// binds a request the controller method never receives, and emitting
-	// EXPECT().DisplayMarks(ctx, &request) was over-arity.
+	// EXPECT().DisplayItems(ctx, &request) was over-arity.
 	CtrlCallArgs []string
 	// CtrlBranches is every controller call site in this handler, each with the
 	// request-field comparison that guards it.
 	//
 	// A handler may route one request field to SEVERAL controller methods:
 	//
-	//	if request.RequestType == "B" { data, err = f.controller.ViewQuestions(c, &request) }
-	//	if request.RequestType == "L" { data, err = f.controller.ListSection(c, &request) }
+	//	if request.Mode == "A" { data, err = f.controller.ListRecords(c, &request) }
+	//	if request.Mode == "B" { data, err = f.controller.ListItems(c, &request) }
 	//
 	// CtrlCall keeps only one of them, so the generated EXPECT names a method
 	// the request might not reach. The fixture value is then chosen without
 	// knowing which branch it selects, and the run dies with
 	//
-	//	Unexpected call to Mock…Controller.ViewQuestions: there are no
-	//	expected calls of the method "ViewQuestions"
+	//	Unexpected call to Mock…Controller.ListRecords: there are no
+	//	expected calls of the method "ListRecords"
 	//
 	// Each branch's guard is what lets the renderer pick a value that takes
 	// the branch the EXPECT was written for.
@@ -429,8 +429,8 @@ type layerFacts struct {
 	CtrlCtor     string
 	// CtrlCtorParams is the controller constructor's parameters as written.
 	// A converted controller often takes more than its own store — the corpus
-	// ctor is NewDummyProfileController(store db.DummyProfileStore, userStore
-	// commonDB.UserStore) — and emitting only the first produced "not enough
+	// ctor is NewSampleController(store db.SampleStore, recordStore
+	// commonDB.RecordStore) — and emitting only the first produced "not enough
 	// arguments in call" for every controller suite.
 	CtrlCtorParams []Param
 	HandlerCtor    string
@@ -737,7 +737,7 @@ func extractDBFact(fd *ast.FuncDecl, fset *token.FileSet) *dbFact {
 		}
 	}
 	// ReturnType is the first non-error result (tx scalar reads scan into
-	// sql.Null* but return the extracted Go type — e.g. GetMarks scans
+	// sql.Null* but return the extracted Go type — e.g. GetItem scans
 	// sql.NullString, returns string).
 	if fd.Type.Results != nil {
 		for _, r := range fd.Type.Results.List {
@@ -1000,7 +1000,7 @@ func noRowsContractOf(fd *ast.FuncDecl, fset *token.FileSet) string {
 //
 //	count, err := g.db.ExecContext(...)
 //	if count > 0 { return nil }
-//	return errors.New("unable to add the question")
+//	return errors.New("unable to add the record")
 //
 // and the direct
 //
@@ -1293,7 +1293,7 @@ func extractCtrlFact(fd *ast.FuncDecl, fset *token.FileSet, dbIface map[string]d
 	if len(first.Names) > 0 {
 		f.CtxName = first.Names[0].Name
 	}
-	// A request parameter is optional. DisplayMarks(ctx) is a real endpoint in
+	// A request parameter is optional. DisplayItems(ctx) is a real endpoint in
 	// the corpus and returning nil for it made the controller unit `unsupported`,
 	// which is how the one method the log route missed stayed missing. An empty
 	// RequestType is the honest shape: no request, and the renderer emits a
@@ -1398,12 +1398,12 @@ func extractHandlerFact(fd *ast.FuncDecl, fset *token.FileSet) *handlerFact {
 					// REPLACED, not appended. A handler can route to more
 					// than one controller method:
 					//
-					//	if request.RequestType == "B" { …ViewQuestions(c, &request) }
-					//	if request.RequestType == "L" { …ListSection(c, &request) }
+					//	if request.Mode == "A" { …ListRecords(c, &request) }
+					//	if request.Mode == "B" { …ListItems(c, &request) }
 					//
 					// which is in the corpus. Appending merged both call
 					// sites' arguments and produced
-					// ListSection(c, &request, &request) — three arguments
+					// ListItems(c, &request, &request) — three arguments
 					// to a method that takes two. Each call site's name and
 					// arguments must be overwritten together so they always
 					// describe the same call.

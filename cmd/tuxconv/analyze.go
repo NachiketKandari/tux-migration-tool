@@ -23,7 +23,7 @@ import (
 // explicit folder+name form — and the names after the folder may be
 // multiple positionals or one quoted argument, comma- or space-separated
 // (`analyze folder "a.pc, b.pc"`, `analyze folder a b c`). A selector may
-// omit the extension (`SVC_DEMO_LIST` matches SVC_DEMO_LIST.pc). A `.txt`
+// omit the extension (`SVC_EXAMPLE` matches SVC_EXAMPLE.pc). A `.txt`
 // second positional (or a lone `.txt`) is a file list whose lines carry
 // one-or-more comma/whitespace-separated names: every name resolves inside
 // the folder tree with the same one-match rule, duplicates collapse, and
@@ -187,7 +187,7 @@ func runAnalyze(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
 	csvPath := fs.String("csv", "", "Path to export CSV report (defaults to stdout)")
 	weightsPath := fs.String("weights", "", "Path to a previously generated analysis CSV whose external_fns weights override the defaults (edit the CSV and re-run to re-score)")
-	pattern := fs.String("pattern", "", "Directory mode only: analyze only the Pro*C files whose base name contains this substring (case-insensitive), e.g. -pattern px_")
+	pattern := fs.String("pattern", "", "Directory mode only: analyze only the Pro*C files whose base name contains this substring (case-insensitive), e.g. -pattern sample_")
 
 	flagArgs, positional := reorderArgs(args)
 	if err := fs.Parse(flagArgs); err != nil {

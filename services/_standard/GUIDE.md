@@ -59,9 +59,9 @@ seven available batches.
 ## 2. What is in the workspace
 
 ```
-pythonBatchReal/                 local-only extracted reference tree
-  main.py                        CLI job runner (split from mainapi.txt)
-  api.py                         FastAPI trigger (split from mainapi.txt)
+reference_tree/                 local-only extracted reference tree
+  main.py                        CLI job runner (split from entrypoint_source.txt)
+  api.py                         FastAPI trigger (split from entrypoint_source.txt)
   services/...                   real batch/service sources
   tests/...                      real tests
   core/...                       router/logger/crypto helpers
@@ -81,12 +81,12 @@ services/_standard/              the committed standard kit
   testing/                       fake DB, case tables, unittest base classes
   example/                       a runnable anonymized batch + tests
 
-scripts/extract_refs_bundle.py   deterministic splitter for both dumps
+scripts/extract_reference_bundle.py   deterministic splitter for both dumps
 ```
 
-`batchservicerefs.txt`, `mainapi.txt`, `batchtest/` and `pythonBatchReal/` are
+`reference_bundle.txt`, `entrypoint_source.txt`, `reference_tests/` and `reference_tree/` are
 **git-ignored** because they contain production schema identifiers. The
-standard kit uses generic names (`T_ACCOUNT`, `T_LEDGER`, `T_STAGE`).
+standard kit uses generic names (`T_ITEM`, `T_ITEM_DETAIL`, `T_STAGE`).
 
 ---
 
@@ -147,19 +147,19 @@ Two different test layers:
 One class per batch. One method per executable statement.
 
 ```python
-class TAccountRepository(BaseRepository):
-    def fetch_account(self, account_key):
-        return self.fetch_one("FETCH_ACCOUNT_QUERY", FETCH_ACCOUNT_QUERY,
-                              {"sql_account_key": account_key})
+class TItemRepository(BaseRepository):
+    def fetch_item(self, item_key):
+        return self.fetch_one("FETCH_ITEM_QUERY", FETCH_ITEM_QUERY,
+                              {"sql_item_key": item_key})
 
-    def update_status(self, acc_id, status) -> int:
-        return self.execute("UPDATE_ACCOUNT_STATUS_QUERY",
-                            UPDATE_ACCOUNT_STATUS_QUERY,
-                            {"sql_acc_id": acc_id, "sql_status": status})
+    def update_status(self, item_id, status) -> int:
+        return self.execute("UPDATE_ITEM_STATUS_QUERY",
+                            UPDATE_ITEM_STATUS_QUERY,
+                            {"sql_item_id": item_id, "sql_status": status})
 
-    def insert_ledger(self, acc_id, amount) -> str:
-        return self.insert_returning("INSERT_LEDGER_QUERY", INSERT_LEDGER_QUERY,
-                                     {"sql_acc_id": acc_id, "sql_amount": amount},
+    def insert_detail(self, item_id, value) -> str:
+        return self.insert_returning("INSERT_ITEM_DETAIL_QUERY", INSERT_ITEM_DETAIL_QUERY,
+                                     {"sql_item_id": item_id, "sql_value": value},
                                      out_name="v_row_id")
 ```
 
@@ -190,33 +190,33 @@ is a business failure.
 ## 6. The service standard (orchestration lives here)
 
 ```python
-class TAccountService(BaseService):
-    service_name = "bat_t_account"
+class TItemService(BaseService):
+    service_name = "bat_t_item"
 
     def __init__(self, repo=None, externals=None):
-        super().__init__(repo or TAccountRepository(DatabaseRouter()),
+        super().__init__(repo or TItemRepository(DatabaseRouter()),
                          externals or Externals())
 
-    def process_daily_batch(self, workers=1, process_date=None, account_key=None):
-        self.log_step("account.read", account_key=account_key)
-        account = self.repo.fetch_account(account_key=account_key)
+    def process_daily_batch(self, workers=1, process_date=None, item_key=None):
+        self.log_step("item.read", item_key=item_key)
+        item = self.repo.fetch_item(item_key=item_key)
 
-        if account is None:
-            self.log_skip("account.missing", account_key=account_key)
+        if item is None:
+            self.log_skip("item.missing", item_key=item_key)
             return self._result("SKIPPED", skipped=1)
 
-        if account.status != "ACTIVE":
-            self.log_skip("account.inactive", status=account.status)
+        if item.status != "ACTIVE":
+            self.log_skip("item.inactive", status=item.status)
             return self._result("SKIPPED", skipped=1)
 
         with self.repo.transaction():
-            updated = self.repo.update_status(acc_id=account.acc_id, status="DONE")
+            updated = self.repo.update_status(item_id=item.item_id, status="DONE")
             if updated == 0:
-                raise RowError("status update matched no row", key=account.acc_id)
-            rowid = self.repo.insert_ledger(acc_id=account.acc_id,
-                                            amount=account.balance)
+                raise RowError("status update matched no row", key=item.item_id)
+            rowid = self.repo.insert_detail(item_id=item.item_id,
+                                            value=item.value)
 
-        self.log_step("account.done", rowid=rowid)
+        self.log_step("item.done", rowid=rowid)
         return self._result("SUCCESS", processed=1, rowid=rowid)
 ```
 
@@ -300,22 +300,22 @@ Two tables, both stdlib `unittest`, both database-free.
 ```python
 CASES = (
     RepoCase("update: one row", "update_status", "update",
-             const="UPDATE_ACCOUNT_STATUS_QUERY",
-             binds={"sql_acc_id": "A1", "sql_status": "DONE"},
-             kwargs={"acc_id": "A1", "status": "DONE"},
+             const="UPDATE_ITEM_STATUS_QUERY",
+             binds={"sql_item_id": "A1", "sql_status": "DONE"},
+             kwargs={"item_id": "A1", "status": "DONE"},
              rowcount=1),
     RepoCase("update: zero rows", ..., rowcount=0),
     RepoCase("update: driver error", ..., error=DatabaseError("constraint"),
              expect_error=RepositoryError),
-    RepoCase("fetch: one row", "fetch_account", "select_one",
-             const="FETCH_ACCOUNT_QUERY", binds={"sql_account_key": "A1"},
-             kwargs={"account_key": "A1"}, rows=(("A1", "ACTIVE", 10.0),),
+    RepoCase("fetch: one row", "fetch_item", "select_one",
+             const="FETCH_ITEM_QUERY", binds={"sql_item_key": "A1"},
+             kwargs={"item_key": "A1"}, rows=(("A1", "ACTIVE", 10.0),),
              mode="read"),
 )
 
-class TestAccountRepository(RepositoryContractTest):
+class TestItemRepository(RepositoryContractTest):
     module = R
-    repository = R.TAccountRepository
+    repository = R.TItemRepository
     CASES = CASES
 ```
 
@@ -326,16 +326,16 @@ and commit/rollback scope.
 
 ```python
 ServiceCase(
-    "active account writes",
-    kwargs={"account_key": "A1"},
-    results={"fetch_account": [AccountRow("A1", "ACTIVE", 10.0)],
-             "update_status": [1], "insert_ledger": ["ROW-1"]},
+    "active item writes",
+    kwargs={"item_key": "A1"},
+    results={"fetch_item": [ItemRow("A1", "ACTIVE", 10.0)],
+             "update_status": [1], "insert_detail": ["ROW-1"]},
     expect_calls=(
-        Call("fetch_account", kwargs={"account_key": "A1"}),
-        Call("update_status", kwargs={"acc_id": "A1", "status": "DONE"}),
-        Call("insert_ledger", kwargs={"acc_id": "A1", "amount": 10.0}),
+        Call("fetch_item", kwargs={"item_key": "A1"}),
+        Call("update_status", kwargs={"item_id": "A1", "status": "DONE"}),
+        Call("insert_detail", kwargs={"item_id": "A1", "value": 10.0}),
     ),
-    forbid_calls=("delete_ledger",),
+    forbid_calls=("delete_detail",),
     expect_transactions=1,
     expect_status="SUCCESS",
 )
@@ -458,7 +458,7 @@ the documented partial-body skips.
 | change generated Python | `internal/pygen/`, `internal/pyplan/`, `internal/pystmt/` |
 | change external calls | `internal/pygen/seams.go`, `py_externals_file.tmpl` |
 | change the log contract | `services/_standard/logging_setup.py`, `README.md` §5 |
-| re-extract the dumps | `python3 scripts/extract_refs_bundle.py` |
+| re-extract the dumps | `python3 scripts/extract_reference_bundle.py` |
 
 ---
 

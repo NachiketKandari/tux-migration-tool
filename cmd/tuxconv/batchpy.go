@@ -322,7 +322,7 @@ func writeGuardCensus(w io.Writer, g batchflow.Guards) {
 // while `accounted` does not.
 //
 // The point is that a construct the drop table ignores can no longer be
-// invisible: `exit` appears on 38 sites of the dt_cmpt fixture and, before
+// invisible: `exit` appears on 38 sites of the sample fixture and, before
 // this census, appeared in no report at all.
 func writeBatchCensus(w io.Writer, c pycensus.Census) {
 	if c.SQL.Sites == 0 && c.Statements.Total == 0 {
@@ -433,7 +433,7 @@ func convertBatchFile(ctx context.Context, path string, b config.Batchpy, irOpts
 
 // unresolvedHelperNotes records included fn_*.h helpers whose source is not
 // part of the input. The reference conversions extract two SQL statements from
-// fn_get_err_msg.h; without the header the pipeline cannot see them, and a
+// fn_helper.h; without the header the pipeline cannot see them, and a
 // missing statement must be visible rather than silently absent.
 func unresolvedHelperNotes(src string, facts *scanner.SourceFacts) []string {
 	included := map[string]bool{}

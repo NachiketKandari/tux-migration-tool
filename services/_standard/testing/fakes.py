@@ -5,16 +5,16 @@ No database, no oracledb install, no monkeypatching per test class. Import
 and ``core.db_router`` before any repository module is imported. Then:
 
     router = FakeRouter()
-    router.on("FETCH_ACCOUNT_QUERY", rows=[("A1", "ACTIVE", 10)])
-    repo = TAccountRepository(router)
-    row = repo.fetch_account("A1")
+    router.on("FETCH_ITEM_QUERY", rows=[("A1", "ACTIVE", 10)])
+    repo = TItemRepository(router)
+    row = repo.fetch_item("A1")
 
     router.sqls()             # ["SELECT ..."]
     router.commits            # [1]   (one clean write block)
     router.rollbacks          # []
 
 Matching is by a *fragment* of the normalised SQL (usually the constant name
-is not in the SQL, so pass a distinctive fragment such as ``"FROM T_ACCOUNT"``
+is not in the SQL, so pass a distinctive fragment such as ``"FROM T_ITEM"``
 or the full statement). Every answer can be a single ``Answer`` or a list of
 answers consumed in order, which is how a test expresses "first call has a
 row, second call is empty".

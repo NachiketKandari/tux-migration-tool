@@ -2,9 +2,10 @@
 //
 // The model mirrors the batch pipeline: what the entry reads from its input
 // buffer is the entry parameters, what it writes into the send buffer is the
-// payload of the outbound call, and the SQL statements are copied in source
-// order. Nothing about a particular service is hardcoded here; every name,
-// statement and field is derived from the parsed source.
+// payload of the outbound call, and the SQL statements are emitted as
+// executable SQL in source order through the shared sqltext canonicalizer.
+// Nothing about a particular service is hardcoded here; every name, statement
+// and field is derived from the parsed source.
 package svcgen
 
 import (
@@ -14,6 +15,7 @@ import (
 	"strings"
 
 	"tux-migration-tool/internal/ir"
+	"tux-migration-tool/internal/sqltext"
 	"tux-migration-tool/internal/tsscan"
 )
 
@@ -29,7 +31,6 @@ type Statement struct {
 	ArityErr  string
 	StartLine int
 	EndLine   int
-	Verbatim  bool // inline SQL whose source span can be sliced verbatim
 }
 
 // Field is one request field: where it comes from and where it goes.
@@ -77,7 +78,9 @@ func Build(f *ir.File, facts *tsscan.SourceFacts, srcPath string) *Plan {
 		Facts:      facts,
 	}
 
-	// Statements: source order, verbatim text, never reordered.
+	// Statements: source order, executable SQL via the shared canonicalizer,
+	// never reordered. The Pro*C SELECT host-variable INTO list is stripped
+	// here; RowShape still carries those targets for the row map.
 	queries := append([]*ir.Query(nil), f.Queries...)
 	sort.SliceStable(queries, func(i, j int) bool { return queries[i].StartLine < queries[j].StartLine })
 	ordinal := map[string]int{}
@@ -90,7 +93,7 @@ func Build(f *ir.File, facts *tsscan.SourceFacts, srcPath string) *Plan {
 		st := Statement{
 			Name:      fmt.Sprintf("%s_%d_QUERY", verb, ordinal[verb]),
 			QueryID:   q.ID,
-			SQL:       q.SQL,
+			SQL:       sqltext.CanonicalSQL(q.SQL),
 			Kind:      q.Type,
 			Binds:     q.Binds,
 			RowShape:  q.RowShape,
@@ -98,7 +101,6 @@ func Build(f *ir.File, facts *tsscan.SourceFacts, srcPath string) *Plan {
 			ArityErr:  q.SelectArityError,
 			StartLine: q.StartLine,
 			EndLine:   q.EndLine,
-			Verbatim:  !q.CursorFlattened && !q.Dynamic,
 		}
 		if st.ArityErr != "" {
 			p.ArityErrors = append(p.ArityErrors, st.Name+": "+st.ArityErr)

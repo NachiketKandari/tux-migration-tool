@@ -11,8 +11,8 @@ import (
 // nothing about the code under test. That is why nearly every generated
 // handler case failed, including Success:
 //
-//	Key: 'AddQuestionRequest.CustomerType' … failed on the 'oneof' tag
-//	Key: 'AddQuestionRequest.QuestionNo' … failed on the 'positivenum' tag
+//	Key: 'SampleRequest.CategoryType' … failed on the 'oneof' tag
+//	Key: 'SampleRequest.ItemNo' … failed on the 'positivenum' tag
 //
 // The constraint is written on the field. This file reads it and produces a
 // value that satisfies it, rather than guessing a placeholder and hoping.
@@ -69,7 +69,7 @@ func satisfyRule(name, arg, typ, fallback string) (string, bool) {
 		}
 		return quoted(opts[0]), true
 
-	case "positivenum", "numeric", "matchaccount":
+	case "positivenum", "numeric":
 		// A positive number, as digits. The corpus writes these on string
 		// fields, so the digits are quoted for those and bare for numbers.
 		if isNum {

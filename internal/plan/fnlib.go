@@ -19,7 +19,7 @@ import (
 )
 
 // FnLibServiceName derives a fn library's service identity from its file
-// stem ("fn_demo_lib.pc" → "fn_demo_lib"): identifier-safe, lowercase — the
+// stem ("fn_sample_lib.pc" → "fn_sample_lib"): identifier-safe, lowercase — the
 // same convention the mapping drafts use for service names.
 func FnLibServiceName(path string) string {
 	stem := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
@@ -175,8 +175,8 @@ func BuildFnLib(opts Options) (*Plan, error) {
 			}
 		}
 		goName := common.Export(common.CamelGo(name))
-		params, ret, _ := helperSignature(defs[name], opts.Source)
-		p.FnHelpers = append(p.FnHelpers, FnHelper{Name: name, GoName: goName, StartLine: start, EndLine: end, Params: params, Return: ret})
+		params, paramIdx, ret, _ := helperSignatureDetailed(defs[name], opts.Source)
+		p.FnHelpers = append(p.FnHelpers, FnHelper{Name: name, GoName: goName, StartLine: start, EndLine: end, Params: params, ParamIndexes: paramIdx, Return: ret})
 		deps := []string{}
 		if ifaceID != "" {
 			deps = []string{ifaceID}

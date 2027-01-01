@@ -13,6 +13,7 @@ type exprCtx struct {
 	macros      map[string]string
 	localFuncs  map[string]string
 	buffers     map[string]bool
+	globals     map[string]bool
 	serviceName string
 }
 
@@ -42,6 +43,19 @@ func (c *exprCtx) renderExprDepth(e *pystmt.Expr, depth int) string {
 	case pystmt.ExprLit:
 		return normalizeCLit(e.Text)
 	case pystmt.ExprIndex:
+		// sqlca.sqlerrd[2] is the row count of the statement just executed;
+		// the generated body keeps it in _rowcount (see pystmt/render.go).
+		if e.L != nil && e.L.Kind == pystmt.ExprMember && e.L.L != nil &&
+			e.L.L.Kind == pystmt.ExprIdent && strings.EqualFold(e.L.L.Name, "sqlca") &&
+			strings.EqualFold(e.L.Name, "sqlerrd") && len(e.Args) > 0 {
+			idxExpr := &e.Args[0]
+			if idxExpr.Kind == pystmt.ExprLit && strings.TrimSpace(idxExpr.Text) == "2" {
+				return "_rowcount"
+			}
+			if idxExpr.Kind == pystmt.ExprLit && strings.TrimSpace(idxExpr.Text) == "5" {
+				return "SQLCODE"
+			}
+		}
 		base := c.renderExprDepth(e.L, depth)
 		idx := "0"
 		if len(e.Args) > 0 {
@@ -100,6 +114,17 @@ func (c *exprCtx) renderIdent(name string, depth int) string {
 	switch n {
 	case "SQLCODE", "Ferror32", "TPCODE", "tpurcode", "TPMSG", "SQLMSG", "LIBMSG", "TPSUCCESS", "TPFAIL", "TPESVCERR":
 		return n
+	case "FNOTPRES":
+		// Pro*C/Tuxedo FNOTPRES is the absent-field Ferror32 value.
+		return "FNOTPRESENT"
+	case "SQLFULLMSG":
+		// fn_eba_gen_lib.h expands SQLFULLMSG to the SQL error message.
+		return "SQLMSG"
+	case "FMLMSG":
+		// FML error message text from the current Ferror32 value.
+		return "_fstrerror32(Ferror32)"
+	case "DEFMSG":
+		return "DEFMSG"
 	}
 	if strings.EqualFold(n, noDataFoundIdent) {
 		return "1403"
@@ -118,7 +143,11 @@ func (c *exprCtx) renderIdent(name string, depth int) string {
 	if isAllCapsMacroLike(n) {
 		return "0"
 	}
-	return pystmt.PyName(n)
+	py := pystmt.PyName(n)
+	if c != nil && c.globals != nil && c.globals[py] {
+		return "self." + py
+	}
+	return py
 }
 
 func (c *exprCtx) renderMacro(raw string, depth int) string {
@@ -203,7 +232,19 @@ func (c *exprCtx) renderUnary(e *pystmt.Expr, depth int) string {
 	switch e.Op {
 	case "!":
 		return "not (" + inner + ")"
-	case "&", "*", "++", "--":
+	case "&":
+		// &char_array[i] is the address of element i; in string contexts
+		// that is the suffix starting at i, not the single character.
+		if l := unwrapCasts(e.L); l != nil && l.Kind == pystmt.ExprIndex {
+			base := c.renderExprDepth(l.L, depth)
+			idx := "0"
+			if len(l.Args) > 0 {
+				idx = c.renderExprDepth(&l.Args[0], depth)
+			}
+			return "_text(" + base + ")[" + idx + ":]"
+		}
+		return inner
+	case "*", "++", "--":
 		return inner
 	default:
 		return "(" + e.Op + inner + ")"
@@ -242,6 +283,13 @@ func (c *exprCtx) renderCall(name string, args []pystmt.Expr, depth int) string 
 			b := c.renderStrSide(&args[1], rendered[1], depth)
 			return "(0 if " + a + " == " + b + " else 1)"
 		}
+	case "strncmp":
+		if len(args) == 3 {
+			a := c.renderStrSide(&args[0], rendered[0], depth)
+			b := c.renderStrSide(&args[1], rendered[1], depth)
+			n := rendered[2]
+			return "(0 if " + a + "[:" + n + "] == " + b + "[:" + n + "] else 1)"
+		}
 	case "atoi", "atol":
 		if len(args) == 1 {
 			return "_number(" + rendered[0] + ")"
@@ -249,6 +297,12 @@ func (c *exprCtx) renderCall(name string, args []pystmt.Expr, depth int) string 
 	case "atof":
 		if len(args) == 1 {
 			return "float(_number(" + rendered[0] + "))"
+		}
+	case "strstr":
+		if len(args) == 2 {
+			h := rendered[0]
+			n := rendered[1]
+			return "(_text(" + h + ")[_text(" + h + ").find(_text(" + n + ")):] if _text(" + h + ").find(_text(" + n + ")) >= 0 else \"\")"
 		}
 	case "rtrim":
 		if len(args) == 1 {
@@ -401,6 +455,7 @@ func (c *exprCtx) renderOperand(e *pred.Expr) string {
 }
 
 func (c *exprCtx) renderCondText(text string) string {
+	text = cleanCondSource(text)
 	pe := pred.Parse(text)
 	if pe.Kind == pred.KindRaw {
 		ee := pystmt.ParseExpr(text)
@@ -411,14 +466,94 @@ func (c *exprCtx) renderCondText(text string) string {
 	return c.renderCond(&pe, text)
 }
 
+// cleanCondSource removes C comments and simple pointer casts from a predicate
+// before it reaches the condition parser. The parser has no comment/cast rule,
+// so leaving either in place degrades the whole condition to raw C text, which
+// then leaks `strcmp` and `/* ... */` into generated Python.
+func cleanCondSource(text string) string {
+	var b strings.Builder
+	quote := byte(0)
+	for i := 0; i < len(text); {
+		ch := text[i]
+		if quote != 0 {
+			b.WriteByte(ch)
+			if ch == 92 && i+1 < len(text) {
+				b.WriteByte(text[i+1])
+				i += 2
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			i++
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			quote = ch
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '/' && i+1 < len(text) && text[i+1] == '*' {
+			end := strings.Index(text[i+2:], "*/")
+			if end >= 0 {
+				i = i + 2 + end + 2
+			} else {
+				i = len(text)
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		if ch == '/' && i+1 < len(text) && text[i+1] == '/' {
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	out := strings.TrimSpace(b.String())
+	castRE := regexp.MustCompile(`\(\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:char|int|long|short|float|double|void|FBFR32|TPSVCINFO)\s*\*+\s*\)`)
+	for {
+		next := castRE.ReplaceAllString(out, "")
+		if next == out {
+			break
+		}
+		out = next
+	}
+	return strings.TrimSpace(out)
+}
+
 func (c *exprCtx) renderRawText(text string, depth int) string {
-	t := strings.TrimSpace(text)
+	t := strings.TrimSpace(cleanCondSource(text))
 	if t == "" {
 		return "None"
 	}
 	parsed := pystmt.ParseExpr(t)
 	if parsed.Kind != pystmt.ExprRaw {
 		return c.renderExprDepth(&parsed, depth)
+	}
+	// Translate comparison/string helpers that the expression parser did not
+	// recognise (often a long mixed boolean expression). Replace innermost
+	// calls first so nested calls render normally.
+	for pass := 0; pass < 32; pass++ {
+		changed := false
+		for _, fn := range []string{"strcmp", "strncmp", "strlen", "atoi", "atol", "atof", "rtrim", "toupper", "tolower"} {
+			start, end, _, inner, ok := findCallText(t, fn)
+			if !ok {
+				continue
+			}
+			args := pystmt.ParseArgs(inner)
+			rendered := c.renderCall(fn, args, depth)
+			t = strings.TrimSpace(t[:start] + rendered + t[end:])
+			changed = true
+			break
+		}
+		if !changed {
+			break
+		}
 	}
 	t = strings.ReplaceAll(t, "&&", " and ")
 	t = strings.ReplaceAll(t, "||", " or ")

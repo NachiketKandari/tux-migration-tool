@@ -389,8 +389,22 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			}
 			body, derr := deterministicController(ctx, opts, svc, u.Name)
 			if derr != nil {
-				opts.Ledger.Set(u.ID, ledger.StatusSkipped, "llm disabled (run.llm: false)")
+				// A deterministic body that fails its gates must still leave a
+				// compiling method behind: the controller interface declares
+				// this endpoint and New<Service>Controller returns the struct,
+				// so a missing method breaks the whole package. Emit a marked
+				// deterministic placeholder (upgradeable by an LLM resume,
+				// exactly like the emitted deterministic bodies) carrying the
+				// reason-coded TODO.
+				if perr := appendPlaceholderController(ctx, opts, res, svc, u, ctrlFilePath, derr); perr != nil {
+					telemetry.Log(ctx).Warn("gated-out controller placeholder not written",
+						"unit", u.Name, "error", perr.Error())
+				} else {
+					addMap(opts, res, u, []string{relPath(opts.BaseDir, ctrlFilePath)})
+				}
+				opts.Ledger.Set(u.ID, ledger.StatusSkipped, "llm disabled (run.llm: false); deterministic body failed its gates")
 				res.Skipped = append(res.Skipped, u.Name)
+				res.Warnings = append(res.Warnings, u.Name+" deterministic body failed its gates — a compiling placeholder is in the controller")
 				continue
 			}
 			if err := appendControllerMethod(ctx, opts, res, svc, u, ctrlFilePath, body); err != nil {
@@ -640,7 +654,7 @@ func controllerBody(ctx context.Context, opts Options, res *Result, svc *gen.Ser
 	// template owns never reaches the model either. Stops at first live
 	// line; store-call lines never match.
 	view.Source, _ = stripPreludeDecls(view.Source)
-	// Legacy #define inlining: the view's macro names (`DUMMY_PROFILE_LIST`)
+	// Legacy #define inlining: the view's macro names (`SAMPLE_LIST`)
 	// are undefined Go identifiers when copied; substitute the effective
 	// literal values so the model keeps only names the Go body can declare.
 	if inlined, n := inlineLegacyConstants(view.Source, effectiveDefines(opts.Main, c, opts.Main.Entry)); n > 0 {
@@ -1117,6 +1131,9 @@ func writeFnArtifact(ctx context.Context, opts Options, res *Result, svc *gen.Se
 			}
 		}
 	}
+	if err := pruneUnusedImports(path); err != nil {
+		return false, err
+	}
 	if err := validateFile(ctx, opts, path); err != nil {
 		return false, err
 	}
@@ -1157,25 +1174,72 @@ func appendPlaceholderFnHelper(ctx context.Context, opts Options, res *Result, s
 	return nil
 }
 
+// appendPlaceholderController writes a marked deterministic controller method
+// for an endpoint whose deterministic body failed its gates. The method
+// carries the deterministic-controller marker so an LLM-enabled resume
+// treats it exactly like any other deterministic body and replaces it with
+// accepted LLM output.
+func appendPlaceholderController(ctx context.Context, opts Options, res *Result, svc *gen.Service, u plan.Unit, path string, cause error) error {
+	method, err := placeholderControllerMethod(svc, u.Name, cause)
+	if err != nil {
+		return err
+	}
+	_, err = writeControllerArtifact(ctx, opts, res, svc, path, u.Name, method)
+	if err != nil {
+		return err
+	}
+	telemetry.Log(ctx).Info("gated-out controller kept as a compiling placeholder",
+		"unit", u.Name, "path", path, "reason", cause.Error())
+	return nil
+}
+
+// placeholderControllerBody renders the bare body of the controller
+// placeholder: a deterministic marker (upgrade signal), the reason-coded
+// TODO, the cause, and an error return matching the controller method's
+// (data []*Response, err error) shape.
+func placeholderControllerBody(endpoint string, cause error) string {
+	var b strings.Builder
+	b.WriteString("// " + gen.DeterministicControllerMark + " " + endpoint +
+		" — deterministic body failed its gates; placeholder upgrades on LLM resume\n")
+	b.WriteString("// tuxconv:TODO " + gen.NoStoreCallsMark + ": " + endpoint +
+		" — the deterministic controller body failed its gates and was not emitted.\n")
+	b.WriteString("// Reason: " + oneLine(cause.Error()) + "\n")
+	b.WriteString("return nil, errors.New(\"tuxconv: deterministic controller " + endpoint + " failed its gates\")")
+	return b.String()
+}
+
+// placeholderControllerMethod wraps placeholderControllerBody in the real
+// controller method template so its signature and return shape stay fixed.
+func placeholderControllerMethod(svc *gen.Service, endpoint string, cause error) (string, error) {
+	return svc.RenderControllerMethod(endpoint, placeholderControllerBody(endpoint, cause))
+}
+
 // placeholderFnHelperMethod renders the placeholder's Go method. It is
 // separated from the file write so its shape — and especially that it parses
-// — is testable without a pipeline.
+// and type-checks — is testable without a pipeline.
 func placeholderFnHelperMethod(h plan.FnHelper, structName string, cause error) string {
 	var b strings.Builder
+	// Carry the deterministic marker so an LLM-enabled resume recognizes
+	// the placeholder as an upgradeable deterministic body and replaces it
+	// instead of short-circuiting on the existing live method.
+	b.WriteString("\t// " + gen.DeterministicFnHelperMark + " " + h.GoName +
+		" — deterministic body failed its gates; placeholder upgrades on LLM resume\n")
 	b.WriteString("\t// tuxconv:TODO " + gen.NoStoreCallsMark + ": " + h.GoName +
 		" — the deterministic body failed its gates and was not emitted.\n")
 	// The reason is a goast parse error, so it is already newline-free by
 	// construction — but oneLine keeps that a property of the renderer
 	// rather than a property of its current caller.
 	b.WriteString("\t// Reason: " + oneLine(cause.Error()) + "\n")
-	// Zero the out-params so a caller that passes addresses gets defined
-	// values rather than whatever it held, matching the int-status contract
-	// the real bodies implement on their error paths.
+	// Zero the out-params with their actual element type — a *string needs
+	// "", not the int zero 0 — so a caller that passes addresses gets
+	// defined values rather than whatever it held, matching the int-status
+	// contract the real bodies implement on their error paths.
 	for _, p := range h.Params {
 		if !strings.HasPrefix(strings.TrimSpace(p.Type), "*") {
 			continue
 		}
-		b.WriteString("\tif " + p.Name + " != nil {\n\t\t*" + p.Name + " = 0\n\t}\n")
+		elem := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(p.Type), "*"))
+		b.WriteString("\tif " + p.Name + " != nil {\n\t\t*" + p.Name + " = " + goZeroLiteral(elem) + "\n\t}\n")
 	}
 	if h.Return == "" {
 		b.WriteString("\treturn\n")
@@ -1183,6 +1247,29 @@ func placeholderFnHelperMethod(h plan.FnHelper, structName string, cause error) 
 		b.WriteString("\treturn -1\n")
 	}
 	return fnHelperDecl(h, structName) + " {\n" + b.String() + "}\n"
+}
+
+// goZeroLiteral renders a typed Go zero literal for placeholder out-params.
+func goZeroLiteral(typ string) string {
+	t := strings.TrimSpace(typ)
+	switch t {
+	case "string":
+		return `""`
+	case "bool":
+		return "false"
+	case "int", "int8", "int16", "int32", "int64",
+		"uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+		"byte", "rune", "float32", "float64", "complex64", "complex128":
+		return "0"
+	case "time.Time":
+		return "time.Time{}"
+	}
+	if t == "" || strings.HasPrefix(t, "*") || strings.HasPrefix(t, "[]") || strings.HasPrefix(t, "map[") || strings.HasPrefix(t, "chan ") {
+		return "nil"
+	}
+	// Named structs / aliases (the helper signature derivation pins concrete
+	// scalar types today; this keeps an unfamiliar named type compiling).
+	return t + "{}"
 }
 
 // oneLine collapses a message to a single line so it can sit in a Go comment
@@ -1602,7 +1689,7 @@ func effectiveDefines(f *ir.File, c *ir.Condition, entry string) map[string]stri
 
 // inlineLegacyConstants substitutes the endpoint's effective #define names in
 // a view with their literal values. Models otherwise copy the macro names
-// (`c_rqst_typ == DUMMY_PROFILE_LIST`) and the undeclared-identifier gate
+// (`item_type == SAMPLE_LIST`) and the undeclared-identifier gate
 // rejects the body; the prompt's constants section still lists each name for
 // provenance. Returns the rewritten view and the substitution count.
 func inlineLegacyConstants(src string, defines map[string]string) (string, int) {
@@ -2105,6 +2192,9 @@ func writeControllerArtifact(ctx context.Context, opts Options, res *Result, svc
 		if err := goast.AddImports(path, wantImports...); err != nil {
 			return false, err
 		}
+	}
+	if err := pruneUnusedImports(path); err != nil {
+		return false, err
 	}
 	if err := validateFile(ctx, opts, path); err != nil {
 		return false, err

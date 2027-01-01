@@ -252,7 +252,7 @@ func (s *Service) Pin(queryID string) (plan.MethodPin, bool) {
 
 // lowerFirst renders itemController/itemHandler-style receiver type names.
 // fieldFromFML derives a Go field name from an FML field name:
-// FML_ACCOUNT_CD → CompCd (deterministic; reference prettiness is a §4.8.5 note).
+// FML_ITEM_CD → ItemCd (deterministic; reference prettiness is a §4.8.5 note).
 func fieldFromFML(fml string) string {
 	return common.FieldFromFML(fml)
 }
@@ -337,7 +337,7 @@ func (s *Service) FnRowContracts(p *plan.Plan, queryIDs []string) string {
 // The db tag is the sanctioned computed-column alias when the select item at
 // the same position is computed (columnAliases — what Oracle returns for the
 // aliased column); otherwise the Pro*C table-header convention names host
-// vars after their columns (`sql_demo_account_cd` → DEMO_ACCOUNT_CD), which is
+// vars after their columns (`sql_sample_item_cd` → SAMPLE_ITEM_CD), which is
 // exactly what Oracle returns for unaliased bare-column selects — so the tag
 // is the uppercased, sql_-stripped host var. Go field Names stay
 // host-var-derived in both cases, so staged controllers (row.StrDesc.String)
@@ -348,7 +348,7 @@ func (s *Service) rowFields(queryKey string, q *ir.Query) ([]templates.FieldSpec
 	fields := make([]templates.FieldSpec, 0, len(q.RowShape))
 	for i, hvName := range q.RowShape {
 		// Pro*C host vars arrive qualified and indicator-annotated
-		// ("ST_GST.D_CGST_AMT", "sql_x INDICATOR") — the field names from
+		// ("SAMPLE_TABLE.SAMPLE_AMT", "sql_x INDICATOR") — the field names from
 		// the bare column token only (last dot segment, first token).
 		if j := strings.LastIndex(hvName, "."); j >= 0 {
 			hvName = hvName[j+1:]
@@ -528,7 +528,7 @@ func (s *Service) FMLRequestMap(endpoint string, c *ir.Condition) map[string]str
 // requestFields derives one endpoint's request struct fields (§4.8.3):
 // the branch's FmlGet ops, unioned with the entry-preamble Fgets whose
 // host vars the branch body actually consumes (live-run fix, 2026-09-10 —
-// the merge fixture reads FML_ACC_ID before the if/else; the
+// the merge fixture reads FML_ITEM_ID before the if/else; the
 // branch-scoped IR carried no get for it, the request struct rendered
 // empty, and the model had nothing to map). A preamble op whose target
 // host var appears in the branch's source lines joins the contract;

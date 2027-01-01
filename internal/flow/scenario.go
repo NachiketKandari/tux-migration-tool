@@ -72,8 +72,8 @@ func (a *DispatchAxis) DefaultKey() string {
 	}
 }
 
-// Key renders the scenario-key identifier (SCEN-D7): "trn_cd" for the
-// normalize-chain idiom, "sql_px_trn_cd" for the direct-strcmp one.
+// Key renders the scenario-key identifier (SCEN-D7): "sample_cd" for the
+// normalize-chain idiom, "sql_sample_cd" for the direct-strcmp one.
 func (a *DispatchAxis) Key() string {
 	if a == nil {
 		return ""
@@ -86,7 +86,7 @@ var (
 	charAssignRe  = regexp.MustCompile(`(?:^|[^\w=!<>+\-*/&|.'"])([A-Za-z_]\w*)\s*=\s*'([^'])'\s*;`)
 	charCompareRe = regexp.MustCompile(`(?:^|[^\w=!<>+\-*/&|.'"])([A-Za-z_]\w*)\s*(?:==|!=)\s*'([^'])'`)
 	// identCompareRe harvests `ident == K` / `ident != K` comparisons —
-	// the symbolic-dispatch idiom (`c_rqst_typ == PX_LINK`). The RHS
+	// the symbolic-dispatch idiom (`c_rqst_typ == SAMPLE_LINK`). The RHS
 	// counts only when it is a defined constant of the file
 	// (facts.DefineNames — membership, not case shape: determinism, no
 	// ALL_CAPS guessing); the LHS candidate must not itself be a defined
@@ -151,11 +151,11 @@ func axisSymbolValue(f *ir.File, fn string, line int, name string) (string, bool
 // priority order (SCEN-D3 — the list a new idiom joins):
 //  1. normalize-chain: `strcmp(<ref>, "<v>") == 0` (or `!strcmp`) guarding a
 //     `<alias> = '<v>'` char assignment — ref + alias + domain from the
-//     linked values (e.g. sql_trn_cd.arr → trn_cd, P/R/S/A/W/I).
+//     linked values (e.g. sql_sample_cd.arr → sample_cd, P/R/S/A/W/I).
 //  2. direct compare: predicates strcmp the ref directly (domain from the
-//     distinct literals, e.g. sql_trn_cd.arr, no alias) or compare a
+//     distinct literals, e.g. sql_sample_cd.arr, no alias) or compare a
 //     scalar against the file's defined constants (`c_rqst_typ ==
-//     PX_LINK`); both compete on the same rubric — most distinct values,
+//     SAMPLE_LINK`); both compete on the same rubric — most distinct values,
 //     the file's main if-chain wins whatever spelling its tests use.
 //  3. char-compare: predicates compare a scalar against char literals,
 //     domain from the distinct compares.
@@ -445,7 +445,7 @@ type ScenarioResponse struct {
 // branches recorded by span), the folded FML census, reachable queries with
 // the tx decision, loud residue, and the reconcile counts.
 type Scenario struct {
-	Key   string `json:"key"`   // "trn_cd=A"
+	Key   string `json:"key"`   // "sample_cd=A"
 	Var   string `json:"var"`   // key identifier (alias or ref base)
 	Value string `json:"value"` // the axis value verbatim
 	// Default marks the dispatch chain's else arm (the `<var>=default`
@@ -803,7 +803,7 @@ func (fs foldAssumptions) touches(text string) bool {
 
 // containsIdent reports whether name appears in text as a complete
 // identifier (an ident byte on neither side) — the Raw-text axis test: a
-// match inside a longer identifier (trn_cd inside trn_cd_arr) is a
+// match inside a longer identifier (sample_cd inside sample_cd_arr) is a
 // different variable, never the axis.
 func containsIdent(text, name string) bool {
 	for i := 0; i+len(name) <= len(text); i++ {
@@ -936,9 +936,9 @@ func foldExpr(e *pred.Expr, fs foldAssumptions) (pred.Expr, tribool, bool) {
 	}
 }
 
-// foldCmp folds one comparison. The corpus shapes: `trn_cd == 'A'`,
-// `trn_cd != 'P'`, `strcmp(x,"A") == 0`, `strcmp(x,"A") != 0`, and
-// `(trn_cd=='A') && (sql_px_sch_mul_trn_alwd=='Y')`. C semantics: strcmp
+// foldCmp folds one comparison. The corpus shapes: `sample_cd == 'A'`,
+// `sample_cd != 'P'`, `strcmp(x,"A") == 0`, `strcmp(x,"A") != 0`, and
+// `(sample_cd=='A') && (sql_sample_flg=='Y')`. C semantics: strcmp
 // returns 0 when EQUAL, so `strcmp(x,v) == 0` is the equals-test.
 func foldCmp(e *pred.Expr, fs foldAssumptions) (pred.Expr, tribool, bool) {
 	lText, rText := leafText(e.L), leafText(e.R)
@@ -970,7 +970,7 @@ func foldCmp(e *pred.Expr, fs foldAssumptions) (pred.Expr, tribool, bool) {
 			lit := unquote(other)
 			return equalsFold(lit, value, e.Op)
 		}
-		// Axis compared against a non-literal (trn_cd == c_x): runtime —
+		// Axis compared against a non-literal (sample_cd == c_x): runtime —
 		// mixed keeps the comparison with the axis side substituted.
 		if lAxis {
 			return pred.Expr{Kind: pred.KindCmp, L: predLitPtr(value), Op: e.Op, R: e.R}, triMixed, true
@@ -2142,6 +2142,16 @@ func exclusiveBranch(tree *Tree, lineA, lineB int) bool {
 	return exclusiveBranchIdx(newBranchIndex(tree), lineA, lineB)
 }
 
+// ExclusiveBranch is the exported one-shot form for consumers outside flow
+// (the deterministic controller shaping guard): two lines are mutually
+// exclusive when they sit in different arms of the same if/else chain.
+func ExclusiveBranch(tree *Tree, lineA, lineB int) bool {
+	if tree == nil {
+		return false
+	}
+	return exclusiveBranch(tree, lineA, lineB)
+}
+
 // bufferTail renders the buffer variable's role tail (ptr_fml_Obuffer →
 // Obuffer) — the PF-4.1 tail-segment convention, one home here for the
 // scenario layer's rendering.
@@ -2313,9 +2323,9 @@ func ScenarioCondition(sc *Scenario, tree *Tree) *ir.Condition {
 			// scenario — the shared preamble's default plus one write per
 			// branch — and each of those is a distinct fact. Keying on
 			// kind+field alone let the preamble's
-			// `Fadd32(ptr_fml_Ibuffer, FML_POINT_TYPE, &sql_urf_mm_opt_stts_2)`
-			// claim FML_POINT_TYPE and silently discard the per-branch
-			// `Fadd32(ptr_fml_Obuffer, FML_POINT_TYPE, &sql_rpam_answer_id)`,
+			// `Fadd32(ptr_fml_Ibuffer, FML_X, &sql_sample_flg)`
+			// claim FML_X and silently discard the per-branch
+			// `Fadd32(ptr_fml_Obuffer, FML_X, &sql_sample_id)`,
 			// so the response value was unrecoverable downstream (P3B).
 			key := string(op.Kind) + "|" + op.Field + "|" + op.Target + "|" + op.Buffer
 			if seen[key] {

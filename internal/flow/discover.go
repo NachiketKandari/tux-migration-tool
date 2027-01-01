@@ -44,6 +44,87 @@ type Candidate struct {
 	FeedsTail int `json:"feeds_tail,omitempty"`
 }
 
+// WholeBodyRef is the stable candidate reference for the linear-service
+// whole-body fallback endpoint (no dispatch axis, no qualifying branch
+// candidates). ConditionFor resolves it to a synthesized condition spanning
+// the entry function body, carrying every entry query and FML op — the
+// deterministic endpoint discovery writes when the branch rubric finds
+// nothing (e.g. a service that only shapes errors on its failure paths and
+// returns its input buffer unchanged on success).
+const WholeBodyRef = "whole"
+
+// WholeBodyCandidate returns the deterministic whole-body endpoint fallback
+// for a service with no dispatch axis and no qualifying branch candidate.
+// It is only emitted by callers after Discover returned zero candidates, so
+// branch-shaped services keep their existing endpoint set.
+func WholeBodyCandidate(tree *Tree) (Candidate, bool) {
+	if tree == nil || tree.StartLine <= 0 || tree.EndLine < tree.StartLine {
+		return Candidate{}, false
+	}
+	cond := wholeBodyCondition(tree)
+	if cond == nil {
+		return Candidate{}, false
+	}
+	gets, adds, errs := Census(cond)
+	return Candidate{
+		Key:       WholeBodyRef,
+		StartLine: cond.StartLine,
+		EndLine:   cond.EndLine,
+		Gets:      gets,
+		Adds:      adds,
+		ErrorAdds: errs,
+		QueryIDs:  append([]string(nil), cond.QueryIDs...),
+	}, true
+}
+
+// wholeBodyCondition synthesizes the entry-body condition: the full function
+// span with every annotated FML op and query id from the flow tree (parent
+// spans include their children, so duplicates are collapsed by identity).
+func wholeBodyCondition(tree *Tree) *ir.Condition {
+	if tree == nil || tree.StartLine <= 0 || tree.EndLine < tree.StartLine {
+		return nil
+	}
+	c := &ir.Condition{
+		Index:     0,
+		StartLine: tree.StartLine,
+		EndLine:   tree.EndLine,
+	}
+	seenOp := map[string]bool{}
+	seenQ := map[string]bool{}
+	var collect func(n *Node)
+	collect = func(n *Node) {
+		if n == nil {
+			return
+		}
+		for _, op := range n.FmlOps {
+			key := fmt.Sprintf("%d|%s|%s|%s|%s", op.Line, op.Kind, op.Field, op.Target, op.Buffer)
+			if seenOp[key] {
+				continue
+			}
+			seenOp[key] = true
+			o := op
+			if isErrorAdd(o) {
+				o.Error = true
+			}
+			c.FmlOps = append(c.FmlOps, o)
+		}
+		for _, id := range n.QueryIDs {
+			if id == "" || seenQ[id] {
+				continue
+			}
+			seenQ[id] = true
+			c.QueryIDs = append(c.QueryIDs, id)
+		}
+		for _, ch := range n.Children {
+			collect(ch)
+		}
+	}
+	for _, root := range tree.Root {
+		collect(root)
+	}
+	return c
+}
+
 // Discover walks the tree and returns the API candidates sorted by line:
 // top-level branches matched against the condition inventory (key c<n>),
 // plus qualifying nested branches (key c<n>.<k>). An if whose adds are all
@@ -314,7 +395,7 @@ func fmlCodes(n *Node) []string {
 // the value written is the service's error-message variable (the "fadd
 // c_errmsg = returning error" idiom). The buffer plays no part — the reply
 // is often the request buffer reused in place, so a role-based rule would
-// swallow genuine response writes (FML_VLME into the reused input buffer).
+// swallow genuine response writes (FML_X into the reused input buffer).
 // Every non-error add is a response write: something is returned either
 // way, which is what makes the branch convertible into an API. Gets never
 // qualify: a read-guard node shares the input buffer, and marking its GETs
@@ -365,6 +446,13 @@ func Census(c *ir.Condition) (gets, adds, errs []string) {
 // is synthesized (Index 0 — never collides with the 1-based inventory) with
 // Error-flagged FML ops so contract derivation can exclude error emissions.
 func ConditionFor(tree *Tree, conditions []ir.Condition, ref string) (*ir.Condition, error) {
+	if ref == WholeBodyRef {
+		c := wholeBodyCondition(tree)
+		if c == nil {
+			return nil, fmt.Errorf("flow: candidate reference %q — no entry function body to map", ref)
+		}
+		return c, nil
+	}
 	segments := strings.Split(ref, ".")
 	if len(segments) == 0 || !strings.HasPrefix(segments[0], "c") {
 		return nil, fmt.Errorf("flow: malformed candidate reference %q (want c<n> or c<n>.<k>)", ref)

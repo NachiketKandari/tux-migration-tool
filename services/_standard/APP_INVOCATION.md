@@ -49,8 +49,8 @@ job sets (`main.py:31-34`, applied at `66-78`):
 | Jobs | Extra kwargs |
 |---|---|
 | one date-driven job | `target_year` |
-| one party job | `account_key`, `company_code`, `scheme_code`, `source_ref`, `target_ref` |
-| one transfer job | `from_pipe`, `to_pipe`, `product_name`, `panic_flag`, `txn_id`, `txn_code` |
+| one entity job | `item_key`, `tenant_code`, `category_code`, `source_ref`, `target_ref` |
+| one transfer job | `from_channel`, `to_channel`, `item_name`, `stop_flag`, `record_id`, `mode_code` |
 | one upload job | `run_mode` |
 | everything else | only `workers` |
 
@@ -64,7 +64,7 @@ through this CLI.
 
 - `POST /initiate-batch/` (`api.py:52-53`), `async def`;
 - `BatchRequest` (`api.py:22-38`) mirrors the CLI fields, with
-  `company_code` / `source_ref` / `target_ref` typed as `int`;
+  `tenant_code` / `source_ref` / `target_ref` typed as `int`;
 - `create_response` (`api.py:48-50`) returns `400` for a body whose
   `status == "FAILED"`, otherwise `200`.
 
@@ -152,11 +152,11 @@ JobSpec(
     name="<job-a>",
     service="services.<job_a_module>:<JobAService>",
     fields=(
-        Field("account_key", required=True, group="party"),
-        Field("company_code", required=True, group="party"),
-        Field("scheme_code", group="party"),
-        Field("source_ref", required=True, group="party"),
-        Field("target_ref", required=True, group="party"),
+        Field("item_key", required=True, group="entity"),
+        Field("tenant_code", required=True, group="entity"),
+        Field("category_code", group="entity"),
+        Field("source_ref", required=True, group="entity"),
+        Field("target_ref", required=True, group="entity"),
     ),
     singleton=True,
 )
@@ -170,7 +170,7 @@ registries" classes of bug.
 ### 4.4 Inputs
 
 - Encode values as named inputs, never positional argv assembled by hand.
-- Dates are `YYYY-MM-DD`; party/account/company codes stay **strings**
+- Dates are `YYYY-MM-DD`; entity/item/tenant codes stay **strings**
   (leading zeros matter). The current API's `int` typing is a bug.
 - Unknown keys are a `ConfigError`, not silently ignored.
 - A child batch invoked from another batch uses

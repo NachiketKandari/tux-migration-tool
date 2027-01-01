@@ -21,7 +21,7 @@
 // recorded rather than papered over:
 //
 //   - **Switches.** `SourceFacts.Switches` is declared "additive" but is empty
-//     on dtcmpt.pc even though the file has `switch(sql_msi_intvl_sch_typ)` at
+//     on the sample source even though the file has `switch(sample_type)` at
 //     :386 with four arms. Trusting the field would silently drop the exact
 //     dispatch whose 'D' arm is the §6.2 defect. So switches are located by a
 //     contained source scan (findSwitches) — the same decision pycensus makes,
@@ -33,7 +33,7 @@
 //   - **Statements the scanner has no fact for.** `break`, `continue`, `goto`
 //     and plain assignments are not in the scanner's pinned vocabulary, and
 //     pointer declarations are explicitly skipped by it (`walk.go`: "pointer
-//     declarations are not VarDecls"), so `TPINIT* ptr_tpinfo;` at :101 has no
+//     declarations are not VarDecls"), so `TPINIT* ptr_sample;` has no
 //     fact at all. A line-scope classifier supplies them; Coverage below is
 //     what proves nothing fell between the two.
 //
@@ -161,7 +161,7 @@ type Span struct {
 }
 
 // Arm is one switch label and the statements under it. An unbraced arm
-// (`default:` at dtcmpt.pc:1259 followed by two statements and no braces)
+// (`default:` in the sample source followed by two statements and no braces)
 // is exactly the shape where a parser that assumes braces loses statements,
 // so Arm records its own span and SpanValid says whether that extent is known.
 type Arm struct {
@@ -216,8 +216,8 @@ type Stmt struct {
 	// Args are a call's parsed arguments, source order.
 	Args []Expr `json:"args,omitempty"`
 	// Initializer is a declaration's `= …` right-hand side, which is where
-	// dtcmpt.pc's 25x12 `mnth_val` frequency table lives (:71-95) — the §5
-	// row that becomes a `FREQUENCY_MONTHS` dict.
+	// the sample source's 25x12 `sample_val` table lives — the §5
+	// row that becomes a `SAMPLE_VALUES` dict.
 	Initializer *Expr `json:"initializer,omitempty"`
 	// SQLKind is the scanner's SQL kind ("SELECT", "INSERT", "FETCH", …) and
 	// QueryID the IR query unit this region became, when it became one.

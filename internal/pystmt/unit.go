@@ -72,7 +72,7 @@ type Residue struct {
 	// Returns are source lines of a return no statement carries.
 	Returns []int `json:"returns,omitempty"`
 	// Funcs are functions the scanner found but the IR did not emit, and
-	// vice versa — the §1 complaint that `func_spill_over_date` "does not
+	// vice versa — the §1 complaint that `sample_helper` "does not
 	// appear anywhere in the output" stated as a check.
 	MissingFuncs []string `json:"missing_funcs,omitempty"`
 	ExtraFuncs   []string `json:"extra_funcs,omitempty"`

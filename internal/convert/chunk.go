@@ -49,7 +49,7 @@ const outputExpansionPct = 130
 // the default 4 (2026-09-14 dense-C run — the estimate read 3360 of 4000,
 // the call truncated at exactly 4000). Splitting a branch that would have
 // fit costs one extra call; a truncated body costs the call plus every
-// retry — the margin errs the same way. dummy.pc evidence (2026-09-17: a
+// retry — the margin errs the same way. Legacy sample evidence (2026-09-17: a
 // single-shot body estimated under the 80% line still truncated at the
 // 4096 cap) tightened the margin to 70%.
 const outputTriggerPct = 70

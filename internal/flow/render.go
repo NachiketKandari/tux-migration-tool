@@ -602,12 +602,12 @@ func strcmpEquality(e *pred.Expr) (string, bool) {
 // strcmpOperand renders one strcmp argument: a bare identifier or a string
 // literal, and nothing else.
 //
-// A member access (`sql_ovp_lvl1_desc.arr`) is declined rather than
+// A member access (`sql_sample_desc.arr`) is declined rather than
 // best-effort rendered. `.arr` is a Tuxedo struct member, not a Go field, so
 // the Go spelling of the operand depends on the target struct's shape — which
 // is exactly the kind of fact this project refuses to guess. Declining leaves
-// an honest TODO; rendering `sql_ovp_lvl1_desc.arr` would not compile, and
-// rendering `sql_ovp_lvl1_desc` would compile and be wrong.
+// an honest TODO; rendering `sql_sample_desc.arr` would not compile, and
+// rendering `sql_sample_desc` would compile and be wrong.
 func strcmpOperand(arg string) (string, bool) {
 	a := strings.TrimSpace(arg)
 	if a == "" || strings.ContainsAny(a, "()[]*&+-/ ") {

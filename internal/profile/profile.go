@@ -41,7 +41,7 @@ type Naming struct {
 	// ResponseType renders the endpoint's response struct name.
 	Response func(endpoint string) string
 	// RowName renders the row struct for one query's results (verb-stripped
-	// fallback naming; "MergeDemoAccounts" → "DemoAccounts").
+	// fallback naming; "MergeSampleItems" → "SampleItems").
 	Row func(methodName string) string
 	// Receiver renders the lower-cased controller/handler receiver type
 	// ("Item" → "item").

@@ -28,7 +28,7 @@ This standard exists to make a converted Pro*C batch:
    they are the source statement.
 
 Application invocation context (`main.py` / `api.py`, split from
-`mainapi.txt`) is recorded in `APP_INVOCATION.md`: the job registry, the API
+`entrypoint_source.txt`) is recorded in `APP_INVOCATION.md`: the job registry, the API
 trigger, per-job inputs, exit/HTTP mapping and the known registry drift.
 
 ---
@@ -79,19 +79,19 @@ isolation.
 One class, one public method per statement, no cursors in the signature.
 
 ```python
-class TAccountRepository(BaseRepository):
-    def fetch_account(self, account_key):
-        return self.fetch_one("FETCH_ACCOUNT_QUERY", FETCH_ACCOUNT_QUERY,
-                              {"sql_account_key": account_key})
+class TItemRepository(BaseRepository):
+    def fetch_item(self, item_key):
+        return self.fetch_one("FETCH_ITEM_QUERY", FETCH_ITEM_QUERY,
+                              {"sql_item_key": item_key})
 
-    def update_status(self, acc_id, status) -> int:
-        return self.execute("UPDATE_ACCOUNT_STATUS_QUERY",
-                            UPDATE_ACCOUNT_STATUS_QUERY,
-                            {"sql_acc_id": acc_id, "sql_status": status})
+    def update_status(self, item_id, status) -> int:
+        return self.execute("UPDATE_ITEM_STATUS_QUERY",
+                            UPDATE_ITEM_STATUS_QUERY,
+                            {"sql_item_id": item_id, "sql_status": status})
 
-    def insert_ledger(self, acc_id, amount) -> str:
-        return self.insert_returning("INSERT_LEDGER_QUERY", INSERT_LEDGER_QUERY,
-                                     {"sql_acc_id": acc_id, "sql_amount": amount},
+    def insert_detail(self, item_id, value) -> str:
+        return self.insert_returning("INSERT_ITEM_DETAIL_QUERY", INSERT_ITEM_DETAIL_QUERY,
+                                     {"sql_item_id": item_id, "sql_value": value},
                                      out_name="v_row_id")
 ```
 
@@ -99,11 +99,11 @@ class TAccountRepository(BaseRepository):
 
 | Thing | Rule | Example |
 |---|---|---|
-| constant | `<VERB>_<ENTITY>_QUERY[_<DISCRIMINATOR>]` | `UPDATE_ACCOUNT_STATUS_QUERY` |
+| constant | `<VERB>_<ENTITY>_QUERY[_<DISCRIMINATOR>]` | `UPDATE_ITEM_STATUS_QUERY` |
 | method | `<verb>_<entity>[_<discriminator>]` | `update_status` |
-| bind | `sql_<name>` (business key), `c_<name>` (control) | `sql_acc_id`, `c_mode` |
+| bind | `sql_<name>` (business key), `c_<name>` (control) | `sql_item_id`, `c_mode` |
 | OUT bind | `v_<name>` | `v_row_id` |
-| row type | `<Entity>Row` | `AccountRow` |
+| row type | `<Entity>Row` | `ItemRow` |
 
 Never emit `__` or a trailing `_` in a name. The operation string passed to
 `fetch_one`/`execute` is the constant name, so a log line or exception names
@@ -132,7 +132,7 @@ the service knows the business rule.
 Named binds only, always a dict:
 
 ```python
-{"sql_acc_id": acc_id, "sql_status": status}
+{"sql_item_id": item_id, "sql_status": status}
 ```
 
 Never build SQL with f-strings or `%`. If the legacy source built a statement
@@ -144,7 +144,7 @@ arguments; it does not inline values.
 ```python
 with self.repo.transaction():
     self.repo.update_status(...)
-    self.repo.insert_ledger(...)
+    self.repo.insert_detail(...)
 ```
 
 - One block per legacy `tpbegin`/`tpcommit` (or `fn_equ_begintran`/`committran`).
@@ -162,39 +162,39 @@ The service is a readable transcript of the source. It owns ordering, gates,
 counters, and logging. It owns no SQL.
 
 ```python
-class TAccountService(BaseService):
-    service_name = "bat_t_account"
+class TItemService(BaseService):
+    service_name = "bat_t_item"
 
     def __init__(self, repo=None, externals=None):
-        super().__init__(repo or TAccountRepository(DatabaseRouter()), externals)
+        super().__init__(repo or TItemRepository(DatabaseRouter()), externals)
 
-    def process_daily_batch(self, workers=1, process_date=None, account_key=None):
-        self.log_step("account.read", account_key=account_key)
-        account = self.repo.fetch_account(account_key=account_key)
+    def process_daily_batch(self, workers=1, process_date=None, item_key=None):
+        self.log_step("item.read", item_key=item_key)
+        item = self.repo.fetch_item(item_key=item_key)
 
-        if account is None:
-            self.log_skip("account.missing", account_key=account_key)
+        if item is None:
+            self.log_skip("item.missing", item_key=item_key)
             return self._result("SKIPPED", skipped=1)
 
-        if account.status != "ACTIVE":
-            self.log_skip("account.inactive", status=account.status)
+        if item.status != "ACTIVE":
+            self.log_skip("item.inactive", status=item.status)
             return self._result("SKIPPED", skipped=1)
 
         with self.repo.transaction():
-            updated = self.repo.update_status(acc_id=account.acc_id, status="DONE")
+            updated = self.repo.update_status(item_id=item.item_id, status="DONE")
             if updated == 0:
-                raise RowError("status update matched no row", key=account.acc_id)
-            rowid = self.repo.insert_ledger(acc_id=account.acc_id,
-                                            amount=account.balance)
+                raise RowError("status update matched no row", key=item.item_id)
+            rowid = self.repo.insert_detail(item_id=item.item_id,
+                                            value=item.value)
 
-        self.log_step("account.done", rowid=rowid)
+        self.log_step("item.done", rowid=rowid)
         return self._result("SUCCESS", processed=1, rowid=rowid)
 ```
 
 Rules:
 
 1. **One entry point**: `process_daily_batch(workers=1, process_date=None, ...)`.
-2. **Keyword repository calls**: `repo.update_status(acc_id=..., status=...)`.
+2. **Keyword repository calls**: `repo.update_status(item_id=..., status=...)`.
    This is what makes a flow test readable and unambiguous.
 3. **One transaction per legacy block**, not per statement and not per method.
 4. **Recoverable row failure**: catch `RowError`, log an error with the key,
@@ -359,11 +359,11 @@ Rules:
 Example failure:
 
 ```
-ERROR [bat_t_account-20261119-12345] app.services.bat_t_account:104 batch.failed
+ERROR [bat_t_item-20261119-12345] app.services.bat_t_item:104 batch.failed
 Traceback (most recent call last): ...
   last 2 statement(s):
-    #1 FETCH_ACCOUNT_QUERY READ binds=['sql_account_key'] rowcount=1
-    #2 UPDATE_ACCOUNT_STATUS_QUERY WRITE binds=['sql_acc_id', 'sql_status'] rowcount=0
+    #1 FETCH_ITEM_QUERY READ binds=['sql_item_key'] rowcount=1
+    #2 UPDATE_ITEM_STATUS_QUERY WRITE binds=['sql_item_id', 'sql_status'] rowcount=0
 ```
 
 ## 6. Testing standard
@@ -375,22 +375,22 @@ Two tables, both stdlib `unittest`, both no database.
 ```python
 CASES = (
     RepoCase("update: one row", "update_status", "update",
-             const="UPDATE_ACCOUNT_STATUS_QUERY",
-             binds={"sql_acc_id": "A1", "sql_status": "DONE"},
-             kwargs={"acc_id": "A1", "status": "DONE"},
+             const="UPDATE_ITEM_STATUS_QUERY",
+             binds={"sql_item_id": "A1", "sql_status": "DONE"},
+             kwargs={"item_id": "A1", "status": "DONE"},
              rowcount=1),                       # returns 1
     RepoCase("update: zero rows", ..., rowcount=0),          # returns 0
     RepoCase("update: driver error", ..., error=DatabaseError("constraint"),
              expect_error=RepositoryError),                  # raises
-    RepoCase("fetch: one row", "fetch_account", "select_one",
-             const="FETCH_ACCOUNT_QUERY",
-             binds={"sql_account_key": "A1"}, kwargs={"account_key": "A1"},
+    RepoCase("fetch: one row", "fetch_item", "select_one",
+             const="FETCH_ITEM_QUERY",
+             binds={"sql_item_key": "A1"}, kwargs={"item_key": "A1"},
              rows=(("A1", "ACTIVE", 10.0),), mode="read"),
 )
 
-class TestAccountRepository(RepositoryContractTest):
+class TestItemRepository(RepositoryContractTest):
     module = R
-    repository = R.TAccountRepository
+    repository = R.TItemRepository
     CASES = CASES
 ```
 
@@ -404,26 +404,26 @@ scope. A row can set `rows`, `rowcount`, `rowid`, `error`, `expect_error`,
 ```python
 CASES = (
     ServiceCase(
-        "active account writes",
-        kwargs={"account_key": "A1"},
-        results={"fetch_account": [AccountRow("A1", "ACTIVE", 10.0)],
-                 "update_status": [1], "insert_ledger": ["ROW-1"]},
+        "active item writes",
+        kwargs={"item_key": "A1"},
+        results={"fetch_item": [ItemRow("A1", "ACTIVE", 10.0)],
+                 "update_status": [1], "insert_detail": ["ROW-1"]},
         expect_calls=(
-            Call("fetch_account", kwargs={"account_key": "A1"}),
-            Call("update_status", kwargs={"acc_id": "A1", "status": "DONE"}),
-            Call("insert_ledger", kwargs={"acc_id": "A1", "amount": 10.0}),
+            Call("fetch_item", kwargs={"item_key": "A1"}),
+            Call("update_status", kwargs={"item_id": "A1", "status": "DONE"}),
+            Call("insert_detail", kwargs={"item_id": "A1", "value": 10.0}),
         ),
-        forbid_calls=("delete_ledger",),
+        forbid_calls=("delete_detail",),
         expect_transactions=1,
         expect_status="SUCCESS"),
-    ServiceCase("missing account skips", results={"fetch_account": [None]},
-                expect_calls=(Call("fetch_account", kwargs={"account_key": "A1"}),),
-                forbid_calls=("update_status", "insert_ledger"),
+    ServiceCase("missing item skips", results={"fetch_item": [None]},
+                expect_calls=(Call("fetch_item", kwargs={"item_key": "A1"}),),
+                forbid_calls=("update_status", "insert_detail"),
                 expect_transactions=0, expect_status="SKIPPED"),
 )
 
-class TestAccountService(ServiceContractTest):
-    service = TAccountService
+class TestItemService(ServiceContractTest):
+    service = TItemService
     CASES = CASES
 ```
 
@@ -442,11 +442,11 @@ Neither re-parses Pro*C, and neither needs a DSN. The generated suite in
 
 ## 7. Anonymization rule
 
-- The real bundle (`batchservicerefs.txt`) and its extracted tree
-  (`pythonBatchReal/`) are **git-ignored**: they contain production schema
+- The real bundle (`reference_bundle.txt`) and its extracted tree
+  (`reference_tree/`) are **git-ignored**: they contain production schema
   identifiers.
 - Committed framework/example/test code uses generic names only
-  (`T_ACCOUNT`, `T_LEDGER`, `T_STAGE`).
+  (`T_ITEM`, `T_ITEM_DETAIL`, `T_STAGE`).
 - Generated SQL constants necessarily contain the source table names. Treat
   generated output as data: keep it out of the repo, or run the converter with
   the local mapping config and commit only the review artifacts.

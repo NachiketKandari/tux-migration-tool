@@ -437,6 +437,27 @@ func scanExecSQL(src []byte, i int, r *prescanResult) int {
 			}
 			recordRegionComment(src, cs, k, closed, r)
 			spans = append(spans, [2]int{cs, k})
+		case c == '-' && k+1 < len(src) && src[k+1] == '-':
+			// SQL line comment: it ends at the newline, and without this
+			// branch the whitespace-collapse step would splice the comment
+			// into the next line's tokens and let a ';' inside it terminate
+			// the statement early.
+			cs := k
+			for k < len(src) && src[k] != '\n' {
+				k++
+			}
+			last := k - 1
+			if last < cs {
+				last = cs
+			}
+			r.comments = append(r.comments, Comment{
+				Kind:      CommentLine,
+				StartLine: posAt(r.lineStarts, cs).line,
+				StartCol:  posAt(r.lineStarts, cs).col,
+				EndLine:   posAt(r.lineStarts, last).line,
+				EndCol:    posAt(r.lineStarts, last).col,
+			})
+			spans = append(spans, [2]int{cs, k})
 		case c == ';':
 			k++
 			terminated = true
