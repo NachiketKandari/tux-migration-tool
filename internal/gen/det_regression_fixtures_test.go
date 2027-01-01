@@ -91,7 +91,7 @@ const synHelperLeakSrc = `void SVC_LEAK(TPSVCINFO *rqst) {
 	FBFR32 *ptr_fml_Ibuffer;
 	FBFR32 *ptr_fml_Obuffer;
 	Fget32(ptr_fml_Ibuffer, FML_MODE_FLG, 0, &c_mode, 0);
-	Fget32(ptr_fml_Ibuffer, FML_MATCH_ACCNT, 0, c_acc, 0);
+	Fget32(ptr_fml_Ibuffer, FML_ACCT_REF, 0, c_acc, 0);
 	if (c_mode == 'A') {
 		for (i = 0; i < 3; i++) {
 			i_ret = fn_fill(c_ServiceName, c_acc, &l_qty, c_errmsg);
@@ -115,7 +115,7 @@ const synScenarioPreambleSrc = `void SVC_SCEN(TPSVCINFO *rqst) {
 	FBFR32 *ptr_fml_Ibuffer;
 	FBFR32 *ptr_fml_Obuffer;
 	Fget32(ptr_fml_Ibuffer, FML_FLAG_FLG, 0, &c_flag, 0);
-	Fget32(ptr_fml_Ibuffer, FML_MATCH_ACCNT, 0, c_acc, 0);
+	Fget32(ptr_fml_Ibuffer, FML_ACCT_REF, 0, c_acc, 0);
 	EXEC SQL SELECT TA INTO :sql_ta FROM T_TA WHERE X = 1;
 	if (c_flag == 'A') {
 		EXEC SQL SELECT B INTO :sql_b FROM T_B WHERE ID = :sql_ta;
@@ -135,7 +135,7 @@ const synFnHelperScopeSrc = `void SVC_SCOPE(TPSVCINFO *rqst) {
 	char c_id[12];
 	FBFR32 *ptr_fml_Ibuffer;
 	FBFR32 *ptr_fml_Obuffer;
-	Fget32(ptr_fml_Ibuffer, FML_MATCH_ACCNT, 0, c_id, 0);
+	Fget32(ptr_fml_Ibuffer, FML_ACCT_REF, 0, c_id, 0);
 	i_ret = fn_scope(c_service, c_id);
 	tpreturn(TPSUCCESS, 0L, ptr_fml_Obuffer, 0L, 0);
 }
@@ -159,7 +159,7 @@ const synFnHelperDroppedSrc = `void SVC_FND(TPSVCINFO *rqst) {
 	char c_id[12];
 	FBFR32 *ptr_fml_Ibuffer;
 	FBFR32 *ptr_fml_Obuffer;
-	Fget32(ptr_fml_Ibuffer, FML_MATCH_ACCNT, 0, c_id, 0);
+	Fget32(ptr_fml_Ibuffer, FML_ACCT_REF, 0, c_id, 0);
 	i_ret = fn_drop(c_service, c_id);
 	tpreturn(TPSUCCESS, 0L, ptr_fml_Obuffer, 0L, 0);
 }
@@ -197,7 +197,7 @@ const synNoStoreSrc = `void SVC_NS(TPSVCINFO *rqst) {
 	char c_id[12];
 	FBFR32 *ptr_fml_Ibuffer;
 	FBFR32 *ptr_fml_Obuffer;
-	Fget32(ptr_fml_Ibuffer, FML_MATCH_ACCNT, 0, c_id, 0);
+	Fget32(ptr_fml_Ibuffer, FML_ACCT_REF, 0, c_id, 0);
 	i_ret = fn_nostore(c_service, c_id);
 	tpreturn(TPSUCCESS, 0L, ptr_fml_Obuffer, 0L, 0);
 }

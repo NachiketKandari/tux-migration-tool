@@ -165,7 +165,7 @@ func TestValidateControllerContractRealisticFacts(t *testing.T) {
 	// A realistic condition carries the branch's FML get ops (required and
 	// optional) from which ControllerContractFacts derives guard facts.
 	c.FmlOps = append(c.FmlOps,
-		ir.FmlOp{Kind: ir.FmlGet, Field: "FML_MATCH_ACCNT", Target: "c_id"},
+		ir.FmlOp{Kind: ir.FmlGet, Field: "FML_ACCT_REF", Target: "c_id"},
 		ir.FmlOp{Kind: ir.FmlGet, Field: "FML_OPT_FLD", Target: "c_opt", Optional: true},
 	)
 	_, calls, err := svc.BranchCalls(c, p)
@@ -183,7 +183,7 @@ func TestValidateControllerContractRealisticFacts(t *testing.T) {
 	if len(facts.Validation) == 0 {
 		t.Fatalf("realistic facts carry no validation facts: %+v", facts)
 	}
-	guardless := `item, err := c.store.GetTItem(ctx, request.MatchAccnt)
+	guardless := `item, err := c.store.GetTItem(ctx, request.AcctRef)
 if err != nil {
 	return nil, err
 }
@@ -194,10 +194,10 @@ return data, nil
 	if !hasNote(errs, "[guard-parity]") {
 		t.Errorf("realistic validation facts did not reject guardless body: %v", errs)
 	}
-	missingOptional := `if request.MatchAccnt == "" {
+	missingOptional := `if request.AcctRef == "" {
 	return nil, errors.New("missing account")
 }
-item, err := c.store.GetTItem(ctx, request.MatchAccnt)
+item, err := c.store.GetTItem(ctx, request.AcctRef)
 if err != nil {
 	return nil, err
 }
@@ -207,13 +207,13 @@ return data, nil
 	if errs := validateControllerContract(opts, opts.Source, c, facts, nil, calls, missingOptional); !hasNote(errs, "request.OptFld") {
 		t.Errorf("optional FNOTPRES guard fact not enforced: %v", errs)
 	}
-	guarded := `if request.MatchAccnt == "" {
+	guarded := `if request.AcctRef == "" {
 	return nil, errors.New("missing account")
 }
 if request.OptFld == "" {
 	_ = request.OptFld
 }
-item, err := c.store.GetTItem(ctx, request.MatchAccnt)
+item, err := c.store.GetTItem(ctx, request.AcctRef)
 if err != nil {
 	return nil, err
 }
@@ -230,7 +230,7 @@ func TestStrictContractGateWiredWithFakeLLM(t *testing.T) {
 	char c_id[12];
 	FBFR32 *ptr_fml_Ibuffer;
 	FBFR32 *ptr_fml_Obuffer;
-	Fget32(ptr_fml_Ibuffer, FML_MATCH_ACCNT, 0, c_id, 0);
+	Fget32(ptr_fml_Ibuffer, FML_ACCT_REF, 0, c_id, 0);
 	if (c_id[0] != '\0') {
 		EXEC SQL SELECT NAME INTO :sql_name FROM T_ITEM WHERE ID = :c_id;
 		if (sqlca.sqlcode != 0) {
@@ -248,11 +248,11 @@ func TestStrictContractGateWiredWithFakeLLM(t *testing.T) {
 	opts, _, _ := p0RunFixture(t, src, m)
 	// Body keeps the guard and shaping but mentions the legacy code only in
 	// a comment: the strict contract gate must reject it.
-	body := `if request.MatchAccnt == "" {
+	body := `if request.AcctRef == "" {
 	// legacy error S55001
 	return nil, errors.New("missing account")
 }
-row, err := c.store.GetTItem(ctx, request.MatchAccnt)
+row, err := c.store.GetTItem(ctx, request.AcctRef)
 if err != nil {
 	return nil, err
 }

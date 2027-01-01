@@ -428,7 +428,7 @@ func Build(opts Options) (*Plan, error) {
 			// Helper-owned queries are registered as DBMethod units whether or
 			// not the declaration reads cleanly: a query must never vanish from
 			// the plan/ledger just because its owning helper's signature was
-			// unreadable (portfolio-style struct-return helper).
+			// unreadable (struct-return helper with no readable prototype).
 			var owned []string
 			for _, q := range opts.Main.Queries {
 				if q.OwningFunction != def.Name {

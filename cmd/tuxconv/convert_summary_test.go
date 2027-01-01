@@ -118,7 +118,7 @@ const cliSummarySource = `void SVC_GET(TPSVCINFO *rqst) {
 	char c_id[12];
 	FBFR32 *ptr_fml_Ibuffer;
 	FBFR32 *ptr_fml_Obuffer;
-	Fget32(ptr_fml_Ibuffer, FML_MATCH_ACCNT, 0, c_id, 0);
+	Fget32(ptr_fml_Ibuffer, FML_ACCT_REF, 0, c_id, 0);
 	if (c_id[0] != '\0') {
 		EXEC SQL SELECT NAME INTO :sql_name FROM T_ITEM WHERE ID = :c_id;
 		Fadd32(ptr_fml_Obuffer, FML_NAME, &sql_name, 0);

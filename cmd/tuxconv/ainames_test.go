@@ -344,7 +344,7 @@ const syntheticProcSource = `void SVC_SYN(TPSVCINFO *rqst) {
 	FBFR32 *ptr_fml_Ibuffer;
 	FBFR32 *ptr_fml_Obuffer;
 	Fget32(ptr_fml_Ibuffer, FML_FLAG_FLG, 0, &c_flag, 0);
-	Fget32(ptr_fml_Ibuffer, FML_MATCH_ACCNT, 0, c_acc, 0);
+	Fget32(ptr_fml_Ibuffer, FML_ACCT_REF, 0, c_acc, 0);
 	if (c_flag == 'A') {
 		EXEC SQL SELECT COL_A INTO :sql_a FROM T_SYN_A WHERE ID = :c_acc;
 		Fadd32(ptr_fml_Obuffer, FML_PRODUCT_A, &sql_a, 0);
@@ -386,7 +386,7 @@ models:
 const syntheticMappingDeterministic = `service: syn
 module: app/syn
 endpoints:
-  - condition: 1                       # lines 1-9 | reads: FML_MATCH_ACCNT | writes: FML_PRODUCT_A
+  - condition: 1                       # lines 1-9 | reads: FML_ACCT_REF | writes: FML_PRODUCT_A
     name: "DraftName"                  # deterministic — edit freely
     route: "/draft-route"              # deterministic — edit freely
 

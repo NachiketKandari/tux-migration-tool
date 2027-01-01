@@ -218,7 +218,7 @@ func TestDetFnHelperGateAcceptsRenderedScopeAndRejectsMissingCall(t *testing.T) 
 	char c_id[12];
 	FBFR32 *ptr_fml_Ibuffer;
 	FBFR32 *ptr_fml_Obuffer;
-	Fget32(ptr_fml_Ibuffer, FML_MATCH_ACCNT, 0, c_id, 0);
+	Fget32(ptr_fml_Ibuffer, FML_ACCT_REF, 0, c_id, 0);
 	i_ret = fn_scope(c_service, c_id);
 	tpreturn(TPSUCCESS, 0L, ptr_fml_Obuffer, 0L, 0);
 }
@@ -274,7 +274,7 @@ const detGateScenarioPreambleSrc = `void SVC_SCEN(TPSVCINFO *rqst) {
 	FBFR32 *ptr_fml_Ibuffer;
 	FBFR32 *ptr_fml_Obuffer;
 	Fget32(ptr_fml_Ibuffer, FML_FLAG_FLG, 0, &c_flag, 0);
-	Fget32(ptr_fml_Ibuffer, FML_MATCH_ACCNT, 0, c_acc, 0);
+	Fget32(ptr_fml_Ibuffer, FML_ACCT_REF, 0, c_acc, 0);
 	EXEC SQL SELECT TA INTO :sql_ta FROM T_TA WHERE X = 1;
 	if (c_flag == 'A') {
 		EXEC SQL SELECT B INTO :sql_b FROM T_B WHERE ID = :sql_ta;

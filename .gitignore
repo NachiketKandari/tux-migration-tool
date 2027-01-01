@@ -127,26 +127,36 @@ examples/
 !cmd/tuxconv/walkreport_test.go
 !internal/audit/audit_test.go
 !internal/budget/replace_test.go
+!internal/compilegate/compilegate_test.go
 !internal/config/config_test.go
 !internal/contract/p0_contract_test.go
 !internal/convert/bodygate_contract_test.go
 !internal/convert/det_gate_regression_test.go
+!internal/convert/gate_wiring_test.go
 !internal/convert/p0_accounts_test.go
 !internal/convert/p0_det_test.go
+!internal/convert/selector_contract_test.go
 !internal/flow/cursor_variants_test.go
+!internal/gen/detcursor_dispatch_test.go
+!internal/gen/detderived_controlflow_test.go
 !internal/gen/det_regression_fixtures_test.go
 !internal/gen/fnstub_contract_test.go
 !internal/gen/p0_deterministic_test.go
 !internal/gen/rowshape_test.go
+!internal/gen/small_correctness_test.go
+!internal/gen/txspan_controlflow_test.go
 !internal/ir/cursor_variants_test.go
 !internal/ir/occurrence_test.go
+!internal/ledger/ledger_test.go
 !internal/llm/client_test.go
 !internal/llm/seam_test.go
 !internal/plan/fnsig_test.go
 !internal/plan/mapping_test.go
+!internal/sqlchk/normalize_test.go
 !internal/sqltext/alias_test.go
 !internal/templates/specs_test.go
 !internal/validate/validate_test.go
+!internal/walkreport/accounting_test.go
 !internal/walkreport/walkreport_p0_test.go
 
 
