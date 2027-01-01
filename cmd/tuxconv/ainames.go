@@ -37,8 +37,9 @@ type aiSuggestion struct {
 // selects). Params are never proposed — the IR derives them from the query
 // binds deterministically.
 type methodPinSuggestion struct {
-	Name string
-	Row  string
+	Name          string
+	Row           string
+	Deterministic bool
 }
 
 // maxQueriesPerBatch bounds one naming prompt's dbMethods entry count. Every

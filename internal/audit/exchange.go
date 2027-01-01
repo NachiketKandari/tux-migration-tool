@@ -38,11 +38,14 @@ type Exchange struct {
 	CompletionTokens int  `json:"completion_tokens,omitempty"`
 	TotalTokens      int  `json:"total_tokens,omitempty"`
 	UsageEstimated   bool `json:"usage_estimated,omitempty"`
+	CostReported     bool `json:"cost_reported"`
 	// Extended observability / reproducibility evidence (all additive and
 	// omitempty so older artifacts keep loading).
 	Provider             string         `json:"provider,omitempty"`
+	ProviderReported     bool           `json:"provider_reported"`
 	RequestedModel       string         `json:"requested_model,omitempty"`
 	ServedModel          string         `json:"served_model,omitempty"`
+	ServedModelReported  bool           `json:"served_model_reported"`
 	RequestOptions       map[string]any `json:"request_options,omitempty"`
 	HTTPStatus           int            `json:"http_status,omitempty"`
 	ElapsedMS            int64          `json:"elapsed_ms,omitempty"`

@@ -23,6 +23,9 @@ func RequestOptionsMap(req ChatRequest) map[string]any {
 	if req.Model != "" {
 		m["model"] = req.Model
 	}
+	if req.Profile != "" {
+		m["profile"] = req.Profile
+	}
 	if req.Reasoning != nil {
 		m["reasoning"] = reasoningMap(req.Reasoning)
 	}
@@ -93,6 +96,19 @@ func providerMap(p *config.ProviderOptions) map[string]any {
 // HashPrompt returns the SHA-256 hex digest of an archived prompt string.
 func HashPrompt(archived string) string {
 	sum := sha256.Sum256([]byte(archived))
+	return hex.EncodeToString(sum[:])
+}
+
+// HashMessages returns the canonical SHA-256 hex digest of the full chat
+// transcript (system + user + retry/repair/continuation turns). Replay keys
+// hash the transcript rather than only the base archived prompt so retry
+// attempts (which add feedback/repair messages) never collide.
+func HashMessages(messages []Message) string {
+	b, err := json.Marshal(messages)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
 

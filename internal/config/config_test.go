@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -96,7 +97,7 @@ llm:
     effort: low
 concurrency:
   workers: 2
-  llmWorkers: 4
+  llmWorkers: 1
 `
 	// Insert extra requestOptions at the right indentation by replacing the
 	// previous requestOptions block wholesale.
@@ -136,7 +137,7 @@ models:
 	if o.Extra["safe_flag"] != true || o.Extra["mode"] != "fast" {
 		t.Fatalf("extra: %+v", o.Extra)
 	}
-	if cfg.Concurrency.LLMWorkers != 4 || cfg.LLM.MaxRunTokens != 50000 || cfg.LLM.ContinuationLimit != 2 {
+	if cfg.Concurrency.LLMWorkers != 1 || cfg.LLM.MaxRunTokens != 50000 || cfg.LLM.ContinuationLimit != 2 {
 		t.Fatalf("llm/concurrency: %+v %+v", cfg.LLM, cfg.Concurrency)
 	}
 	lim := cfg.RunLimits()
@@ -199,6 +200,8 @@ func TestValidateRejectsInvalidNewFields(t *testing.T) {
 		{"empty quantization", baseYAML("      provider:\n        quantizations: [\"\"]\n"), "quantizations[0]"},
 		{"negative seed ok but negative maxTokens", baseYAML("      seams:\n        controller:\n          maxTokens: -5\n"), "maxTokens"},
 		{"bad seam key", baseYAML("      seams:\n        weird:\n          maxTokens: 10\n"), "unknown seam"},
+		{"reserved discover seam rejected", baseYAML("      seams:\n        discover:\n          maxTokens: 10\n"), "unknown seam"},
+		{"reserved test seam rejected", baseYAML("      seams:\n        test:\n          maxTokens: 10\n"), "unknown seam"},
 		{"forbidden extra key", baseYAML("      extra:\n        api_key: abc\n"), "not allowed"},
 		{"forbidden extra token substring", baseYAML("      extra:\n        maxTokens: 5\n"), "not allowed"},
 		{"nested map extra", baseYAML("      extra:\n        nested:\n          a: 1\n"), "unsupported value type"},
@@ -209,6 +212,9 @@ func TestValidateRejectsInvalidNewFields(t *testing.T) {
 		{"negative continuation", baseYAML("llm:\n  continuationLimit: -1\n"), "continuationLimit"},
 		{"replayDir NUL", baseYAML("llm:\n  replayDir: \"a\\x00b\"\n"), "NUL"},
 		{"llmWorkers zero", baseYAML("concurrency:\n  workers: 1\n  llmWorkers: 0\n"), "llmWorkers"},
+		{"llmWorkers reserved >1", baseYAML("concurrency:\n  workers: 1\n  llmWorkers: 2\n"), "reserved"},
+		{"negative request timeout", strings.Replace(baseYAML(""), "      retries: 2", "      retries: 2\n      timeout: -1s", 1), "timeout must not be negative"},
+		{"NaN run temperature", strings.Replace(baseYAML(""), "  temperature: 0.2", "  temperature: .nan", 1), "run.temperature"},
 		{"seam temperature out of range", baseYAML("      seams:\n        controller:\n          temperature: 3\n"), "out of range"},
 		{"zero temperature valid but top negative seam max", baseYAML("      seams:\n        controller:\n          topP: 0.5\n          maxTokens: -1\n"), "maxTokens"},
 	}
@@ -263,5 +269,34 @@ func TestDefaultValid(t *testing.T) {
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Default().Validate: %v", err)
+	}
+}
+
+func TestExampleMatchesDefaults(t *testing.T) {
+	p := filepath.Join("..", "..", "configs", ".tuxconv.example.yaml")
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load(example): %v", err)
+	}
+	def := Default()
+	if !reflect.DeepEqual(cfg, def) {
+		t.Fatalf("configs/.tuxconv.example.yaml drifted from Default()\nexample=%#v\ndefault=%#v", cfg, def)
+	}
+}
+
+func TestSeamMaxTokensResolvedSeparately(t *testing.T) {
+	y := baseYAML("      seams:\n        controller:\n          maxTokens: 1500\n")
+	cfg, err := Load(writeCfg(t, y))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	m := &cfg.Models[0]
+	base := cfg.ResolvedOptions(m, "")
+	if base.MaxTokens != 2048 || base.SeamMaxTokens != 0 {
+		t.Fatalf("base max tokens: %+v", base)
+	}
+	r := cfg.ResolvedOptions(m, "controller")
+	if r.MaxTokens != 1500 || r.SeamMaxTokens != 1500 {
+		t.Fatalf("controller seam max tokens: %+v", r)
 	}
 }

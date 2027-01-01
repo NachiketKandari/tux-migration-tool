@@ -9,27 +9,29 @@
 # relative paths resolve against the working directory (not this file).
 # API keys are environment-variable NAMES only — never literals (R6); a
 # literal apiKey is allowed in the gitignored working copy as the local-dev
-# fallback. Absent fields/sections keep the defaults shown here.
+# fallback. This file mirrors internal/config.Default() exactly; absent
+# fields/sections keep the same values (TestExampleMatchesDefaults guards it).
 
 run:
   profile: onprem-vllm        # which models[] entry generation uses (R1)
   temperature: 0.1            # pinned for deterministic runs (Q1)
   maxContextTokens: 262144    # VALIDATED ONLY (must be >= maxPromptTokens); no engine
                               # reads it — dynamic mode sizes against modelContextTokens
-  maxPromptTokens: 10000      # hard per-call prompt ceiling; a prompt or projected body
+  maxPromptTokens: 12000      # hard per-call prompt ceiling; a prompt or projected body
                               # over the ceilings routes the endpoint to fragments
   maxOutputTokens: 32768      # static output ceiling; dynamic mode still caps fragment
                               # slices at ¾ of its char equivalent
-  charsPerToken: 3            # token estimator ratio: tokens ≈ chars/ratio. Dense Pro*C
-                              # measured ~2.8 chars/token at the provider — lower for C
-  tokenPolicy: dynamic        # static | dynamic. dynamic derives each call's output room:
+  charsPerToken: 4            # token estimator ratio: tokens ≈ chars/ratio. Dense Pro*C
+                              # measured ~2.8 chars/token at the provider — lower this
+                              # (e.g. 3) to calibrate per model
+  tokenPolicy: static         # static | dynamic. dynamic derives each call's output room:
                               #   min(modelContextTokens − estInput − outputReserveTokens,
                               #       modelMaxOutputTokens)
                               # used as max_tokens when the seam sets no override;
                               # under 256 tokens of room fails loudly
-  modelContextTokens: 262144  # dynamic only: Qwen3.8-27B-FP8 context window (262144 total)
-  modelMaxOutputTokens: 32768 # dynamic only: provider's per-request output cap (32768 max)
-  outputReserveTokens: 1024   # dynamic only: estimator-skew headroom
+  modelContextTokens: 262144  # dynamic only: the provider model's context window
+  modelMaxOutputTokens: 32768 # dynamic only: provider's per-request output cap
+  outputReserveTokens: 768    # dynamic only: estimator-skew headroom
   llm: true                   # THE one AI knob: false (or -no-llm on any command)
                               # = deterministic-only run — controllers render
                               # best-effort bodies (marked for LLM upgrade),
@@ -37,16 +39,17 @@ run:
 
 models:                       # OpenAI-compatible profiles (provider must be
   - name: onprem-vllm         # "openai-compatible"); names must be unique
-    model: /opt/vllm/models/Qwen3.8-27B-FP8  # exact served id (262144 ctx / 32768 out)
+    model: "<model-id>"       # exact served id; fill in your endpoint's model
     provider: openai-compatible
-    apiBase: https://ai.iseccorp.in/api  # OpenAI-compatible base; client POSTs /chat/completions
+    apiBase: https://llm.example.invalid/v1  # placeholder base; fill in your endpoint
+                                             # (client POSTs /chat/completions)
     apiKeyEnv: VLLM_API_KEY   # env var wins; unresolved key degrades to -no-llm
     requestOptions:
       temperature: 0.1        # absent → run.temperature; explicit 0 is distinct
       maxTokens: 32768        # align with run.modelMaxOutputTokens. In static mode keep it
                               # <= run.maxOutputTokens (output checks use run.*)
       stream: false           # non-streaming Chat sends stream:false; true is supported for SSE
-      timeout: 300s           # long prompts + long bodies (stock: 120s)
+      timeout: 120s           # per-call HTTP timeout (stock: 120s)
       retries: 3              # transport/5xx retries with backoff (honors Retry-After)
       # Optional provider-neutral request controls (omitted = endpoint defaults):
       # reasoning:            # passed as "reasoning" on OpenAI-compatible APIs
@@ -63,20 +66,24 @@ models:                       # OpenAI-compatible profiles (provider must be
       # topP: 0.9
       # extra:                # small allowlisted provider extras only (never secrets)
       #   safe_flag: true
-      # seams:                # per-purpose overrides (naming|discover|controller|helper|stub|test)
-      #   naming:
+      # seams:                # per-purpose overrides (naming|controller|helper|stub|
+      #   naming:             # fn_stub_synth; stub/fn_stub_synth are aliases)
       #     temperature: 0
+      #     maxTokens: 8192   # explicit per-seam output cap (wins over dynamic policy)
       #     reasoning: {enabled: false}
       #   controller:
       #     temperature: 0.1
       #     reasoning: {enabled: true, effort: low}
   - name: local-dev-openrouter # local development profile, same schema
     provider: openai-compatible
-    model: <openrouter-model-id>   # e.g. qwen/qwen3-30b-a3b
+    model: "<openrouter-model-id>"   # e.g. your provider/model id
     apiBase: https://openrouter.ai/api/v1
     apiKeyEnv: OPENROUTER_API_KEY
     requestOptions:
-      timeout: 300s
+      temperature: 0.1
+      maxTokens: 4000
+      stream: true
+      timeout: 120s
     # apiKey: <literal>        # local-only alternative to apiKeyEnv: keep it in the
     #                          # gitignored working copy, never commit it (R6). Resolution:
     #                          # env var first, literal fallback.
@@ -89,13 +96,13 @@ elision:
 
 concurrency:
   workers: 1                  # opt-in parallel DB-unit fan-out; correctness never depends on it
-  llmWorkers: 1               # bounded LLM worker pool (1 = sequential; 2-4 for throughput)
+  llmWorkers: 1               # RESERVED — only 1 (sequential) is supported; values >1 fail validation
 
 llm:                          # run-wide LLM budgets/observability/reproducibility controls
   maxRunTokens: 0             # 0 = unlimited; aggregate prompt+completion cap across the run
   maxRunCostUSD: 0            # 0 = unlimited; aggregate provider-reported cost cap
-  attemptTimeout: 120s        # per-attempt deadline (0 = none / endpoint timeout only)
-  replayDir: ""               # recorded audit dir: replay exchanges keyed by prompt+options hash
+  attemptTimeout: 0s          # per-attempt deadline (0 = none / endpoint timeout only)
+  replayDir: ""               # recorded audit dir: replay exchanges keyed by full transcript+options
   replayStrict: true          # true = cache miss is a loud error; false = fall back to live client
   continuationLimit: 0        # 0 = disabled; >0 allows bounded continuation on length-truncated output
   # reasoningFallback:        # optional lower/disabled reasoning used after empty reasoning-only retry
@@ -129,14 +136,14 @@ database:                     # OPTIONAL live-Oracle access (internal/db, databa
 
 buffers:                     # FML buffer-role registry (PF-4.1): variable names → roles.
   roles:                     # Matching is case-insensitive on the whole name or its last
-    Ibuffer: input           # `_`-segment (ptr_fml_Ibuffer → Ibuffer → input). Unknown
-    Obuffer: output          # names surface as a visible unknown-role fact, never a guess.
-    Sbuffer: send            # Register renamed/other buffer kinds (VIEW, CARRAY) here
-    Rbuffer: recv            # instead of in code.
+    ibuffer: input           # `_`-segment (ptr_fml_Ibuffer → Ibuffer → input). Unknown
+    obuffer: output          # names surface as a visible unknown-role fact, never a guess.
+    sbuffer: send            # Register renamed/other buffer kinds (VIEW, CARRAY) here
+    rbuffer: recv            # instead of in code.
 
 convert:                     # defaults for convert so repeat runs need no CLI arguments
   input: ""                  # Pro*C (.pc/.pcf/.spz/.spc) file or directory converted when the CLI passes no
-                             # positional target (e.g. tux/SVC_EXAMPLE.pc)
+                             # positional target (e.g. src/SVC_EXAMPLE.pc)
   mapping: ""                # endpoint-mapping YAML (or mapping directory) used when -mapping
                              # is absent; when both are empty, convert looks in mappings/
                              # and drafts one if nothing is there — review, then re-run

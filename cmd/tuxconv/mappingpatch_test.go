@@ -119,3 +119,50 @@ func TestScanDBMethodLinesTracksMarkersPerLine(t *testing.T) {
 		t.Fatalf("q3 state = %#v", states["q3"])
 	}
 }
+
+func TestPatchMappingYAMLPreservesDeterministicFallbackProvenance(t *testing.T) {
+	raw := "service: syn\nendpoints:\n  - condition: 1\n    name: \"DraftName\"   # deterministic — edit freely\n    route: \"/draft\"     # deterministic — edit freely\n\ndbMethods:\n  q1: {name: DraftPin}   # deterministic — edit freely\n"
+	blocks := endpointBlocks(strings.Split(raw, "\n"))
+	sugs := map[string]aiSuggestion{
+		"condition:1": {
+			Name: "FallbackName", Route: "/fallback", Deterministic: true,
+			Methods: map[string]methodPinSuggestion{
+				"q1": {Name: "FallbackPin", Deterministic: true},
+			},
+		},
+	}
+	got := patchMappingYAML(raw, blocks, sugs)
+	if strings.Contains(got, "ai-suggested") {
+		t.Fatalf("deterministic fallback must not be marked ai-suggested:\n%s", got)
+	}
+	if !strings.Contains(got, `name: "FallbackName" # deterministic — edit freely (AI naming fallback)`) {
+		t.Fatalf("deterministic marker missing on endpoint name:\n%s", got)
+	}
+	if !strings.Contains(got, `q1: {name: FallbackPin}   # deterministic — edit freely (AI naming fallback)`) {
+		t.Fatalf("deterministic marker missing on db pin:\n%s", got)
+	}
+	// A deterministic fallback endpoint is not aiNamed, so a later pass retries it.
+	for _, b := range endpointBlocks(strings.Split(got, "\n")) {
+		if b.aiNamed {
+			t.Fatalf("fallback endpoint marked aiNamed: %+v", b)
+		}
+	}
+	states := scanDBMethodLines(strings.Split(got, "\n"))
+	if states["q1"].AISuggested || !states["q1"].Deterministic {
+		t.Fatalf("fallback db pin state: %+v", states["q1"])
+	}
+}
+
+func TestStripRowFieldHelpers(t *testing.T) {
+	cases := map[string]string{
+		"row: SharedRow":                     "",
+		"row: SharedRow, name: X":            "name: X",
+		"name: X, row: SharedRow":            "name: X",
+		"name: X, row: SharedRow, params: y": "name: X, params: y",
+	}
+	for in, want := range cases {
+		if got := stripRowField(in); got != want {
+			t.Errorf("stripRowField(%q)=%q want %q", in, got, want)
+		}
+	}
+}

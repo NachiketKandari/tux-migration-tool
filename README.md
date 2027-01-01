@@ -516,8 +516,8 @@ from [`configs/.tuxconv.example.yaml`](configs/.tuxconv.example.yaml).
 The `run.*` budget engine (`internal/budget`, `internal/llm/seam.go`):
 
 - **Estimator** — tokens ≈ chars / `charsPerToken`. Dense Pro*C measured
-  ~2.8 chars/token at the provider; the code default 4 undercounts (the
-  shipped example uses 3), which the chunking margins absorb.
+  ~2.8 chars/token at the provider; the default/example use 4, so lower it
+  (e.g. 3) when the chunking margins need tighter accounting.
 - **Prompt ceiling** — `maxPromptTokens` is a hard per-call check; an endpoint
   whose assembled prompt exceeds it (or whose projected body reaches 80% of
   the output ceiling) splits into statement fragments. Slices are sized at 70%
@@ -527,12 +527,42 @@ The `run.*` budget engine (`internal/budget`, `internal/llm/seam.go`):
   `min(modelContextTokens − estInput − outputReserveTokens,
   modelMaxOutputTokens)` (a room under 256 tokens fails loudly); `static` keeps
   `maxOutputTokens`, and the request falls back to
-  `models[].requestOptions.maxTokens`. Under static mode keep
+  `models[].requestOptions.maxTokens`. An explicit
+  `models[].requestOptions.seams[<seam>].maxTokens` override wins over both the
+  endpoint default and the dynamic ceiling. Under static mode keep
   `requestOptions.maxTokens <= run.maxOutputTokens` — the output gate reads the
-  run value.
+  run value. Per-seam overrides accept `naming`, `controller`, `helper`,
+  `stub`, and its alias `fn_stub_synth` (`discover`/`test` are rejected).
 - **Inert/reserved** — `run.maxContextTokens` is validated (≥
-  `maxPromptTokens`) but never read; `retrieval`, `elision.mode`, and
-  `paths.target` are reserved.
+  `maxPromptTokens`) but never read; `retrieval`, `elision.mode`,
+  `paths.target`, and `concurrency.llmWorkers` are reserved
+  (`llmWorkers` must be `1`; values >1 fail validation because parallel LLM
+  execution is not implemented).
+
+### LLM observability, replay, and accounting
+
+- **Replay keys** — `llm.replayDir` indexes archived exchanges by the SHA-256
+  of the full message transcript (system + user + retry/repair/continuation
+  turns) plus the effective request options (`model`, profile, endpoint
+  `max_tokens`, `temperature`, reasoning/provider/seed/top_p/extra). Multiple
+  exchanges sharing one key are replayed as a deterministic attempt-ordered
+  sequence. Strict mode remains the default: a miss errors loudly, and a miss
+  is archived honestly as `origin: replay_miss` (never `live`). Malformed JSON
+  or malformed Exchange-shaped files fail at load.
+- **Provenance** — every exchange records `requested_model` plus
+  `provider_reported` / `served_model_reported` / `cost_reported` flags;
+  profile-name and requested-model fallbacks are flagged false rather than
+  presented as provider-reported values. Usage falls back to prompting+
+  completion estimates (`usage_estimated: true`) when the endpoint omits
+  usage.
+- **Continuation + metrics** — accepted exchanges aggregate usage, cost, and
+  reasoning from the base call and every continuation call exactly once (the
+  per-call continuation artifacts are evidence-only and excluded from audit
+  totals). `*_llm_metrics.json` reports live+replayed totals plus
+  `replayed`, `replayed_calls`, `replayed_tokens`, `replayed_cost_usd`,
+  `usage_estimated`, `cost_reported`, and `cost_cap_unenforceable`; a
+  configured `maxRunCostUSD` with no provider-reported cost emits a visible
+  warning instead of silently never triggering.
 
 ## User template overrides (templates.dir / -templates)
 
@@ -674,8 +704,10 @@ the LLM is used only where a profile actually resolves: copy
 [`configs/.tuxconv.example.yaml`](configs/.tuxconv.example.yaml) to the
 working-directory root as `.tuxconv.yaml` (or point any command at it with
 `-config`) and edit — `run.profile` selects the
-`models[]` entry (`onprem-vllm` office gateway by default: `https://ai.iseccorp.in/api`,
-model `/opt/vllm/models/Qwen3.8-27B-FP8`; `local-dev-openrouter` for local dev), keys resolve via `apiKeyEnv` (env first, the gitignored `apiKey`
+`models[]` entry (stock defaults are provider-neutral placeholders:
+`onprem-vllm` with `https://llm.example.invalid/v1`, model `<model-id>`, and
+`local-dev-openrouter` for local dev — fill in your real endpoint/model id),
+keys resolve via `apiKeyEnv` (env first, the gitignored `apiKey`
 literal as local-dev fallback — never commit a key). A profile whose key
 doesn't resolve degrades to deterministic-only with the routing decision
 logged (`key_source=unresolved`), never a hard failure.
@@ -806,7 +838,8 @@ go run ./cmd/tuxconv convertgo <dir>/<entry>.pc -no-llm   # consumes the mapping
 
 `analyze` and `extract` never call the LLM at all. Egress note: live calls
 send **derived** content only (query-replaced views, struct contracts); for
-zero external egress run `-no-llm` or keep the office `onprem-vllm` profile.
+zero external egress run `-no-llm` or keep the configured `onprem-vllm`
+profile on a local/self-hosted endpoint.
 Every LLM exchange is archived with its assembled prompt and raw response in
 `conversion_logs/audit/<run-id>/` (`<seam>-<name>-attempt<n>.json`), plus
 the deterministic trails: `sql-aliases.json` (computed-column item → alias

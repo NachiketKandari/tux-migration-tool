@@ -23,6 +23,8 @@ import (
 // keeps the legacy defaults so existing tests and callers stay unchanged.
 type LLMRunSettings struct {
 	Seams             map[string]config.ResolvedOptions // controller / helper / stub / naming
+	Model             string                            // resolved profile model id (provenance/replay)
+	Profile           string                            // resolved profile name (provenance/replay)
 	ReasoningFallback *config.ReasoningOptions
 	AttemptTimeout    time.Duration
 	ContinuationLimit int
@@ -39,11 +41,23 @@ func applySeamLLM(settings *LLMRunSettings, seam string, in *llm.SeamInput) {
 		return
 	}
 	if settings != nil {
+		if settings.Model != "" {
+			in.Model = settings.Model
+		}
+		if settings.Profile != "" {
+			in.Profile = settings.Profile
+		}
 		if r, ok := settings.Seams[seam]; ok {
 			if r.Temperature != nil {
 				t := *r.Temperature
 				in.TemperaturePtr = &t
 				in.Temperature = t
+			}
+			if r.SeamMaxTokens > 0 {
+				in.MaxTokens = r.SeamMaxTokens
+			}
+			if r.MaxTokens > 0 {
+				in.EndpointMaxTokens = r.MaxTokens
 			}
 			in.Reasoning = r.Reasoning
 			in.Provider = r.Provider
