@@ -37,6 +37,7 @@ import (
 	"tux-migration-tool/internal/telemetry"
 	"tux-migration-tool/internal/templates"
 	"tux-migration-tool/internal/validate"
+	"tux-migration-tool/internal/walkreport"
 )
 
 // receiverOf resolves the run's store-receiver convention (P1: the profile
@@ -92,6 +93,11 @@ type Options struct {
 	// Templates is the template provider (user overlay over the embedded
 	// set); nil = the embedded defaults.
 	Templates templates.Provider
+	// AllowIncomplete opts out of the fail-closed check: a run with failed
+	// units, missing planned methods, or a failed generated compile gate
+	// returns normally instead of an IncompleteError. The summary/ledger
+	// still record every gap.
+	AllowIncomplete bool
 }
 
 // Result summarizes one convert run.
@@ -117,6 +123,52 @@ type Result struct {
 	// whose accepted-or-failed bodies dropped a legacy condition after the
 	// retry budget. A gap after retries fails its unit loudly.
 	ConditionGaps []string
+
+	// Honest accounting counters/fields (P0 fail-closed work). Every
+	// planned controller/handler/db/interface unit ends in exactly one
+	// terminal ledger state or is listed in MissingUnits; the counters are
+	// derived at the same write sites so the summary, JSON summary, ledger
+	// and walkreport cannot disagree.
+	PlaceholderControllers int
+	PlaceholderHelpers     int
+	DeclinedStubs          int
+	SynthesizedStubs       int
+	PreLLMFailures         int
+	GateFailures           int
+	CompileOK              bool
+	MissingUnits           []string
+	OrphanQueries          []string
+	// Reconcile is the plan/ledger/tree reconciliation snapshot computed at
+	// the end of Run (mirrored into the audit folder as
+	// <service>_reconcile.json and surfaced in the structured summary).
+	Reconcile *walkreport.ReconcileReport
+}
+
+// IncompleteError reports whether the run is incomplete (failed units,
+// missing planned methods/units, or a failed generated compile gate). The
+// CLI turns a non-nil error into a non-zero exit unless --allow-incomplete.
+func (r *Result) IncompleteError() error {
+	if r == nil {
+		return nil
+	}
+	var parts []string
+	if len(r.Failed) > 0 {
+		parts = append(parts, fmt.Sprintf("%d failed unit(s): %s", len(r.Failed), strings.Join(r.Failed, ", ")))
+	}
+	if len(r.MissingUnits) > 0 {
+		parts = append(parts, fmt.Sprintf("%d missing planned unit/method(s): %s", len(r.MissingUnits), strings.Join(r.MissingUnits, ", ")))
+	}
+	if r.TierB != nil && r.TierB.Tier == "compile" && r.TierB.DegradeReason == "" && !r.TierB.OK {
+		summary := r.TierB.Summary
+		if summary == "" {
+			summary = "compile gate failed"
+		}
+		parts = append(parts, summary)
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return fmt.Errorf("convert: incomplete conversion — %s (re-run with --allow-incomplete to accept placeholders/gaps)", strings.Join(parts, "; "))
 }
 
 // fileArtifact is one deterministic whole-file output: the plan unit it
@@ -217,6 +269,11 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	} else {
 		stubSynth, stubMarks = synthesizeStubs(ctx, opts, res)
 	}
+	res.SynthesizedStubs = len(stubSynth)
+	res.DeclinedStubs = len(opts.Plan.Stubs) - res.SynthesizedStubs
+	if res.DeclinedStubs < 0 {
+		res.DeclinedStubs = 0
+	}
 	for _, st := range opts.Plan.Stubs {
 		entry := st.Fn + " → " + strings.Join(st.Endpoints, ", ")
 		if m, ok := stubMarks[st.Fn]; ok && m != "" {
@@ -230,12 +287,13 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	// 1. Models — deterministic. A fn library without queries has no row
 	// shapes; the plan carries no models unit and the file is skipped.
-	if unitID(opts.Plan, plan.KindModels) != "" {
+	if mid := unitID(opts.Plan, plan.KindModels); mid != "" {
 		modelsPath, err := opts.absPath(opts.BaseDir, svc.Mapping.ImportPath("models")+"/"+svc.Mapping.Service+".go")
 		if err != nil {
 			return nil, err
 		}
-		if err := generateFile(ctx, opts, res, "u01", "models", "models.go", modelsPath, func() (string, error) { return svc.ModelFile(opts.Plan) }); err != nil {
+		kind, name := unitLedgerMeta(opts.Plan, mid, "models", "models.go")
+		if err := generateFile(ctx, opts, res, mid, kind, name, modelsPath, func() (string, error) { return svc.ModelFile(opts.Plan) }); err != nil {
 			return nil, err
 		}
 	}
@@ -249,6 +307,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	// every call site (the fn-helpers call site sits outside the db gate's
 	// scope).
 	var dbFilePath string
+	var fnFilePath string
 	if dbUnits := unitsOf(opts.Plan, plan.KindDBMethod); len(dbUnits) > 0 {
 		var err error
 		dbBodies, err = renderDBUnits(svc, dbUnits, opts.workerCount())
@@ -311,7 +370,11 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		if err := validateFile(ctx, opts, ifacePath); err != nil {
 			return nil, err
 		}
-		res.Files = append(res.Files, ifacePath)
+		if dbIfaceID := unitID(opts.Plan, plan.KindDBInterface); dbIfaceID != "" {
+			opts.Ledger.Get(dbIfaceID, string(plan.KindDBInterface), "db_interface")
+			opts.Ledger.Set(dbIfaceID, ledger.StatusAppended, "", relPath(opts.BaseDir, ifacePath))
+		}
+		addResultFile(res, ifacePath)
 		checkSQLFreeArtifacts(ctx, opts, res, dbFilePath)
 	}
 
@@ -334,9 +397,6 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			fileArtifact{handlerIfaceID, "handler-interface.go",
 				svc.Mapping.ImportPath("handler") + "/interface.go",
 				func() (string, error) { return svc.HandlerInterface(opts.Plan) }},
-			fileArtifact{handlerIfaceID + "+methods", "handler-methods.go",
-				svc.Mapping.ImportPath("handler") + "/" + svc.Mapping.Service + ".go",
-				func() (string, error) { return svc.HandlerMethodsFile() }},
 			fileArtifact{unitID(opts.Plan, plan.KindRouter), "router-snippet",
 				svc.Mapping.ImportPath("handler") + "/router_snippet.txt",
 				func() (string, error) { return svc.Router() }},
@@ -346,10 +406,30 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			if err != nil {
 				return nil, err
 			}
+			kind, name := unitLedgerMeta(opts.Plan, a.id, "file", a.name)
 			var render = a.render
-			if err := generateFile(ctx, opts, res, a.id, "file", a.name, path, render); err != nil {
+			if err := generateFile(ctx, opts, res, a.id, kind, name, path, render); err != nil {
 				return nil, err
 			}
+		}
+		// Handler methods: one deterministic file covering every planned
+		// handler unit; every unit gets its terminal ledger state here so
+		// the reconciliation has no silently planned handler.
+		handlerMethodsPath, err := opts.absPath(opts.BaseDir, svc.Mapping.ImportPath("handler")+"/"+svc.Mapping.Service+".go")
+		if err != nil {
+			return nil, err
+		}
+		handlerMethods, err := svc.HandlerMethodsFile()
+		if err != nil {
+			return nil, err
+		}
+		if err := writeFileValidated(ctx, opts, res, handlerMethodsPath, handlerMethods, "handler-methods"); err != nil {
+			return nil, err
+		}
+		for _, hu := range unitsOf(opts.Plan, plan.KindHandlerMethod) {
+			opts.Ledger.Get(hu.ID, string(hu.Kind), hu.Name)
+			opts.Ledger.Set(hu.ID, ledger.StatusAppended, "", relPath(opts.BaseDir, handlerMethodsPath))
+			addMap(opts, res, hu, []string{relPath(opts.BaseDir, handlerMethodsPath)})
 		}
 	} else if len(opts.Plan.Stubs) > 0 {
 		// fn-lib mode still stubs its unresolved external calls.
@@ -357,7 +437,9 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := generateFile(ctx, opts, res, unitID(opts.Plan, plan.KindFnStub), "file", "fnstubs.go", path,
+		stubID := unitID(opts.Plan, plan.KindFnStub)
+		kind, name := unitLedgerMeta(opts.Plan, stubID, "file", "fnstubs.go")
+		if err := generateFile(ctx, opts, res, stubID, kind, name, path,
 			func() (string, error) { return svc.FnStubFileWithSynth(opts.Plan, stubSynth) }); err != nil {
 			return nil, err
 		}
@@ -372,6 +454,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		entry := opts.Ledger.Get(u.ID, string(u.Kind), u.Name) // register before any transition
 		if entry.Status == ledger.StatusAppended {
 			if landed, det := detControllerState(ctrlFilePath, u.Name); landed && !det {
+				addResultFile(res, ctrlFilePath)
 				continue // resume: accepted LLM body already on disk
 			} else if landed {
 				telemetry.Log(ctx).Info("deterministic controller body queued for LLM upgrade",
@@ -386,6 +469,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			// LLM calls). An accepted LLM body on disk always wins — never
 			// downgrade it — and a synthesis gap keeps the legacy skip.
 			if entry.Status == ledger.StatusAppended && !detControllerLanded(ctrlFilePath, u.Name) && methodLanded(ctrlFilePath, u.Name) {
+				addResultFile(res, ctrlFilePath)
 				continue
 			}
 			body, derr := deterministicController(ctx, opts, svc, u.Name)
@@ -396,43 +480,80 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 				// so a missing method breaks the whole package. Emit a marked
 				// deterministic placeholder (upgradeable by an LLM resume,
 				// exactly like the emitted deterministic bodies) carrying the
-				// reason-coded TODO.
+				// reason-coded TODO, and account it as a placeholder (not a
+				// skipped unit: no body was accepted).
+				res.GateFailures++
 				if perr := appendPlaceholderController(ctx, opts, res, svc, u, ctrlFilePath, derr); perr != nil {
 					telemetry.Log(ctx).Warn("gated-out controller placeholder not written",
 						"unit", u.Name, "error", perr.Error())
+					opts.Ledger.Set(u.ID, ledger.StatusFailed, perr.Error(), relPath(opts.BaseDir, ctrlFilePath))
+					res.Failed = append(res.Failed, u.Name)
 				} else {
 					addMap(opts, res, u, []string{relPath(opts.BaseDir, ctrlFilePath)})
+					opts.Ledger.Set(u.ID, ledger.StatusPlaceholder,
+						"llm disabled (run.llm: false); deterministic body failed its gates", relPath(opts.BaseDir, ctrlFilePath))
 				}
-				opts.Ledger.Set(u.ID, ledger.StatusSkipped, "llm disabled (run.llm: false); deterministic body failed its gates")
-				res.Skipped = append(res.Skipped, u.Name)
 				res.Warnings = append(res.Warnings, u.Name+" deterministic body failed its gates — a compiling placeholder is in the controller")
 				continue
 			}
 			if err := appendControllerMethod(ctx, opts, res, svc, u, ctrlFilePath, body); err != nil {
-				opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error())
+				perr := appendPlaceholderController(ctx, opts, res, svc, u, ctrlFilePath, err)
+				msg := err.Error()
+				if perr != nil {
+					msg += "; placeholder also failed: " + perr.Error()
+				}
+				opts.Ledger.Set(u.ID, ledger.StatusFailed, msg, relPath(opts.BaseDir, ctrlFilePath))
 				res.Failed = append(res.Failed, u.Name)
+				res.GateFailures++
 				continue
 			}
-			opts.Ledger.Set(u.ID, ledger.StatusSkipped, "deterministic no-llm body (LLM resume upgrades)")
+			opts.Ledger.Set(u.ID, ledger.StatusSkipped, "deterministic no-llm body (LLM resume upgrades)", relPath(opts.BaseDir, ctrlFilePath))
 			res.Skipped = append(res.Skipped, u.Name)
 			addMap(opts, res, u, []string{relPath(opts.BaseDir, ctrlFilePath)})
 			continue
 		}
 		if opts.Client == nil {
-			return nil, fmt.Errorf("convert: endpoint %s needs the LLM client but none is configured", u.Name)
+			cause := fmt.Errorf("convert: endpoint %s needs the LLM client but none is configured", u.Name)
+			appendRejectedController(ctx, opts, res, svc, u, ctrlFilePath, "", cause)
+			opts.Ledger.Set(u.ID, ledger.StatusFailed, cause.Error(), relPath(opts.BaseDir, ctrlFilePath))
+			res.Failed = append(res.Failed, u.Name)
+			res.PreLLMFailures++
+			continue
 		}
+		beforeCalls := res.LLMCalls
 		body, rejected, _, err := controllerBody(ctx, opts, res, svc, u, dbBodies, sr, ctrlFilePath)
 		if err != nil {
 			// Keep the last rejected output visible (commented, behind a
-			// panicking placeholder) — an empty controller helps nobody.
-			appendRejectedController(ctx, opts, res, svc, u, ctrlFilePath, rejected, err)
-			opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error())
+			// panicking placeholder) — and on pre-LLM/view/prompt failures
+			// where no payload exists, still emit a deterministic placeholder
+			// so the method never vanishes.
+			wrote := appendRejectedController(ctx, opts, res, svc, u, ctrlFilePath, rejected, err)
+			if !wrote {
+				telemetry.Log(ctx).Warn("failed controller placeholder not written",
+					"unit", u.Name, "error", err.Error())
+			}
+			opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error(), relPath(opts.BaseDir, ctrlFilePath))
 			res.Failed = append(res.Failed, u.Name)
+			if res.LLMCalls == beforeCalls {
+				res.PreLLMFailures++
+			} else {
+				res.GateFailures++
+			}
 			continue
 		}
 		if err := appendControllerMethod(ctx, opts, res, svc, u, ctrlFilePath, body); err != nil {
-			opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error())
+			wrote := false
+			if perr := appendPlaceholderController(ctx, opts, res, svc, u, ctrlFilePath, err); perr != nil {
+				telemetry.Log(ctx).Warn("failed controller placeholder not written",
+					"unit", u.Name, "error", perr.Error())
+			} else {
+				wrote = true
+				addMap(opts, res, u, []string{relPath(opts.BaseDir, ctrlFilePath)})
+			}
+			_ = wrote
+			opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error(), relPath(opts.BaseDir, ctrlFilePath))
 			res.Failed = append(res.Failed, u.Name)
+			res.GateFailures++
 			continue
 		}
 		opts.Ledger.Set(u.ID, ledger.StatusAppended, "", relPath(opts.BaseDir, ctrlFilePath))
@@ -453,7 +574,8 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	// the controllers; -no-llm renders deterministic best-effort helpers
 	// marked skipped for a later resume to upgrade.
 	if fnUnits := unitsOf(opts.Plan, plan.KindFnHelper); len(fnUnits) > 0 {
-		fnFilePath, ferr := opts.absPath(opts.BaseDir, svc.Mapping.ImportPath("controller")+"/fns.go")
+		var ferr error
+		fnFilePath, ferr = opts.absPath(opts.BaseDir, svc.Mapping.ImportPath("controller")+"/fns.go")
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -461,6 +583,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			entry := opts.Ledger.Get(u.ID, string(u.Kind), u.Name) // register before any transition
 			if entry.Status == ledger.StatusAppended {
 				if landed, det := detFnHelperState(fnFilePath, u.Name); landed && !det {
+					addResultFile(res, fnFilePath)
 					continue // resume: accepted LLM helper already on disk
 				} else if landed {
 					telemetry.Log(ctx).Info("deterministic fn helper queued for LLM upgrade",
@@ -474,54 +597,84 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 				// Deterministic-only mode: same posture as the controllers —
 				// an accepted LLM helper wins, a synthesis gap keeps the skip.
 				if entry.Status == ledger.StatusAppended && !detFnHelperLanded(fnFilePath, u.Name) && methodLanded(fnFilePath, u.Name) {
+					addResultFile(res, fnFilePath)
 					continue
 				}
 				body, derr := deterministicFnHelper(ctx, opts, svc, u.Name)
 				if derr != nil {
-					// A deterministic helper that fails its gates used to
-					// vanish from fns.go here while tux.go kept calling
-					// it — the emitted package then did not compile, with
-					// nothing in the tree saying so. Emit a compiling
-					// placeholder carrying the prescribed signature (which
-					// the caller was generated against) and a reason-coded
-					// TODO, the same posture appendRejectedFnHelper takes on
-					// the LLM path. The census then counts it like any
-					// other gap instead of the file losing a method.
+					// A deterministic helper that fails its gates must still
+					// leave a compiling method behind: emit a placeholder
+					// carrying the prescribed signature (which the caller was
+					// generated against) and a reason-coded TODO, accounted as
+					// a placeholder rather than a skipped unit.
+					res.GateFailures++
 					if perr := appendPlaceholderFnHelper(ctx, opts, res, svc, u, fnFilePath, derr); perr != nil {
 						telemetry.Log(ctx).Warn("gated-out helper placeholder not written",
 							"unit", u.Name, "error", perr.Error())
+						opts.Ledger.Set(u.ID, ledger.StatusFailed, perr.Error(), relPath(opts.BaseDir, fnFilePath))
+						res.Failed = append(res.Failed, u.Name)
+					} else {
+						addMap(opts, res, u, []string{relPath(opts.BaseDir, fnFilePath)})
+						opts.Ledger.Set(u.ID, ledger.StatusPlaceholder,
+							"llm disabled (run.llm: false); deterministic body failed its gates", relPath(opts.BaseDir, fnFilePath))
 					}
-					opts.Ledger.Set(u.ID, ledger.StatusSkipped, "llm disabled (run.llm: false); deterministic body failed its gates")
-					res.Skipped = append(res.Skipped, u.Name)
 					res.Warnings = append(res.Warnings, u.Name+" deterministic body failed its gates — a compiling placeholder with the prescribed signature is in fns.go")
 					continue
 				}
 				if err := appendFnHelper(ctx, opts, res, svc, fnFilePath, u.Name, body); err != nil {
-					opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error())
+					perr := appendPlaceholderFnHelper(ctx, opts, res, svc, u, fnFilePath, err)
+					msg := err.Error()
+					if perr != nil {
+						msg += "; placeholder also failed: " + perr.Error()
+					}
+					opts.Ledger.Set(u.ID, ledger.StatusFailed, msg, relPath(opts.BaseDir, fnFilePath))
 					res.Failed = append(res.Failed, u.Name)
+					res.GateFailures++
 					continue
 				}
-				opts.Ledger.Set(u.ID, ledger.StatusSkipped, "deterministic no-llm helper (LLM resume upgrades)")
+				opts.Ledger.Set(u.ID, ledger.StatusSkipped, "deterministic no-llm helper (LLM resume upgrades)", relPath(opts.BaseDir, fnFilePath))
 				res.Skipped = append(res.Skipped, u.Name)
 				addMap(opts, res, u, []string{relPath(opts.BaseDir, fnFilePath)})
 				continue
 			}
 			if opts.Client == nil {
-				return nil, fmt.Errorf("convert: fn helper %s needs the LLM client but none is configured", u.Name)
+				cause := fmt.Errorf("convert: fn helper %s needs the LLM client but none is configured", u.Name)
+				appendRejectedFnHelper(ctx, opts, res, svc, u, fnFilePath, "", cause)
+				opts.Ledger.Set(u.ID, ledger.StatusFailed, cause.Error(), relPath(opts.BaseDir, fnFilePath))
+				res.Failed = append(res.Failed, u.Name)
+				res.PreLLMFailures++
+				continue
 			}
+			beforeCalls := res.LLMCalls
 			body, rejected, _, err := fnHelperBody(ctx, opts, res, svc, u, dbBodies, fnFilePath)
 			if err != nil {
 				// Same visible-fallback posture as the controller path: the
-				// rejected helper stays commented behind its panicking
-				// placeholder instead of vanishing from fns.go.
-				appendRejectedFnHelper(ctx, opts, res, svc, u, fnFilePath, rejected, err)
-				opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error())
+				// rejected helper stays commented behind its placeholder, and
+				// empty-payload pre-LLM failures still get a compiling one.
+				wrote := appendRejectedFnHelper(ctx, opts, res, svc, u, fnFilePath, rejected, err)
+				if !wrote {
+					telemetry.Log(ctx).Warn("failed helper placeholder not written",
+						"unit", u.Name, "error", err.Error())
+				}
+				opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error(), relPath(opts.BaseDir, fnFilePath))
 				res.Failed = append(res.Failed, u.Name)
+				if res.LLMCalls == beforeCalls {
+					res.PreLLMFailures++
+				} else {
+					res.GateFailures++
+				}
 				continue
 			}
 			if err := appendFnHelper(ctx, opts, res, svc, fnFilePath, u.Name, body); err != nil {
-				opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error())
+				if perr := appendPlaceholderFnHelper(ctx, opts, res, svc, u, fnFilePath, err); perr != nil {
+					telemetry.Log(ctx).Warn("failed helper placeholder not written",
+						"unit", u.Name, "error", perr.Error())
+				} else {
+					addMap(opts, res, u, []string{relPath(opts.BaseDir, fnFilePath)})
+				}
+				opts.Ledger.Set(u.ID, ledger.StatusFailed, err.Error(), relPath(opts.BaseDir, fnFilePath))
 				res.Failed = append(res.Failed, u.Name)
+				res.GateFailures++
 				continue
 			}
 			opts.Ledger.Set(u.ID, ledger.StatusAppended, "", relPath(opts.BaseDir, fnFilePath))
@@ -530,15 +683,36 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		checkSQLFreeArtifacts(ctx, opts, res, dbFilePath, fnFilePath)
 	}
 
+	// 4d. Accounting reconciliation: every planned controller/handler/db/
+	// interface unit must have a terminal ledger state and its method must
+	// exist in the generated tree; anything missing is explicit.
+	res.MissingUnits = missingPlannedUnits(opts, svc, ctrlFilePath, fnFilePath, dbFilePath)
+	res.OrphanQueries = orphanQueries(opts)
 	if err := opts.Ledger.Save(); err != nil {
 		return nil, err
 	}
 
-	// 5. Tier B — batched when the target service exists (plan-conversion §2).
-	tb := opts.Validator.CompileAll(ctx)
+	// 5. Compile validation — target module when paths.mainGo resolves, else
+	// the offline generated-tree compile/typecheck gate when a staged tree
+	// exists (validate.compile auto/always).
+	val := opts.Validator.WithGeneratedTarget(opts.BaseDir, opts.Plan.Mapping, opts.WithGorm)
+	tb := val.CompileAll(ctx)
 	res.TierB = &tb
+	res.CompileOK = tb.CompileOK
 	if tb.DegradeReason != "" {
 		telemetry.Log(ctx).Warn("tier B validation skipped", "reason", tb.DegradeReason)
+	}
+	if rec, rerr := walkreport.Reconcile(walkreport.ReconcileInput{
+		Plan: opts.Plan, Mapping: opts.Plan.Mapping, Ledger: opts.Ledger,
+		Tree: opts.BaseDir, Queries: planQueryIDs(opts), Compile: &tb,
+	}); rerr == nil && rec != nil {
+		res.Reconcile = rec
+		writeAuditJSON(ctx, opts, opts.Plan.Service+"_reconcile.json", rec)
+	}
+	if !opts.AllowIncomplete {
+		if ierr := res.IncompleteError(); ierr != nil {
+			return res, ierr
+		}
 	}
 	return res, nil
 }
@@ -749,6 +923,15 @@ func controllerBody(ctx context.Context, opts Options, res *Result, svc *gen.Ser
 			// flattened slice replaces the draft), so the FoldMixed
 			// dispatch guards need their own deterministic gate.
 			verr = append(verr, scenarioGuardErrs(guards, guardBind, body)...)
+			// Per-body typed gate: once the cheap structural gates pass,
+			// compile the candidate method against the generated tree's
+			// real models/store contracts so type errors feed the retry
+			// loop instead of surfacing only in batched Tier B.
+			if len(verr) == 0 {
+				if method, rerr := svc.RenderControllerMethod(u.Name, body); rerr == nil {
+					verr = append(verr, bodyCompileErrs(ctx, opts, svc, u.Name, method, false)...)
+				}
+			}
 			return verr
 		},
 		Rejected: func(payload string) { rej = payload },
@@ -897,7 +1080,13 @@ func fnHelperBody(ctx context.Context, opts Options, res *Result, svc *gen.Servi
 		},
 		Extract: cleanBody,
 		Gate: func(body string) []string {
-			return fnHelperGate(body, h, structName, view.Source, receiverOf(opts))
+			errs := fnHelperGate(body, h, structName, view.Source, receiverOf(opts))
+			if len(errs) == 0 {
+				if method, merr := helperMethodSource(opts, svc, u, body); merr == nil {
+					errs = append(errs, bodyCompileErrs(ctx, opts, svc, u.Name, method, true)...)
+				}
+			}
+			return errs
 		},
 		Rejected: func(payload string) { rej = payload },
 	})
@@ -1091,6 +1280,7 @@ func writeFnArtifact(ctx context.Context, opts Options, res *Result, svc *gen.Se
 			}
 		}
 		if hasLiveMethod(src, name) {
+			addResultFile(res, path)
 			return false, nil
 		}
 		merged = src + "\n" + strings.TrimRight(body, "\n") + "\n"
@@ -1138,7 +1328,7 @@ func writeFnArtifact(ctx context.Context, opts Options, res *Result, svc *gen.Se
 	if err := validateFile(ctx, opts, path); err != nil {
 		return false, err
 	}
-	res.Files = append(res.Files, path)
+	addResultFile(res, path)
 	return true, nil
 }
 
@@ -1159,17 +1349,15 @@ func writeFnArtifact(ctx context.Context, opts Options, res *Result, svc *gen.Se
 // path the operator believes compiles.
 func appendPlaceholderFnHelper(ctx context.Context, opts Options, res *Result, svc *gen.Service, u plan.Unit, path string, cause error) error {
 	h, ok := fnHelperOf(opts.Plan, u.Name)
-	if !ok || !h.Fixed {
-		// Fn-lib helpers have no in-tree callers, so a placeholder with a
-		// prescribed signature buys nothing; keep the legacy skip.
-		return nil
+	if !ok {
+		return fmt.Errorf("convert: no fn record for helper %s — cannot emit placeholder", u.Name)
 	}
 	structName := common.LowerFirst(svc.Mapping.Service) + "Controller"
 	method := placeholderFnHelperMethod(h, structName, cause)
-	_, err := writeFnArtifact(ctx, opts, res, svc, path, h.GoName, method)
-	if err != nil {
+	if _, err := writeFnArtifact(ctx, opts, res, svc, path, h.GoName, method); err != nil {
 		return err
 	}
+	recordHelperPlaceholder(res, u.Name)
 	telemetry.Log(ctx).Info("gated-out helper kept as a compiling placeholder",
 		"unit", u.Name, "path", path, "reason", cause.Error())
 	return nil
@@ -1185,10 +1373,10 @@ func appendPlaceholderController(ctx context.Context, opts Options, res *Result,
 	if err != nil {
 		return err
 	}
-	_, err = writeControllerArtifact(ctx, opts, res, svc, path, u.Name, method)
-	if err != nil {
+	if _, err = writeControllerArtifact(ctx, opts, res, svc, path, u.Name, method); err != nil {
 		return err
 	}
+	recordControllerPlaceholder(res, u.Name)
 	telemetry.Log(ctx).Info("gated-out controller kept as a compiling placeholder",
 		"unit", u.Name, "path", path, "reason", cause.Error())
 	return nil
@@ -1294,25 +1482,34 @@ func oneLine(s string) string {
 // panicking placeholder with the prescribed signature (which callers were
 // generated against). Fn-lib helpers keep their legacy posture — no
 // callers exist, so nothing is gained by a placeholder.
-func appendRejectedFnHelper(ctx context.Context, opts Options, res *Result, svc *gen.Service, u plan.Unit, path, rejected string, cause error) {
+func appendRejectedFnHelper(ctx context.Context, opts Options, res *Result, svc *gen.Service, u plan.Unit, path, rejected string, cause error) bool {
 	h, ok := fnHelperOf(opts.Plan, u.Name)
-	if !ok || !h.Fixed || strings.TrimSpace(rejected) == "" {
-		return
+	if !ok {
+		return false
 	}
 	structName := common.LowerFirst(svc.Mapping.Service) + "Controller"
-	body := rejectedBodyComment(h.GoName, rejected, cause) +
-		"\n\tpanic(\"tuxconv: " + h.GoName + " rejected — the commented output above is the last rejected attempt; fix the view or rerun\")"
-	method := fnHelperDecl(h, structName) + " {\n" + body + "\n}\n"
-	wrote, err := writeFnArtifact(ctx, opts, res, svc, path, h.GoName, rejectedBlock(h.GoName, method))
-	if err != nil {
-		telemetry.Log(ctx).Warn("rejected helper output not kept", "unit", u.Name, "error", err.Error())
-		return
+	if strings.TrimSpace(rejected) != "" {
+		body := rejectedBodyComment(h.GoName, rejected, cause) +
+			"\n\tpanic(\"tuxconv: " + h.GoName + " rejected — the commented output above is the last rejected attempt; fix the view or rerun\")"
+		method := fnHelperDecl(h, structName) + " {\n" + body + "\n}\n"
+		wrote, err := writeFnArtifact(ctx, opts, res, svc, path, h.GoName, rejectedBlock(h.GoName, method))
+		if err != nil {
+			telemetry.Log(ctx).Warn("rejected helper output not kept", "unit", u.Name, "error", err.Error())
+		} else if wrote {
+			recordHelperPlaceholder(res, u.Name)
+			telemetry.Log(ctx).Info("rejected helper output kept commented", "unit", u.Name)
+			res.Warnings = append(res.Warnings, u.Name+" failed validation — the last rejected output is kept commented in fns.go (panicking placeholder)")
+			return true
+		}
 	}
-	if !wrote {
-		return
+	// No rejected payload (pre-LLM/view/prompt failure) or the rejected write
+	// failed: always leave a compiling placeholder with the prescribed
+	// signature behind.
+	if perr := appendPlaceholderFnHelper(ctx, opts, res, svc, u, path, cause); perr != nil {
+		telemetry.Log(ctx).Warn("failed helper placeholder not written", "unit", u.Name, "error", perr.Error())
+		return false
 	}
-	telemetry.Log(ctx).Info("rejected helper output kept commented", "unit", u.Name)
-	res.Warnings = append(res.Warnings, u.Name+" failed validation — the last rejected output is kept commented in fns.go (panicking placeholder)")
+	return true
 }
 
 // deriveFnImports lists the import paths the fn file's text references:
@@ -2159,6 +2356,7 @@ func writeControllerArtifact(ctx context.Context, opts Options, res *Result, svc
 			}
 		}
 		if hasLiveMethod(src, name) {
+			addResultFile(res, path)
 			return false, nil
 		}
 		merged = src + "\n" + strings.TrimRight(method, "\n") + "\n"
@@ -2212,7 +2410,7 @@ func writeControllerArtifact(ctx context.Context, opts Options, res *Result, svc
 	if err := validateFile(ctx, opts, path); err != nil {
 		return false, err
 	}
-	res.Files = append(res.Files, path)
+	addResultFile(res, path)
 	return true, nil
 }
 
@@ -2222,27 +2420,33 @@ func writeControllerArtifact(ctx context.Context, opts Options, res *Result, svc
 // disappearing. Best-effort: the unit still fails in the ledger, so resume
 // retries, and writeControllerArtifact replaces the placeholder when a
 // later attempt succeeds.
-func appendRejectedController(ctx context.Context, opts Options, res *Result, svc *gen.Service, u plan.Unit, path, rejected string, cause error) {
-	if strings.TrimSpace(rejected) == "" {
-		return
+func appendRejectedController(ctx context.Context, opts Options, res *Result, svc *gen.Service, u plan.Unit, path, rejected string, cause error) bool {
+	if strings.TrimSpace(rejected) != "" {
+		body := rejectedBodyComment(u.Name, rejected, cause) +
+			"\n\tpanic(\"tuxconv: " + u.Name + " rejected — the commented output above is the last rejected attempt; fix the view or rerun\")"
+		method, err := svc.RenderControllerMethod(u.Name, body)
+		if err != nil {
+			telemetry.Log(ctx).Warn("rejected output not kept", "unit", u.Name, "error", err.Error())
+		} else {
+			wrote, werr := writeControllerArtifact(ctx, opts, res, svc, path, u.Name, rejectedBlock(u.Name, method))
+			if werr != nil {
+				telemetry.Log(ctx).Warn("rejected output not kept", "unit", u.Name, "error", werr.Error())
+			} else if wrote {
+				recordControllerPlaceholder(res, u.Name)
+				telemetry.Log(ctx).Info("rejected output kept commented", "unit", u.Name)
+				res.Warnings = append(res.Warnings, u.Name+" failed validation — the last rejected output is kept commented in the controller (panicking placeholder)")
+				return true
+			}
+		}
 	}
-	body := rejectedBodyComment(u.Name, rejected, cause) +
-		"\n\tpanic(\"tuxconv: " + u.Name + " rejected — the commented output above is the last rejected attempt; fix the view or rerun\")"
-	method, err := svc.RenderControllerMethod(u.Name, body)
-	if err != nil {
-		telemetry.Log(ctx).Warn("rejected output not kept", "unit", u.Name, "error", err.Error())
-		return
+	// Empty payload (pre-LLM/view/prompt failure) or the rejected write
+	// failed: always emit a compiling placeholder method instead of dropping
+	// the method the controller interface requires.
+	if perr := appendPlaceholderController(ctx, opts, res, svc, u, path, cause); perr != nil {
+		telemetry.Log(ctx).Warn("failed controller placeholder not written", "unit", u.Name, "error", perr.Error())
+		return false
 	}
-	wrote, err := writeControllerArtifact(ctx, opts, res, svc, path, u.Name, rejectedBlock(u.Name, method))
-	if err != nil {
-		telemetry.Log(ctx).Warn("rejected output not kept", "unit", u.Name, "error", err.Error())
-		return
-	}
-	if !wrote {
-		return
-	}
-	telemetry.Log(ctx).Info("rejected output kept commented", "unit", u.Name)
-	res.Warnings = append(res.Warnings, u.Name+" failed validation — the last rejected output is kept commented in the controller (panicking placeholder)")
+	return true
 }
 
 // rejectedBlock wraps a placeholder method in strip markers so a later
@@ -2299,6 +2503,7 @@ func methodLanded(path, name string) bool {
 func rejectedBodyComment(name, rejected string, cause error) string {
 	rejected = strings.ReplaceAll(rejected, "tuxconv:REJECTED", "tuxconv_REJECTED")
 	var b strings.Builder
+	fmt.Fprintf(&b, "// tuxconv:TODO R-LLM-FAILED: %s — the LLM seam failed validation for this unit; a compiling placeholder carries the rejected output commented below.\n", name)
 	fmt.Fprintf(&b, "// tuxconv:REJECTED — %s: every attempt failed validation; the last rejected output is kept below, compiled out.\n", name)
 	if cause != nil {
 		fmt.Fprintf(&b, "// rejection: %s\n", strings.ReplaceAll(strings.TrimSpace(cause.Error()), "\n", " "))
@@ -2332,6 +2537,7 @@ func renderTPCallPlaceholders(ctx context.Context, opts Options, res *Result, sv
 	}
 	if e := opts.Ledger.Get(units[0].ID, string(units[0].Kind), units[0].Name); e.Status == ledger.StatusPlaceholder {
 		if _, serr := os.Stat(path); serr == nil {
+			addResultFile(res, path)
 			return nil // resume: the placeholder file already landed
 		} else if !os.IsNotExist(serr) {
 			return fmt.Errorf("convert: stat tpcall placeholders: %w", serr)
@@ -2355,7 +2561,7 @@ func renderTPCallPlaceholders(ctx context.Context, opts Options, res *Result, sv
 	if err := validateFile(ctx, opts, path); err != nil {
 		return err
 	}
-	res.Files = append(res.Files, path)
+	addResultFile(res, path)
 	for _, u := range units {
 		reason := "external service call rendered as a tuxconv:TODO placeholder (no outbound-call convention, R8)"
 		if u.TP != nil && u.TP.Ambiguous {
@@ -2517,6 +2723,7 @@ func generateFile(ctx context.Context, opts Options, res *Result, id, kind, name
 	e := opts.Ledger.Get(id, kind, name)
 	if e.Status == ledger.StatusAppended {
 		if _, serr := os.Stat(path); serr == nil {
+			addResultFile(res, path)
 			return nil // resume: artifact already on disk
 		} else if !os.IsNotExist(serr) {
 			return fmt.Errorf("convert: stat %s: %w", path, serr)
@@ -2539,7 +2746,7 @@ func generateFile(ctx context.Context, opts Options, res *Result, id, kind, name
 		return err
 	}
 	opts.Ledger.Set(id, ledger.StatusAppended, "", relPath(opts.BaseDir, path))
-	res.Files = append(res.Files, path)
+	addResultFile(res, path)
 	return nil
 }
 
@@ -2554,7 +2761,7 @@ func writeFileValidated(ctx context.Context, opts Options, res *Result, path, co
 	if err := validateFile(ctx, opts, path); err != nil {
 		return err
 	}
-	res.Files = append(res.Files, path)
+	addResultFile(res, path)
 	return nil
 }
 

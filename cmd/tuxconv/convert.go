@@ -43,6 +43,8 @@ func runConvert(ctx context.Context, args []string) error {
 	noInline := fs.Bool("no-inline-fns", false, "Do not materialize cross-file fn_* helpers into their caller (directory mode only; they keep the legacy stub/TODO handling)")
 	retryRepair := fs.Bool("retry-repair", false, "Retry methodology A/B: rejected LLM attempts are sent back as an assistant turn for patching instead of regenerated (default off)")
 	templatesDir := fs.String("templates", "", "Directory of <template_id>.tmpl overrides (flag > templates.dir config; missing ids keep the embedded set)")
+	allowIncomplete := fs.Bool("allow-incomplete", false, "Exit 0 even when units failed, planned methods are missing, or the generated compile gate failed (summary/ledger still record every gap)")
+	summaryJSON := fs.String("summary-json", "", "Write the structured per-service convert summary JSON to this path")
 
 	flagArgs, positional := reorderArgs(args)
 	if err := fs.Parse(flagArgs); err != nil {
@@ -79,8 +81,10 @@ func runConvert(ctx context.Context, args []string) error {
 	w := &convertWiring{
 		cfg: wiring.cfg, budget: wiring.budget, validator: v, client: client,
 		audit: wiring.audit, llmEnabled: client != nil,
-		templates:   tpl,
-		retryRepair: *retryRepair || (cfg.Convert.RetryRepair != nil && *cfg.Convert.RetryRepair),
+		templates:       tpl,
+		retryRepair:     *retryRepair || (cfg.Convert.RetryRepair != nil && *cfg.Convert.RetryRepair),
+		allowIncomplete: *allowIncomplete || (cfg.Convert.AllowIncomplete != nil && *cfg.Convert.AllowIncomplete),
+		summaryPath:     *summaryJSON,
 	}
 
 	baseRoot, degrade := resolveBaseRoot(*baseDir, cfg)
@@ -148,12 +152,11 @@ func runConvert(ctx context.Context, args []string) error {
 	if mapping.Module == mapping.Service {
 		base = filepath.Join(base, mapping.Service)
 	}
-	res, led, err := convertOneService(ctx, w, mains[0], files, mapping, base, cfg.Concurrency.Workers, *noInline, nil)
-	if err != nil {
-		return err
+	res, led, err := convertOneService(ctx, w, mains[0], files, mapping, base, cfg.Concurrency.Workers, *noInline, nil, degrade)
+	if res != nil {
+		printServiceSummary(os.Stdout, mapping.Service, res, led, base, degrade)
 	}
-	printServiceSummary(os.Stdout, mapping.Service, res, led, base, degrade)
-	return nil
+	return err
 }
 
 // isFnLibFile reports the fn-library shape: no Tuxedo entry, not a
@@ -200,22 +203,25 @@ func runConvertFnLib(ctx context.Context, w *convertWiring, main *ir.File, baseR
 		Ledger: led, Validator: w.validator, MaxRetries: w.cfg.ValidateCfg.MaxRetries, Audit: w.audit,
 		Workers: workers,
 		SkipLLM: !w.llmEnabled, WithGorm: w.cfg.DB.WithGorm,
-		Templates:   w.templates,
-		FlowDraft:   false,
-		RetryRepair: w.retryRepair,
+		Templates:       w.templates,
+		FlowDraft:       false,
+		RetryRepair:     w.retryRepair,
+		AllowIncomplete: w.allowIncomplete,
 	})
-	if err != nil {
+	if res == nil {
 		return err
 	}
-	if _, err := w.audit.WriteJSON(svcName+"_ledger.json", led); err != nil {
-		log.Warn("audit archive write failed", "error", err)
+	if _, werr := w.audit.WriteJSON(svcName+"_ledger.json", led); werr != nil {
+		log.Warn("audit archive write failed", "error", werr)
 	}
+	summary := buildServiceSummary(svcName, base, degrade, res, led)
+	writeServiceImplSummary(w, summary)
 	log.Info("convert fn library completed",
 		"service", svcName, "base", base,
 		"files", len(res.Files), "llm_calls", res.LLMCalls,
 		"duration_s", elapsedSeconds(start))
 	printServiceSummary(os.Stdout, svcName, res, led, base, degrade)
-	return nil
+	return err
 }
 
 // convertWiring carries one convert invocation's shared, concurrency-safe
@@ -235,6 +241,27 @@ type convertWiring struct {
 	// retryRepair is the resolved retry methodology (CLI flag OR config
 	// convert.retryRepair) every service in the run uses.
 	retryRepair bool
+	// allowIncomplete suppresses the fail-closed exit (flag OR config).
+	allowIncomplete bool
+	// summaryPath is -summary-json (single-service/fn-lib output path).
+	summaryPath string
+	// fanout marks dir fan-out; summaries are written as a batch at the end.
+	fanout bool
+}
+
+// writeServiceImplSummary archives the per-service summary in audit and, in
+// single-service mode, writes -summary-json when configured. Fan-out mode
+// writes its summaries once all services finish (convert_dir.go).
+func writeServiceImplSummary(w *convertWiring, summary ServiceSummary) {
+	path := ""
+	if w != nil && w.summaryPath != "" && !w.fanout {
+		path = w.summaryPath
+	}
+	var rec *audit.Recorder
+	if w != nil {
+		rec = w.audit
+	}
+	_ = writeConvertSummary(rec, summary, path)
 }
 
 // draftAndStop is convert's no-mapping fallback (draft, then stop): the
@@ -279,7 +306,7 @@ func resolveBaseRoot(baseFlag string, cfg *config.Config) (root, degrade string)
 // as a stub plus a "TODO external fn call" at the call site. The expanded
 // IR and source are threaded into BOTH plan.Build and convert.Run: they must
 // agree, because each slices helper bodies out of the source text.
-func convertOneService(ctx context.Context, w *convertWiring, main *ir.File, files []*ir.File, mapping *plan.Mapping, base string, workers int, noInline bool, corpusText map[string]string) (*convert.Result, *ledger.Ledger, error) {
+func convertOneService(ctx context.Context, w *convertWiring, main *ir.File, files []*ir.File, mapping *plan.Mapping, base string, workers int, noInline bool, corpusText map[string]string, degrade string) (*convert.Result, *ledger.Ledger, error) {
 	log := telemetry.Log(ctx)
 	start := time.Now()
 	log.Info("convert service started", "service", mapping.Service, "source", main.Path, "base", base)
@@ -312,34 +339,49 @@ func convertOneService(ctx context.Context, w *convertWiring, main *ir.File, fil
 		Ledger: led, Validator: w.validator, MaxRetries: w.cfg.ValidateCfg.MaxRetries, Audit: w.audit,
 		Workers: workers,
 		SkipLLM: !w.llmEnabled, WithGorm: w.cfg.DB.WithGorm,
-		Templates:   w.templates,
-		FlowDraft:   w.cfg.Convert.FlowDraft == nil || *w.cfg.Convert.FlowDraft,
-		TxWrap:      w.cfg.Convert.TxWrap == nil || *w.cfg.Convert.TxWrap,
-		RetryRepair: w.retryRepair,
+		Templates:       w.templates,
+		FlowDraft:       w.cfg.Convert.FlowDraft == nil || *w.cfg.Convert.FlowDraft,
+		TxWrap:          w.cfg.Convert.TxWrap == nil || *w.cfg.Convert.TxWrap,
+		RetryRepair:     w.retryRepair,
+		AllowIncomplete: w.allowIncomplete,
 	})
-	if err != nil {
+	if res == nil {
 		return nil, nil, err
 	}
-	if _, err := w.audit.WriteJSON(mapping.Service+"_ledger.json", led); err != nil {
-		log.Warn("audit archive write failed", "error", err)
+	if _, werr := w.audit.WriteJSON(mapping.Service+"_ledger.json", led); werr != nil {
+		log.Warn("audit archive write failed", "error", werr)
 	}
+	summary := buildServiceSummary(mapping.Service, base, degrade, res, led)
+	writeServiceImplSummary(w, summary)
 
 	runMocks(ctx, base, p)
 	log.Info("convert service completed",
 		"service", mapping.Service, "base", base,
 		"files", len(res.Files), "llm_calls", res.LLMCalls,
 		"duration_s", elapsedSeconds(start))
-	return res, led, nil
+	return res, led, err
 }
 
 // printServiceSummary reports one service's run outcome — the same lines in
-// single-service and fan-out mode.
+// single-service and fan-out mode. Counts come from the unified ledger
+// statuses and the Result counters so summary JSON, ledger and walkreport
+// agree.
 func printServiceSummary(w io.Writer, service string, res *convert.Result, led *ledger.Ledger, base, degrade string) {
 	appended, failed, _, skipped, placeholders, deviated := led.Counts()
-	fmt.Fprintf(w, "%s: %d files written under %s — units: %d appended, %d failed, %d skipped, %d placeholders, %d stubbed fns, %d sql deviations, %d llm calls, %d aliased columns, %d condition gaps\n",
-		service, len(res.Files), base, appended, failed, skipped, placeholders, len(res.Stubs), deviated, res.LLMCalls, res.AliasedColumns, len(res.ConditionGaps))
+	synthesized, declined := 0, 0
+	if res != nil {
+		synthesized, declined = res.SynthesizedStubs, res.DeclinedStubs
+	}
+	fmt.Fprintf(w, "%s: %d files written under %s — units: %d appended, %d failed, %d skipped, %d placeholders, %d stubbed fns (%d synthesized, %d declined), %d sql deviations, %d llm calls, %d aliased columns, %d condition gaps\n",
+		service, len(res.Files), base, appended, failed, skipped, placeholders, len(res.Stubs), synthesized, declined, deviated, res.LLMCalls, res.AliasedColumns, len(res.ConditionGaps))
 	if degrade != "" {
 		fmt.Fprintln(w, "  note:", degrade)
+	}
+	if res.PlaceholderControllers > 0 || res.PlaceholderHelpers > 0 {
+		fmt.Fprintf(w, "  placeholders: %d controller(s), %d helper(s)\n", res.PlaceholderControllers, res.PlaceholderHelpers)
+	}
+	if res.PreLLMFailures > 0 || res.GateFailures > 0 {
+		fmt.Fprintf(w, "  failures: %d pre-LLM, %d gate\n", res.PreLLMFailures, res.GateFailures)
 	}
 	if res.TierB != nil && res.TierB.DegradeReason != "" {
 		fmt.Fprintln(w, "  tier B:", res.TierB.DegradeReason)
@@ -352,8 +394,31 @@ func printServiceSummary(w io.Writer, service string, res *convert.Result, led *
 			fmt.Fprintln(w, "  tier B error:", e)
 		}
 	}
+	if len(res.MissingUnits) > 0 {
+		fmt.Fprintln(w, "  missing units:")
+		for _, m := range res.MissingUnits {
+			fmt.Fprintln(w, "    -", m)
+		}
+	}
+	if len(res.OrphanQueries) > 0 {
+		fmt.Fprintln(w, "  orphan queries:", strings.Join(res.OrphanQueries, ", "))
+	}
+	if rec := res.Reconcile; rec != nil {
+		fmt.Fprintf(w, "  reconcile: %d missing controllers, %d missing helpers, %d missing db methods, %d placeholder methods",
+			len(rec.MissingControllers), len(rec.MissingHelpers), len(rec.MissingDBMethods), len(rec.PlaceholderMethods))
+		if rec.Stubs != nil {
+			fmt.Fprintf(w, ", stubs: %d panic/%d synthesized/%d declined", rec.Stubs.Panic, rec.Stubs.Synthesized, rec.Stubs.Declined)
+		}
+		if len(rec.OrphanQueries) > 0 {
+			fmt.Fprintf(w, ", orphan queries: %d", len(rec.OrphanQueries))
+		}
+		fmt.Fprintln(w)
+	}
 	for _, f := range res.Failed {
 		fmt.Fprintln(w, "  failed:", f)
+	}
+	for _, p := range res.Placeholders {
+		fmt.Fprintln(w, "  placeholder:", p)
 	}
 	for _, s := range res.Skipped {
 		fmt.Fprintln(w, "  skipped:", s)

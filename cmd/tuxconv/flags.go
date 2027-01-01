@@ -15,7 +15,7 @@ var commandFlags = map[string][]string{
 	// value flags only (bool flags omitted — they never consume next arg)
 	"extract":        {"out", "config"},
 	"plan":           {"mapping", "config", "ledger"},
-	"convertgo":      {"mapping", "config", "base", "templates"},
+	"convertgo":      {"mapping", "config", "base", "templates", "summary-json"},
 	"discover":       {"out", "config", "target", "filter", "filter-json"},
 	"convertbatchpy": {"out", "config", "shape", "dml-loop", "templates"},
 	"convertsvcpy":   {"out", "config"},
@@ -27,6 +27,6 @@ var commandFlags = map[string][]string{
 	"templates":      {"out", "config", "dir"},
 	"flow":           {"out", "scenarios-dir", "config"},
 	"dbcheck":        {"config"},
-	"walkreport":     {"controller", "out", "config"},
+	"walkreport":     {"controller", "out", "config", "mapping", "ledger", "waive"},
 	"serve":          {"config", "addr", "work-dir"},
 }

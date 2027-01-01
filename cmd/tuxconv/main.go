@@ -258,7 +258,8 @@ Available Commands:
                plus a census of the emitted tree's tuxconv:TODO gaps by reason
                code (-controller DIR, default the staged tree). Read-only;
                never calls an LLM. -json / -out for the machine form, -strict
-               to fail on a finding
+               to fail on a finding, -mapping/-ledger reconcile planned units
+               against the ledger and staged tree, -waive skips named findings
   serve        Serve the HTTP API: tuxconv serve -config <yaml> [-addr addr]
                [-work-dir dir]. Long-running server mode with job uploads,
                polling, logs and archive downloads; -addr and -work-dir

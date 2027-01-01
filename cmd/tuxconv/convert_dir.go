@@ -62,6 +62,7 @@ func runConvertFanout(ctx context.Context, w *convertWiring, target string, main
 		return err
 	}
 
+	w.fanout = true
 	workers := w.cfg.Concurrency.Workers
 	if workers < 1 {
 		workers = 1
@@ -84,16 +85,23 @@ func runConvertFanout(ctx context.Context, w *convertWiring, target string, main
 		// The inner DB-render pool stays at 1 — the outer pool already
 		// bounds the run's goroutines (nested pools would multiply).
 		base := filepath.Join(baseRoot, mapping.Service)
-		res, led, err := convertOneService(ctx, w, main, files, mapping, base, 1, noInline, corpusText)
+		res, led, err := convertOneService(ctx, w, main, files, mapping, base, 1, noInline, corpusText, degrade)
 		results[i] = serviceOutcome{service: mapping.Service, base: base, res: res, led: led, err: err}
 	})
 
 	ok, failed := 0, 0
 	var firstErr error
+	var summaries []ServiceSummary
 	for _, r := range results {
+		if r.res != nil {
+			printServiceSummary(os.Stdout, r.service, r.res, r.led, r.base, degrade)
+			summaries = append(summaries, buildServiceSummary(r.service, r.base, degrade, r.res, r.led))
+		}
 		if r.err != nil {
 			log.Error("convert service failed", "service", r.service, "error", r.err)
-			fmt.Printf("%s: failed — %v\n", r.service, r.err)
+			if r.res == nil {
+				fmt.Printf("%s: failed — %v\n", r.service, r.err)
+			}
 			if firstErr == nil {
 				firstErr = r.err
 			}
@@ -101,7 +109,15 @@ func runConvertFanout(ctx context.Context, w *convertWiring, target string, main
 			continue
 		}
 		ok++
-		printServiceSummary(os.Stdout, r.service, r.res, r.led, r.base, degrade)
+	}
+	if w.summaryPath != "" && len(summaries) > 0 {
+		if len(summaries) == 1 {
+			if werr := writeConvertSummary(nil, summaries[0], w.summaryPath); werr != nil {
+				log.Warn("convert summary write failed", "error", werr)
+			}
+		} else if werr := writeFanoutSummaries(w.summaryPath, summaries); werr != nil {
+			log.Warn("convert summary write failed", "error", werr)
+		}
 	}
 	fmt.Printf("convert: %d service(s) from %s — %d ok, %d failed\n", len(mains), target, ok, failed)
 	return firstErr

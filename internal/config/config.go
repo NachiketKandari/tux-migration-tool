@@ -727,6 +727,10 @@ type Convert struct {
 	// rejected payload rides back as an assistant turn and the model
 	// patches it. Compare the two with `tuxconv retrystats <auditA> <auditB>`.
 	RetryRepair *bool `yaml:"retryRepair"`
+	// AllowIncomplete opts out of the fail-closed exit: failed units,
+	// missing planned methods, and compile gate failures still land in the
+	// summary/ledger but convertgo exits 0. Nil (default) keeps fail-closed.
+	AllowIncomplete *bool `yaml:"allowIncomplete"`
 }
 
 // ValidateCfg configures the bounded gofmt/build/vet/test retry loop (G6)

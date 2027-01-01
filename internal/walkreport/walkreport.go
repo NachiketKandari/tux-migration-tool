@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"os"
 	"path/filepath"
@@ -172,6 +173,12 @@ const (
 	// a genuinely empty helper body.
 	ReasonDetGateFailed = "R-DET-GATE-FAILED"
 
+	// ReasonLLMFailed marks a controller/helper placeholder emitted after an
+	// LLM seam failed validation (the rejected payload is kept commented
+	// behind the placeholder). It is a gap the census must see, not an
+	// unclassified shape.
+	ReasonLLMFailed = "R-LLM-FAILED"
+
 	// ReasonUnclassified is the escape hatch, and it is deliberately not a
 	// bucket to make the total come out even. A TODO whose shape matches no
 	// registered pattern lands here, so adding a new emitter gap without
@@ -229,6 +236,7 @@ var AllReasons = []string{
 	ReasonDetGateFailed,
 	ReasonErrorPolicyUnclassified,
 	ReasonNoRowsPolarityMismatch,
+	ReasonLLMFailed,
 	ReasonUnclassified,
 }
 
@@ -316,6 +324,11 @@ var (
 	// deterministic body fails its gates.
 	detGateFailedRe = regexp.MustCompile(`^` + ReasonDetGateFailed + `\b`)
 
+	// llmFailedRe matches the placeholder marker emitted when an LLM body
+	// fails validation and the rejected output is kept commented behind a
+	// compiling placeholder.
+	llmFailedRe = regexp.MustCompile(`^` + ReasonLLMFailed + `\b`)
+
 	// errorPolicyUnclassifiedRe matches the marker a target emits for a
 	// SQLCODE guard whose polarity could not be read. The guard's legacy line
 	// and its raw condition ride in the message so a non-zero count names the
@@ -341,6 +354,7 @@ var patterns = map[string][]*regexp.Regexp{
 	ReasonResponseReadKept:          {responseReadKeptRe},
 	ReasonCallNotRendered:           {callNotRenderedRe},
 	ReasonDetGateFailed:             {detGateFailedRe},
+	ReasonLLMFailed:                 {llmFailedRe},
 	ReasonNestedHelperArgUnresolved: {nestedHelperArgRe},
 	ReasonControlFlowNotRendered:    {controlFlowRe},
 	ReasonCallOutsideItsGuard:       {callOutsideGuardRe},
@@ -354,9 +368,11 @@ var patterns = map[string][]*regexp.Regexp{
 // which is what makes counting them from the artifact safe.
 const TODOPrefix = "tuxconv:TODO"
 
-// todoRe finds a TODO comment line and captures its message, dropping the
-// leading "//" and any space after the marker.
-var todoRe = regexp.MustCompile(`(?m)^[ \t]*//[ \t]*` + TODOPrefix + `[ \t]+(.*)$`)
+// todoRe is the tolerant fallback matcher (used only when go/scanner yields
+// no comments at all — e.g. an unparseable fragment). The primary census
+// uses go/scanner so TODOs in trailing comments, block comments and embedded
+// forms are all found.
+var todoRe = regexp.MustCompile(TODOPrefix + `[^\n]*`)
 
 // Classify assigns a reason code to one TODO message. It returns
 // ReasonUnclassified when no registered pattern matches, which callers must
@@ -479,6 +495,10 @@ type WalkReport struct {
 	Controller string           `json:"controller,omitempty"`
 	Coverage   []CoverageReport `json:"coverage,omitempty"`
 	Census     *Census          `json:"census,omitempty"`
+	// Reconcile is the optional plan/ledger/tree unit and gap
+	// reconciliation (P0 fail-closed accounting); additive, present when a
+	// plan/mapping/ledger/tree was supplied to the reconciler.
+	Reconcile *ReconcileReport `json:"reconcile,omitempty"`
 }
 
 // Tidy returns findings that mean the INSTRUMENT needs attention, as opposed
@@ -519,18 +539,88 @@ func CensusFile(name string, data []byte) []Gap {
 	src := string(data)
 	spans := methodSpans(src)
 
+	type finding struct {
+		line int
+		msg  string
+	}
+	var found []finding
+	seenLine := map[string]bool{}
+	addFinding := func(line int, msg string) {
+		msg = strings.TrimSpace(msg)
+		key := strconv.Itoa(line) + "\x00" + msg
+		if seenLine[key] {
+			return
+		}
+		seenLine[key] = true
+		found = append(found, finding{line: line, msg: msg})
+	}
+
+	// Primary: go/scanner's comment tokens cover every comment position —
+	// leading line comments, trailing comments after statements, and block
+	// comments (including multi-line blocks). The scanner is tolerant of
+	// malformed syntax, so broken fragments still contribute their gaps.
+	fset := token.NewFileSet()
+	file := fset.AddFile(name, -1, len(data))
+	var sc scanner.Scanner
+	sc.Init(file, data, func(token.Position, string) {}, scanner.ScanComments)
+	for {
+		pos, tok, lit := sc.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if tok != token.COMMENT {
+			continue
+		}
+		baseLine := fset.Position(pos).Line
+		search := lit
+		offset := 0
+		for {
+			idx := strings.Index(search, TODOPrefix)
+			if idx < 0 {
+				break
+			}
+			absIdx := offset + idx
+			msg := todoMessage(lit[absIdx:])
+			line := baseLine + strings.Count(lit[:absIdx], "\n")
+			addFinding(line, msg)
+			offset = absIdx + len(TODOPrefix)
+			search = lit[offset:]
+		}
+	}
+	// Fallback: if scanning found no comment tokens at all (pathological
+	// fragment) but the raw bytes carry the marker, still census it rather
+	// than silently dropping the gap.
+	if len(found) == 0 && strings.Contains(src, TODOPrefix) {
+		for _, m := range todoRe.FindAllStringIndex(src, -1) {
+			line := lineOf(data, m[0])
+			addFinding(line, todoMessage(src[m[0]:m[1]]))
+		}
+	}
+
 	var out []Gap
-	for _, m := range todoRe.FindAllStringSubmatchIndex(src, -1) {
-		line := lineOf(data, m[0])
+	for _, f := range found {
 		out = append(out, Gap{
 			File:    name,
-			Line:    line,
-			Method:  methodAt(spans, line),
-			Reason:  Classify(src[m[2]:m[3]]),
-			Message: strings.TrimSpace(src[m[2]:m[3]]),
+			Line:    f.line,
+			Method:  methodAt(spans, f.line),
+			Reason:  Classify(f.msg),
+			Message: f.msg,
 		})
 	}
 	return out
+}
+
+// todoMessage extracts the message after the TODO marker within one comment
+// token slice, trimming line terminators and a trailing block-comment close.
+func todoMessage(fromMarker string) string {
+	rest := strings.TrimPrefix(fromMarker, TODOPrefix)
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[:nl]
+	}
+	rest = strings.TrimRight(rest, "\r")
+	rest = strings.TrimSpace(rest)
+	rest = strings.TrimSuffix(rest, "*/")
+	return strings.TrimSpace(rest)
 }
 
 // span is an inclusive 1-based line range owned by one Go method.
@@ -676,6 +766,10 @@ func (r *WalkReport) Render(w *strings.Builder) {
 	printTally(w, "by method", r.Census.ByMethod)
 	printTally(w, "by file", r.Census.ByFile)
 
+	if r.Reconcile != nil {
+		r.Reconcile.Render(w)
+	}
+
 	if findings := r.Tidy(); len(findings) > 0 {
 		fmt.Fprintln(w, "\nfindings:")
 		for _, f := range findings {
@@ -714,4 +808,52 @@ func joinInts(xs []int, max int) string {
 		parts[i] = strconv.Itoa(x)
 	}
 	return strings.Join(parts, ",")
+}
+
+// Render prints the reconciliation summary lines.
+func (r *ReconcileReport) Render(w *strings.Builder) {
+	if r == nil {
+		return
+	}
+	fmt.Fprintf(w, "\nreconcile: %s\n", r.Service)
+	fmt.Fprintf(w, "  controllers: %d planned, %d emitted, %d missing\n",
+		len(r.PlannedControllers), len(r.EmittedControllers), len(r.MissingControllers))
+	fmt.Fprintf(w, "  helpers: %d planned, %d emitted, %d missing\n",
+		len(r.PlannedHelpers), len(r.EmittedHelpers), len(r.MissingHelpers))
+	fmt.Fprintf(w, "  db methods: %d planned, %d emitted, %d missing\n",
+		len(r.PlannedDBMethods), len(r.EmittedDBMethods), len(r.MissingDBMethods))
+	fmt.Fprintf(w, "  handlers: %d planned, %d emitted, %d missing\n",
+		len(r.PlannedHandlerMethods), len(r.EmittedHandlerMethods), len(r.MissingHandlerMethods))
+	if len(r.PlaceholderMethods) > 0 {
+		fmt.Fprintf(w, "  placeholder methods: %s\n", strings.Join(r.PlaceholderMethods, ", "))
+	}
+	if len(r.InterfaceMissing) > 0 {
+		fmt.Fprintf(w, "  interface missing: %s\n", strings.Join(r.InterfaceMissing, ", "))
+	}
+	if len(r.MissingFiles) > 0 {
+		fmt.Fprintf(w, "  missing files: %s\n", strings.Join(r.MissingFiles, ", "))
+	}
+	if len(r.MissingUnits) > 0 {
+		fmt.Fprintf(w, "  ledger missing units: %s\n", strings.Join(r.MissingUnits, ", "))
+	}
+	if len(r.FailedUnits) > 0 {
+		fmt.Fprintf(w, "  ledger failed units: %s\n", strings.Join(r.FailedUnits, ", "))
+	}
+	if len(r.PlaceholderUnits) > 0 {
+		fmt.Fprintf(w, "  ledger placeholder units: %s\n", strings.Join(r.PlaceholderUnits, ", "))
+	}
+	if len(r.OrphanQueries) > 0 {
+		fmt.Fprintf(w, "  orphan queries: %s\n", strings.Join(r.OrphanQueries, ", "))
+	}
+	if r.Stubs != nil {
+		fmt.Fprintf(w, "  stubs: %d planned, %d synthesized, %d declined, %d panic, %d typed\n",
+			r.Stubs.Planned, r.Stubs.Synthesized, r.Stubs.Declined, r.Stubs.Panic, r.Stubs.Typed)
+	}
+	if r.Compile != nil {
+		if r.Compile.Ran {
+			fmt.Fprintf(w, "  compile: %s OK=%v\n", r.Compile.Tier, r.Compile.OK)
+		} else {
+			fmt.Fprintf(w, "  compile: skipped (%s)\n", r.Compile.DegradeReason)
+		}
+	}
 }
