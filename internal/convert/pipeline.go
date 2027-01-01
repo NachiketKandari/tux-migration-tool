@@ -153,10 +153,12 @@ type Result struct {
 }
 
 // IncompleteError reports whether the run is incomplete: failed units,
-// placeholder gaps (including deterministic gate failures and tpcall
-// placeholders), missing planned methods/units, or a failed/required compile
-// gate (including compile: always degradation). The CLI turns a non-nil error
-// into a non-zero exit unless --allow-incomplete.
+// controller/helper placeholders from deterministic gate failures or LLM
+// failures, missing planned methods/units, or a failed/required compile gate
+// (including compile: always degradation). Declared tpcall placeholders are
+// reported in the placeholder arrays/accounting but are not by themselves a
+// run failure (they are modeled external dependencies). The CLI turns a
+// non-nil error into a non-zero exit unless --allow-incomplete.
 func (r *Result) IncompleteError() error {
 	if r == nil {
 		return nil
@@ -165,7 +167,7 @@ func (r *Result) IncompleteError() error {
 	if len(r.Failed) > 0 {
 		parts = append(parts, fmt.Sprintf("%d failed unit(s): %s", len(r.Failed), strings.Join(r.Failed, ", ")))
 	}
-	if len(r.Placeholders) > 0 {
+	if r.PlaceholderControllers > 0 || r.PlaceholderHelpers > 0 || r.GateFailures > 0 {
 		parts = append(parts, fmt.Sprintf("%d placeholder unit(s): %s", len(r.Placeholders), strings.Join(r.Placeholders, ", ")))
 	}
 	if len(r.MissingUnits) > 0 {
