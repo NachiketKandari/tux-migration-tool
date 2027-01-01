@@ -1,18 +1,22 @@
 package convert
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/importer"
 	"go/parser"
+	"go/printer"
 	"go/token"
 	"go/types"
+	"regexp"
 	"sort"
 	"strings"
 
 	"tux-migration-tool/internal/common"
+	"tux-migration-tool/internal/plan"
 	"tux-migration-tool/internal/telemetry"
 )
 
@@ -792,4 +796,908 @@ func wrapPrefixLines(wrapped, body string) int {
 		return 0
 	}
 	return strings.Count(wrapped[:i], "\n")
+}
+
+// ---- Contract-complete body gates (P1) ----
+//
+// Every function below is a pure gate over a body string and returns
+// actionable, category-tagged notes ("[placeholder] line 3: ...") so a retry
+// prompt can point the model at one concrete defect. The gates are additive:
+// callers decide where each applies (stub synthesis, chunk fragments,
+// fn-helper seams wired by the pipeline).
+
+// BodyGateOptions carries optional gate inputs shared by the contract gates.
+type BodyGateOptions struct {
+	StoreReceiver    string
+	RequireWork      bool
+	IgnoredParams    []plan.FnParam
+	OptionalParams   map[string]bool
+	DynamicSelector  *SelectorContract
+	AllowedStore     map[string]bool
+	AllowedHelpers   map[string]bool
+	RejectUnexpected bool
+	RequireLoop      bool
+}
+
+// placeholderMarkerErrs rejects TODO/FIXME/placeholder residue in an
+// accepted LLM body. A real implementation must replace markers with logic or
+// an explicit error path; marker comments are not accepted output.
+var placeholderMarkerRe = regexp.MustCompile(`(?i)tuxconv\s*:\s*todo|tuxconv[\s_-]+placeholder|\bTODO\b|\bFIXME\b`)
+
+func placeholderMarkerErrs(body string) []string {
+	var errs []string
+	for i, ln := range strings.Split(body, "\n") {
+		if loc := placeholderMarkerRe.FindString(ln); loc != "" {
+			errs = append(errs, fmt.Sprintf("[placeholder] line %d: placeholder marker %q in accepted body — remove TODO/FIXME markers and implement the legacy logic or return the explicit error", i+1, loc))
+		}
+	}
+	return errs
+}
+
+// panicErrs rejects panic calls in accepted output: seams fail through their
+// typed return, never by panicking at runtime.
+func panicErrs(body string) []string {
+	if fset, block, offset, ok := parseAnyBodyBlock(body); ok {
+		var errs []string
+		ast.Inspect(block, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "panic" {
+				errs = append(errs, fmt.Sprintf("[panic] line %d: panic(...) in accepted body — return the typed failure value instead", fset.Position(call.Pos()).Line-offset))
+			}
+			return true
+		})
+		return errs
+	}
+	var errs []string
+	for i, ln := range strings.Split(body, "\n") {
+		if regexp.MustCompile(`\bpanic\s*\(`).MatchString(ln) {
+			errs = append(errs, fmt.Sprintf("[panic] line %d: panic(...) in accepted body — return the typed failure value instead", i+1))
+		}
+	}
+	return errs
+}
+
+// swallowedErrorErrs rejects error results discarded with the blank
+// identifier: `_ = err`, `_, _ = s.store.X(...)`, `rows, _ :=
+// s.store.X(...)`, and bare store calls as statements.
+func swallowedErrorErrs(body, receiver string) []string {
+	isStoreCall := func(call *ast.CallExpr) bool {
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		base := selectorBase(sel.X)
+		recv := strings.TrimSuffix(receiver, ".")
+		if recv != "" && (base == recv || strings.HasPrefix(base, recv+".")) {
+			return true
+		}
+		return base == "store" || strings.HasSuffix(base, ".store")
+	}
+	var errs []string
+	// Re-parse once with the real fset for line mapping.
+	fs, blk, off, ok2 := parseAnyBodyBlockFset(body)
+	if !ok2 {
+		return nil
+	}
+	ast.Inspect(blk, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			// `_ = err` / `_ = errSomething`
+			if len(x.Lhs) == 1 && len(x.Rhs) == 1 && isBlankIdent(x.Lhs[0]) {
+				if id, ok := x.Rhs[0].(*ast.Ident); ok && isErrLikeName(id.Name) {
+					errs = append(errs, fmt.Sprintf("[swallowed-error] line %d: `_ = %s` ignores an error value — check it or return it", fs.Position(x.Pos()).Line-off, id.Name))
+					return true
+				}
+			}
+			// `_, _ = call`, `rows, _ := call`, `_ = call` where call is a store call.
+			if len(x.Rhs) == 1 {
+				if call, ok := x.Rhs[0].(*ast.CallExpr); ok && isStoreCall(call) {
+					for _, lhs := range x.Lhs {
+						if isBlankIdent(lhs) {
+							errs = append(errs, fmt.Sprintf("[swallowed-error] line %d: blank identifier swallows a result of a store call — capture and check the returned error", fs.Position(x.Pos()).Line-off))
+							break
+						}
+					}
+				}
+			}
+		case *ast.ExprStmt:
+			call, ok := x.X.(*ast.CallExpr)
+			if !ok || !isStoreCall(call) {
+				return true
+			}
+			errs = append(errs, fmt.Sprintf("[swallowed-error] line %d: bare store call statement discards its return/error — capture it (err = ... / rows, err := ...)", fs.Position(x.Pos()).Line-off))
+		}
+		return true
+	})
+	// Dedup line+message.
+	seen := map[string]bool{}
+	out := errs[:0]
+	for _, e := range errs {
+		if !seen[e] {
+			seen[e] = true
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func isBlankIdent(e ast.Expr) bool {
+	id, ok := e.(*ast.Ident)
+	return ok && id.Name == "_"
+}
+
+func isErrLikeName(s string) bool {
+	l := strings.ToLower(s)
+	return l == "err" || strings.HasPrefix(l, "err") || strings.HasSuffix(l, "err")
+}
+
+// ignoredParamErrs rejects declared parameters never referenced by the body.
+// Parameters named "_" (or prefixed "_") are intentionally optional and are
+// not flagged.
+func ignoredParamErrs(body string, params []plan.FnParam) []string {
+	fs, fd, _, ok := parseFuncDecl(body)
+	if !ok || fd.Body == nil {
+		return nil
+	}
+	names := map[string]token.Pos{}
+	if len(params) > 0 {
+		for _, p := range params {
+			if p.Name == "" || strings.HasPrefix(p.Name, "_") {
+				continue
+			}
+			names[p.Name] = fd.Pos()
+		}
+	}
+	// Also include any declaration parameters not listed by the caller so a
+	// synthesized signature with an extra unused parameter is caught.
+	if fd.Type != nil && fd.Type.Params != nil {
+		for _, f := range fd.Type.Params.List {
+			for _, id := range f.Names {
+				if id.Name == "_" || strings.HasPrefix(id.Name, "_") {
+					continue
+				}
+				if _, ok := names[id.Name]; !ok {
+					names[id.Name] = id.Pos()
+				}
+			}
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	used := map[string]bool{}
+	skip := map[*ast.Ident]bool{}
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.SelectorExpr:
+			skip[x.Sel] = true
+		case *ast.KeyValueExpr:
+			if id, ok := x.Key.(*ast.Ident); ok {
+				skip[id] = true
+			}
+		case *ast.LabeledStmt:
+			skip[x.Label] = true
+		}
+		return true
+	})
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && !skip[id] {
+			used[id.Name] = true
+		}
+		return true
+	})
+	var out []string
+	seen := map[string]bool{}
+	for name, pos := range names {
+		if used[name] || seen[name] {
+			continue
+		}
+		seen[name] = true
+		line := fs.Position(pos).Line - helperWrapOffset(body)
+		if line < 1 {
+			line = 1
+		}
+		out = append(out, fmt.Sprintf("[ignored-param] line %d: parameter %q is declared but never used — implement the logic with it (or name it _ only when genuinely optional)", line, name))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// noOpConstantErrs rejects an empty/no-op body and a constant-return body.
+// RequireWork is set by callers when the view/source/contract shows loops,
+// math, store calls, or response shaping (so a constant-only body is a
+// dropped implementation, not a legitimate helper).
+func noOpConstantErrs(body string, requireWork bool) []string {
+	fs, blk, off, ok := parseAnyBodyBlockFset(body)
+	if !ok || blk == nil {
+		return nil
+	}
+	if len(blk.List) == 0 {
+		return []string{"[noop] the accepted body is empty — implement the legacy logic before returning"}
+	}
+	hasWork := false
+	hasReturn := false
+	allConstReturns := true
+	ast.Inspect(blk, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+			hasWork = true
+		case *ast.AssignStmt:
+			hasWork = true
+		case *ast.CallExpr:
+			hasWork = true
+		case *ast.IfStmt:
+			if x.Body != nil && len(x.Body.List) > 0 {
+				hasWork = true
+			}
+		case *ast.ReturnStmt:
+			hasReturn = true
+			if len(x.Results) == 0 {
+				return true
+			}
+			for _, r := range x.Results {
+				if !isConstExpr(r) {
+					allConstReturns = false
+					hasWork = true
+				}
+			}
+		}
+		return true
+	})
+	var errs []string
+	if hasReturn && allConstReturns && (!hasWork || requireWork) {
+		errs = append(errs, fmt.Sprintf("[constant-return] line %d: body only returns constant value(s) — implement the legacy computation/logic instead of a constant seam", fs.Position(blk.Pos()).Line-off))
+		return errs
+	}
+	if requireWork && !hasWork {
+		errs = append(errs, fmt.Sprintf("[noop] line %d: body performs no work (no branch, loop, assignment, or call) — implement the legacy logic shown in the view", fs.Position(blk.Pos()).Line-off))
+	}
+	return errs
+}
+
+func isConstExpr(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.BasicLit:
+		return true
+	case *ast.Ident:
+		return x.Name == "nil" || x.Name == "true" || x.Name == "false"
+	case *ast.UnaryExpr:
+		return isConstExpr(x.X)
+	case *ast.ParenExpr:
+		return isConstExpr(x.X)
+	}
+	return false
+}
+
+// emptyBranchErrs rejects empty if/else blocks and constant-condition
+// branches (`if true` / `if false` — an unconditional branch).
+func emptyBranchErrs(body string) []string {
+	fs, block, off, ok := parseAnyBodyBlockFset(body)
+	if !ok {
+		return nil
+	}
+	var errs []string
+	ast.Inspect(block, func(n ast.Node) bool {
+		ifs, ok := n.(*ast.IfStmt)
+		if !ok {
+			return true
+		}
+		line := fs.Position(ifs.Pos()).Line - off
+		if ifs.Body != nil && len(ifs.Body.List) == 0 {
+			errs = append(errs, fmt.Sprintf("[empty-branch] line %d: empty if body — implement the branch effect or remove the dead header", line))
+		}
+		if blk, ok := ifs.Else.(*ast.BlockStmt); ok && len(blk.List) == 0 {
+			errs = append(errs, fmt.Sprintf("[empty-branch] line %d: empty else body — implement the else effect or remove the dead header", line))
+		}
+		if id, ok := ifs.Cond.(*ast.Ident); ok && (id.Name == "true" || id.Name == "false") {
+			errs = append(errs, fmt.Sprintf("[unconditional-branch] line %d: constant condition `if %s` is an unconditional branch — use the legacy guard predicate", line, id.Name))
+		}
+		return true
+	})
+	return errs
+}
+
+// responseCompletenessErrs requires every required response field to be
+// assigned/shaped in the body and rejects a field set only to a constant
+// literal (a wrong-path/constant-instead-of-row heuristic).
+func responseCompletenessErrs(body string, required []string, opts ...BodyGateOptions) []string {
+	if len(required) == 0 {
+		return nil
+	}
+	fs, block, off, ok := parseAnyBodyBlockFset(body)
+	if !ok {
+		return nil
+	}
+	type use struct {
+		line   int
+		constV bool
+	}
+	uses := map[string][]use{}
+	mark := func(name string, pos token.Pos, isConst bool) {
+		if name == "" {
+			return
+		}
+		uses[name] = append(uses[name], use{line: fs.Position(pos).Line - off, constV: isConst})
+	}
+	ast.Inspect(block, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.KeyValueExpr:
+			if id, ok := x.Key.(*ast.Ident); ok {
+				mark(id.Name, id.Pos(), isConstExpr(x.Value))
+			}
+		case *ast.AssignStmt:
+			for i, lhs := range x.Lhs {
+				var name string
+				switch l := lhs.(type) {
+				case *ast.SelectorExpr:
+					name = l.Sel.Name
+				case *ast.Ident:
+					name = l.Name
+				}
+				_ = i
+				mark(name, lhs.Pos(), false)
+			}
+		}
+		return true
+	})
+	var errs []string
+	for _, f := range required {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		us := uses[f]
+		if len(us) == 0 {
+			errs = append(errs, fmt.Sprintf("[response-completeness] response field %q is never assigned or shaped — map it from the returned row/request in the response struct literal", f))
+			continue
+		}
+		nonConst := false
+		for _, u := range us {
+			if !u.constV {
+				nonConst = true
+				break
+			}
+		}
+		if !nonConst {
+			errs = append(errs, fmt.Sprintf("[response-completeness] line %d: response field %q is set only to a constant/zero literal — map it from the returned row field (row.X.String) instead", us[0].line, f))
+		}
+	}
+	return errs
+}
+
+// SelectorVariantContract is one dynamic cursor variant: its guard predicate,
+// the method it runs, and the row fields it shapes. Supplied by flow
+// metadata when the pipeline has it.
+type SelectorVariantContract struct {
+	Name     string
+	Guard    string
+	Method   string
+	Fields   []string
+	MultiRow bool
+}
+
+// SelectorContract is the dynamic-cursor selector table a body must honor:
+// test the selector, select each variant under its guard, call its method
+// there (never hoisted/unconditionally), and iterate fetched rows when
+// required.
+type SelectorContract struct {
+	Selector    string
+	Variants    []SelectorVariantContract
+	RequireLoop bool
+}
+
+// dynamicSelectorErrs is the dynamic-selector gate: when selector variant
+// metadata is supplied, the body must select a variant under its guard, must
+// not hoist/call all variants unconditionally, and must iterate fetched rows
+// when the contract says so.
+func dynamicSelectorErrs(body string, sel SelectorContract) []string {
+	return selectorContractErrs(body, sel)
+}
+
+func selectorContractErrs(body string, sel SelectorContract) []string {
+	if len(sel.Variants) == 0 && sel.Selector == "" && !sel.RequireLoop {
+		return nil
+	}
+	fs, block, off, ok := parseAnyBodyBlockFset(body)
+	if !ok {
+		return nil
+	}
+	type control struct {
+		cond  string
+		start token.Pos
+		end   token.Pos
+	}
+	var controls []control
+	addCond := func(cond string, start, end token.Pos) {
+		if strings.TrimSpace(cond) == "" {
+			return
+		}
+		controls = append(controls, control{cond: cond, start: start, end: end})
+	}
+	ast.Inspect(block, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.IfStmt:
+			addCond(exprText(fs, x.Cond), x.Pos(), x.End())
+		case *ast.SwitchStmt:
+			tag := exprText(fs, x.Tag)
+			var cases []string
+			for _, st := range x.Body.List {
+				cc, ok := st.(*ast.CaseClause)
+				if !ok {
+					continue
+				}
+				var cparts []string
+				for _, ce := range cc.List {
+					if cs := exprText(fs, ce); cs != "" {
+						cparts = append(cparts, cs)
+					}
+				}
+				cs := strings.Join(cparts, ", ")
+				cases = append(cases, cs)
+				addCond(strings.TrimSpace(tag+" "+cs), cc.Pos(), cc.End())
+			}
+			addCond(strings.TrimSpace(tag+" "+strings.Join(cases, " ")), x.Pos(), x.End())
+		case *ast.ForStmt:
+			if x.Cond != nil {
+				addCond(exprText(fs, x.Cond), x.Body.Pos(), x.Body.End())
+			}
+		}
+		return true
+	})
+	type callSite struct {
+		name string
+		pos  token.Pos
+	}
+	var calls []callSite
+	ast.Inspect(block, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fn := call.Fun.(type) {
+		case *ast.SelectorExpr:
+			calls = append(calls, callSite{fn.Sel.Name, call.Pos()})
+		case *ast.Ident:
+			calls = append(calls, callSite{fn.Name, call.Pos()})
+		}
+		return true
+	})
+	hasLoop := false
+	ast.Inspect(block, func(n ast.Node) bool {
+		switch n.(type) {
+		case *ast.ForStmt, *ast.RangeStmt:
+			hasLoop = true
+		}
+		return true
+	})
+	var errs []string
+	selectorTested := false
+	if sel.Selector != "" {
+		for _, ctrl := range controls {
+			if tokenInText(ctrl.cond, sel.Selector) {
+				selectorTested = true
+				break
+			}
+		}
+	}
+	if sel.Selector != "" && len(sel.Variants) > 0 && !selectorTested {
+		errs = append(errs, fmt.Sprintf("[selector] selector %q is never tested in a condition — dispatch is hoisted/missing; branch on the selector before running variants", sel.Selector))
+	}
+	for _, v := range sel.Variants {
+		name := v.Name
+		if name == "" {
+			name = v.Method
+		}
+		if v.Guard != "" {
+			matched := false
+			for _, ctrl := range controls {
+				if guardTokensPresent(ctrl.cond, v.Guard) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				errs = append(errs, fmt.Sprintf("[selector] variant %q guard `%s` is not selected by any if/switch condition in the body", name, v.Guard))
+			}
+		}
+		if v.Method != "" {
+			var sites []token.Pos
+			for _, c := range calls {
+				if c.name == v.Method {
+					sites = append(sites, c.pos)
+				}
+			}
+			if len(sites) == 0 {
+				errs = append(errs, fmt.Sprintf("[selector] variant %q method %s is never called — run this variant under its selector guard", name, v.Method))
+			} else {
+				for _, pos := range sites {
+					controlled := false
+					for _, ctrl := range controls {
+						if pos < ctrl.start || pos >= ctrl.end {
+							continue
+						}
+						if v.Guard != "" && guardTokensPresent(ctrl.cond, v.Guard) {
+							controlled = true
+							break
+						}
+						if v.Guard == "" && sel.Selector != "" && tokenInText(ctrl.cond, sel.Selector) {
+							controlled = true
+							break
+						}
+						if v.Guard == "" && sel.Selector == "" {
+							controlled = true
+							break
+						}
+					}
+					if !controlled {
+						errs = append(errs, fmt.Sprintf("[selector] variant %q method %s is called unconditionally/hoisted — move it under its selector guard/condition", name, v.Method))
+						break
+					}
+				}
+			}
+		}
+		for _, f := range v.Fields {
+			if strings.TrimSpace(f) != "" && !strings.Contains(body, f) {
+				errs = append(errs, fmt.Sprintf("[selector] variant %q does not shape returned row field %q", name, f))
+			}
+		}
+	}
+	requireLoop := sel.RequireLoop
+	if !requireLoop {
+		for _, v := range sel.Variants {
+			if v.MultiRow {
+				requireLoop = true
+			}
+		}
+	}
+	if requireLoop && !hasLoop {
+		errs = append(errs, "[selector] dynamic cursor body does not iterate fetched rows — range over the slice returned by the selected variant")
+	}
+	_ = off
+	return errs
+}
+
+func tokenInText(text, tok string) bool {
+	if strings.TrimSpace(tok) == "" {
+		return false
+	}
+	if strings.Contains(text, tok) {
+		return true
+	}
+	for _, part := range strings.Split(tok, ".") {
+		if part != "" && strings.Contains(text, part) {
+			return true
+		}
+	}
+	return false
+}
+
+// guardTokensPresent matches a required guard/predicate against body text:
+// direct normalized containment wins; otherwise all string/number literals
+// and at least one significant identifier from the guard must appear.
+func guardTokensPresent(text, guard string) bool {
+	normText := strings.Join(strings.Fields(text), " ")
+	normGuard := strings.Join(strings.Fields(guard), " ")
+	if normGuard == "" {
+		return true
+	}
+	if strings.Contains(normText, normGuard) {
+		return true
+	}
+	// Literal tokens must all survive (the comparison value is the guard's
+	// substance); identifier tokens need at least one match.
+	lits := quotedOrNumRe.FindAllString(normGuard, -1)
+	for _, lit := range lits {
+		if !strings.Contains(text, lit) {
+			return false
+		}
+	}
+	idents := identRe.FindAllString(stripQuoted(normGuard), -1)
+	significant := 0
+	matched := false
+	for _, id := range idents {
+		if len(id) < 2 || goGuardKeywords[id] {
+			continue
+		}
+		significant++
+		if strings.Contains(text, id) {
+			matched = true
+		}
+	}
+	if significant == 0 {
+		return len(lits) > 0
+	}
+	return matched
+}
+
+var quotedOrNumRe = regexp.MustCompile(`"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\b\d+(?:\.\d+)?\b`)
+var goGuardKeywords = map[string]bool{
+	"if": true, "else": true, "for": true, "range": true, "switch": true, "case": true,
+	"default": true, "return": true, "true": true, "false": true, "nil": true, "and": true,
+	"or": true, "not": true, "request": true, "ctx": true, "err": true, "data": true,
+	"func": true, "var": true, "string": true, "int": true, "int64": true, "bool": true,
+}
+
+func stripQuoted(s string) string {
+	var sb strings.Builder
+	inStr, inChar, esc := false, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case esc:
+			esc = false
+		case inStr:
+			if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+		case inChar:
+			if c == '\\' {
+				esc = true
+			} else if c == '\'' {
+				inChar = false
+			}
+		case c == '"':
+			inStr = true
+		case c == '\'':
+			inChar = true
+		default:
+			sb.WriteByte(c)
+		}
+	}
+	return sb.String()
+}
+
+// contractParityErrs checks required legacy error codes, guards/FNOTPRES/
+// session contract, and response fields against the body (the view is used
+// for presence-guard extraction when guards are not explicitly supplied).
+// Each missing item yields an explicit, category-tagged note naming the
+// missing code/guard/field.
+func contractParityErrs(view, body string, errCodes, guards, responseFields []string, opts ...BodyGateOptions) []string {
+	var errs []string
+	for _, code := range errCodes {
+		code = strings.TrimSpace(code)
+		if code == "" {
+			continue
+		}
+		if !strings.Contains(body, code) {
+			errs = append(errs, fmt.Sprintf("[error-parity] legacy error code %s is missing from the body — return errors.New(\"%s...\") on that failure path (or retain the code in the error text)", code, code))
+		}
+	}
+	allGuards := append([]string{}, guards...)
+	if len(allGuards) == 0 && view != "" {
+		allGuards = extractViewPresenceGuards(view)
+	}
+	for _, g := range allGuards {
+		g = strings.TrimSpace(g)
+		if g == "" {
+			continue
+		}
+		if !contractGuardPresent(body, g) {
+			errs = append(errs, fmt.Sprintf("[guard-parity] required guard/FNOTPRES/session contract missing from body: %s — keep the guard/fallback live (presence check, error code, or session contract)", g))
+		}
+	}
+	errs = append(errs, responseCompletenessErrs(body, responseFields, opts...)...)
+	if len(opts) > 0 {
+		o := opts[0]
+		if o.DynamicSelector != nil {
+			errs = append(errs, dynamicSelectorErrs(body, *o.DynamicSelector)...)
+		}
+		if o.RequireWork {
+			errs = append(errs, noOpConstantErrs(body, true)...)
+			errs = append(errs, emptyBranchErrs(body)...)
+		}
+		if o.RejectUnexpected {
+			errs = append(errs, unexpectedCallErrs(body, o.AllowedStore, o.AllowedHelpers)...)
+		}
+	}
+	return errs
+}
+
+// contractGuardPresent checks a guard reference against the body, accepting
+// either direct normalized text or an if-condition mentioning the field.
+func contractGuardPresent(body, guard string) bool {
+	if guardTokensPresent(body, guard) {
+		return true
+	}
+	// Field-only guard reference (e.g. "request.SampleFlag"): accept an
+	// if/switch condition that mentions it.
+	if !strings.ContainsAny(guard, "=!<>\"'") {
+		for _, cond := range bodyConditionTexts(body) {
+			if tokenInText(cond, guard) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractViewPresenceGuards(view string) []string {
+	re := regexp.MustCompile(`request\.([A-Za-z_][A-Za-z0-9_]*)`)
+	var out []string
+	seen := map[string]bool{}
+	for _, ln := range strings.Split(view, "\n") {
+		t := strings.TrimSpace(ln)
+		if !strings.HasPrefix(t, "if ") {
+			continue
+		}
+		if !strings.Contains(t, `""`) && !strings.Contains(t, "FNOTPRES") {
+			continue
+		}
+		for _, m := range re.FindAllStringSubmatch(t, -1) {
+			g := "request." + m[1]
+			if !seen[g] {
+				seen[g] = true
+				out = append(out, g)
+			}
+		}
+	}
+	return out
+}
+
+func bodyConditionTexts(body string) []string {
+	fs, block, _, ok := parseAnyBodyBlockFset(body)
+	if !ok {
+		return nil
+	}
+	var out []string
+	ast.Inspect(block, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.IfStmt:
+			out = append(out, exprText(fs, x.Cond))
+		case *ast.SwitchStmt:
+			out = append(out, exprText(fs, x.Tag))
+		case *ast.ForStmt:
+			if x.Cond != nil {
+				out = append(out, exprText(fs, x.Cond))
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// exprText renders an AST expression back to source (whitespace-normalized
+// by go/printer), independent of which synthetic prelude the parse used.
+func exprText(fs *token.FileSet, n ast.Node) string {
+	if n == nil {
+		return ""
+	}
+	var buf bytes.Buffer
+	if err := printer.Fprint(&buf, fs, n); err != nil {
+		return ""
+	}
+	return buf.String()
+}
+
+// unexpectedCallErrs rejects invented store/helper calls: every call whose
+// selector base is the store receiver must name a declared store method, and
+// every receiver helper call must name a declared helper. nil allow-sets
+// disable that half of the check (callers without a contract stay silent).
+func unexpectedCallErrs(body string, allowedStore, allowedHelpers map[string]bool) []string {
+	fs, block, off, ok := parseAnyBodyBlockFset(body)
+	if !ok {
+		return nil
+	}
+	var errs []string
+	seen := map[string]bool{}
+	ast.Inspect(block, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		base, method := selectorBase(sel.X), sel.Sel.Name
+		isStore := base == "store" || strings.HasSuffix(base, ".store")
+		if isStore && allowedStore != nil && !allowedStore[method] {
+			key := "store." + method
+			if !seen[key] {
+				seen[key] = true
+				errs = append(errs, fmt.Sprintf("[undeclared-call] line %d: store method %s is not in the declared store contract — call only the DB contract methods", fs.Position(call.Pos()).Line-off, method))
+			}
+			return true
+		}
+		isRecvHelper := (base == common.GoCtrlRecv || base == common.GoStoreRecv) && !isStore
+		if isRecvHelper && allowedHelpers != nil && !allowedHelpers[method] {
+			key := "helper." + method
+			if !seen[key] {
+				seen[key] = true
+				errs = append(errs, fmt.Sprintf("[undeclared-call] line %d: helper method %s is not in the declared helper contract — call only generated helpers", fs.Position(call.Pos()).Line-off, method))
+			}
+		}
+		return true
+	})
+	return errs
+}
+
+// helperBodyGateErrs is the shared contract-complete gate for synthesized
+// helper/stub bodies: no placeholders, no panic, no swallowed errors, no
+// ignored params, no no-op/constant return, and no empty/unconditional
+// branches.
+func helperBodyGateErrs(body string, params []plan.FnParam, opts BodyGateOptions) []string {
+	var errs []string
+	errs = append(errs, placeholderMarkerErrs(body)...)
+	errs = append(errs, panicErrs(body)...)
+	errs = append(errs, swallowedErrorErrs(body, opts.StoreReceiver)...)
+	errs = append(errs, ignoredParamErrs(body, params)...)
+	errs = append(errs, noOpConstantErrs(body, true)...)
+	errs = append(errs, emptyBranchErrs(body)...)
+	if opts.RejectUnexpected {
+		errs = append(errs, unexpectedCallErrs(body, opts.AllowedStore, opts.AllowedHelpers)...)
+	}
+	return errs
+}
+
+// parseAnyBodyBlock parses either a complete function/method or bare
+// statements into its body block with a body-relative line offset.
+func parseAnyBodyBlock(body string) (*token.FileSet, *ast.BlockStmt, int, bool) {
+	fs, block, off, ok := parseAnyBodyBlockFset(body)
+	if !ok {
+		return nil, nil, 0, false
+	}
+	return fs, block, off, true
+}
+
+func parseAnyBodyBlockFset(body string) (*token.FileSet, *ast.BlockStmt, int, bool) {
+	if fs, fd, off, ok := parseFuncDecl(body); ok && fd.Body != nil {
+		return fs, fd.Body, off, true
+	}
+	fs, block, off, ok := parseBodyWrapped(body)
+	return fs, block, off, ok
+}
+
+// parseFuncDecl parses a complete function or method declaration (with
+// package prelude if absent) and returns its FuncDecl and the line offset
+// needed to map positions back to body-relative lines.
+func parseFuncDecl(body string) (*token.FileSet, *ast.FuncDecl, int, bool) {
+	src := body
+	off := 0
+	if !strings.Contains(src, "package ") {
+		src = "package controller\n\n" + src
+		off = 2
+	}
+	fs := token.NewFileSet()
+	f, err := parser.ParseFile(fs, "gate.go", src, 0)
+	if err != nil {
+		return nil, nil, 0, false
+	}
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok {
+			return fs, fd, off, true
+		}
+	}
+	return nil, nil, 0, false
+}
+
+func helperWrapOffset(body string) int {
+	if !strings.Contains(body, "package ") {
+		return 2
+	}
+	return 0
+}
+
+func wrappedForBody(body string) string {
+	if strings.Contains(body, "package ") {
+		return body
+	}
+	return "package controller\n\n" + body
+}
+
+func exprSource(wrapped string, fset *token.FileSet, n ast.Node) string {
+	if n == nil {
+		return ""
+	}
+	start := fset.Position(n.Pos()).Offset
+	end := fset.Position(n.End()).Offset
+	if start < 0 || end > len(wrapped) || start >= end {
+		return ""
+	}
+	return wrapped[start:end]
 }

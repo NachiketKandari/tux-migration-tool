@@ -199,7 +199,7 @@ func BuildFnLib(opts Options) (*Plan, error) {
 	// External fns the library calls: chk_* dropped, everything else
 	// stub-and-carry-on (single-file mode ingests no defining files, so
 	// nothing can resolve here — the calling helpers generate against the
-	// panicking stub, visibly).
+	// typed explicit-failure seam, visibly).
 	for _, fn := range f.ExternalFns {
 		if strings.HasPrefix(fn.Name, "chk_") {
 			p.Dropped = append(p.Dropped, fn.Name+" (session/error plumbing — middleware owns it, §4.8.4.1)")
@@ -209,13 +209,14 @@ func BuildFnLib(opts Options) (*Plan, error) {
 			p.Dropped = append(p.Dropped, fn.Name+" (transaction "+role+" plumbing — utils.ExecTransaction owns begin/commit/rollback)")
 			continue
 		}
-		b := Stub{Fn: fn.Name, Reason: "defining file not provided — converted as a panicking stub; implement before relying on the calling helpers"}
+		b := Stub{Fn: fn.Name, Reason: "defining file not provided — converted as a typed explicit-failure seam; implement before relying on the calling helpers"}
 		for _, h := range p.FnHelpers {
 			span := [2]int{h.StartLine, h.EndLine}
 			if callsiteInFn(fn.Callsites, span) {
 				b.Endpoints = append(b.Endpoints, h.GoName)
 			}
 		}
+		InferStub(&b, opts.Source, opts.Main, fn.Callsites)
 		p.Stubs = append(p.Stubs, b)
 	}
 	if len(p.Stubs) > 0 {

@@ -1,19 +1,25 @@
 package {{.Package}}
 
-{{range .Stubs}}
-{{if .Body}}
+{{range .Stubs}}{{if .Body}}
 // {{.Name}} is a tuxconv-synthesized helper: {{.Original}} is undefined in the
 // source corpus, so conversion asked the LLM to implement it from its call
 // sites (input/output signatures shown, one dedicated seam call). Review the
 // body against the legacy call sites before relying on it.
 {{.Body}}
 {{else}}
-// {{.Name}} is a tuxconv-generated stub: {{.Original}} is undefined in the
-// source corpus, so conversion stubbed it and carried on. Implement it
-// before relying on any endpoint that calls it — every call panics until
-// then (args arrive positionally as the legacy call site passed them).
-func {{.Name}}(args ...any) int {
-	panic("tuxconv: {{.Original}} is undefined in the source corpus (stubbed by tuxconv convert)")
+// {{.Name}} is a tuxconv-generated typed seam: {{.Original}} is undefined in
+// the source corpus, so conversion emitted a typed explicit-failure seam
+// instead of a panicking variadic stub.
+// Signature: {{.Signature}}
+// Role: {{.Kind}}
+// Reason: {{.Reason}}
+// TODO: implement {{.Original}} before relying on callers; until then this
+// seam fails explicitly.
+func {{.Name}}({{range $i, $p := .Params}}{{if $i}}, {{end}}{{$p.Name}} {{$p.Type}}{{end}}){{if .Return}} {{.Return}}{{end}} {
+{{- if .FailReturn}}
+	{{.FailReturn}}
+{{- else}}
+	// void helper — explicit no-op seam until implemented
+{{- end}}
 }
-{{end}}
-{{end}}
+{{end}}{{end}}

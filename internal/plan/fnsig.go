@@ -10,6 +10,7 @@ package plan
 import (
 	"strings"
 
+	"tux-migration-tool/internal/common"
 	scanner "tux-migration-tool/internal/tsscan"
 )
 
@@ -82,6 +83,12 @@ func helperSignatureDetailed(def scanner.FunctionDef, src string) ([]FnParam, []
 	if !ok {
 		return nil, nil, "", false
 	}
+	// A C struct returned by value has no Go value model in the legacy
+	// corpus; the typed seam represents it as a pointer to the generated
+	// models type. An explicit struct pointer keeps its single pointer.
+	if strings.HasPrefix(ret, "models.") {
+		ret = "*" + ret
+	}
 	var params []FnParam
 	var indexes []int
 	origIdx := 0
@@ -91,15 +98,31 @@ func helperSignatureDetailed(def scanner.FunctionDef, src string) ([]FnParam, []
 			continue
 		}
 		p = strings.TrimSpace(strings.TrimPrefix(p, "const "))
+		// Array declarations put the brackets after the parameter name
+		// (`char c_id[19]`, `double d_val[4]`). Peel them before finding the
+		// name — otherwise the trailing bound digits look like an ident.
+		arrayDims := 0
+		for {
+			t := strings.TrimSpace(p)
+			if !strings.HasSuffix(t, "]") {
+				break
+			}
+			lb := strings.LastIndex(t, "[")
+			if lb < 0 {
+				return nil, nil, "", false
+			}
+			p = strings.TrimSpace(t[:lb])
+			arrayDims++
+		}
 		name := fnLastIdent(p)
 		if name == "" || name == p {
 			return nil, nil, "", false // unnamed or malformed parameter
 		}
 		typ := strings.TrimSpace(p[:strings.LastIndex(p, name)])
-		if typ == "" || helperDropParams[name] {
-			if typ == "" {
-				return nil, nil, "", false
-			}
+		if typ == "" {
+			return nil, nil, "", false
+		}
+		if helperDropParams[name] {
 			origIdx++
 			continue
 		}
@@ -109,6 +132,9 @@ func helperSignatureDetailed(def scanner.FunctionDef, src string) ([]FnParam, []
 		}
 		if gt == "" {
 			return nil, nil, "", false // a void parameter is never a value
+		}
+		if arrayDims > 0 && gt != "string" {
+			gt = strings.Repeat("[]", arrayDims) + gt
 		}
 		params = append(params, FnParam{Name: name, Type: gt})
 		indexes = append(indexes, origIdx)
@@ -123,6 +149,8 @@ func helperSignatureDetailed(def scanner.FunctionDef, src string) ([]FnParam, []
 func helperGoType(ctype string) (string, bool) {
 	t := strings.TrimSpace(ctype)
 	t = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(t, "const ")), "const"))
+	t = strings.TrimSpace(strings.TrimPrefix(t, "volatile "))
+	t = strings.TrimSpace(strings.TrimSuffix(t, "const"))
 	if i := strings.Index(t, "["); i >= 0 {
 		t = strings.TrimSpace(t[:i])
 	}
@@ -131,23 +159,34 @@ func helperGoType(ctype string) (string, bool) {
 		ptr++
 		t = strings.TrimSpace(strings.TrimSuffix(t, "*"))
 	}
+	// Collapse C qualifier spacing so `struct   st_x` and `unsigned  long`
+	// read the same as their single-space spellings.
+	t = strings.Join(strings.Fields(t), " ")
 	var base string
+	if name, ok := cStructTypeName(t); ok {
+		base = "models." + common.CamelGo(name)
+		return strings.Repeat("*", ptr) + base, true
+	}
 	switch t {
 	case "void":
 		if ptr > 0 {
 			return "", false
 		}
 		return "", true
-	case "char", "varchar", "unsigned char":
+	case "char", "varchar", "unsigned char", "signed char":
 		base = "string"
-	case "int", "short":
+	case "int", "short", "signed int", "signed short", "unsigned int", "unsigned short", "unsigned":
 		base = "int"
-	case "long":
+	case "long", "long long", "signed long", "unsigned long", "unsigned long long":
 		base = "int64"
 	case "double":
 		base = "float64"
 	case "float":
 		base = "float32"
+	case "bool", "_Bool":
+		base = "bool"
+	case "time_t":
+		base = "int64"
 	default:
 		return "", false
 	}
@@ -155,6 +194,28 @@ func helperGoType(ctype string) (string, bool) {
 		return "string", true
 	}
 	return strings.Repeat("*", ptr) + base, true
+}
+
+// cStructTypeName extracts the tag from a C struct/union return or
+// parameter type (`struct st_metric_row` → `st_metric_row`). The tag is
+// lowercased to a single ident; anything with declarator punctuation is
+// rejected so an unreadable declaration still takes the orphan path.
+func cStructTypeName(t string) (string, bool) {
+	for _, kw := range []string{"struct ", "union "} {
+		if strings.HasPrefix(t, kw) {
+			name := strings.TrimSpace(strings.TrimPrefix(t, kw))
+			if name == "" || strings.ContainsAny(name, " *()[]{};,") {
+				return "", false
+			}
+			for i := 0; i < len(name); i++ {
+				if !isFnIdentByte(name[i]) {
+					return "", false
+				}
+			}
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // fnLastIdent returns the trailing Go-safe identifier of a declaration

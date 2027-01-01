@@ -74,17 +74,55 @@ type Skipped struct {
 }
 
 // Stub is an unresolved external fn (user directive 2026-09-10: stub and
-// carry on): the generator emits a panicking package-level placeholder and
-// the calling endpoints generate against it — visible in the plan, the
-// ledger, and the run summary, never silent. Implementing the stub is the
-// operator's follow-up; the panicking body keeps guessed semantics out of
-// the generated tree. (In LLM mode the convert seam first attempts a
-// one-shot synthesis per stub — pure helpers may land as real Go; anything
-// declined keeps this placeholder.)
+// carry on): the generator emits a typed package-level seam that fails
+// explicitly (return -1 for an int status, zero value otherwise) and the
+// calling endpoints generate against it — visible in the plan, the ledger,
+// and the run summary, never silent. Implementing the stub is the operator's
+// follow-up; the typed seam keeps guessed semantics out of the generated
+// tree. (In LLM mode the convert seam first attempts a one-shot synthesis per
+// stub — pure helpers may land as real Go; anything declined keeps this typed
+// explicit-failure seam.)
+//
+// The signature fields are deterministic: a readable prototype in the source
+// wins, else the call sites + host declarations infer a best-effort typed Go
+// signature (never a variadic `...any`). Typed is always true for stubs built
+// by Build/BuildFnLib.
 type Stub struct {
 	Fn        string   `json:"fn"`
 	Reason    string   `json:"reason"`
 	Endpoints []string `json:"endpoints"`
+	// GoName is the fixed package-level symbol callers use (fn_x → fnX).
+	GoName string `json:"go_name,omitempty"`
+	// Params and Return are the typed seam signature.
+	Params []FnParam `json:"params,omitempty"`
+	Return string    `json:"return,omitempty"`
+	// Signature is the canonical rendered declaration
+	// ("func fnX(a string, b *int64) int").
+	Signature string `json:"signature,omitempty"`
+	// Typed marks a fully-shaped typed seam (false only on hand-built legacy
+	// plans; the emitter falls back to the inferred zero-arg int seam).
+	Typed bool `json:"typed,omitempty"`
+	// Kind is the deterministic role: pure (pure logic), db (SQL-bearing) or
+	// external (Tuxedo/I/O/logging). Declined helpers stay typed seams.
+	Kind string `json:"kind,omitempty"`
+}
+
+// Stub role vocabulary (Stub.Kind).
+const (
+	StubKindPure     = "pure"
+	StubKindDB       = "db"
+	StubKindExternal = "external"
+)
+
+// OrphanHelper is an explicit record for a same-file helper whose declaration
+// could not be read into a typed signature. Its owned queries are still
+// registered as DBMethod units (no silent query loss); the record makes the
+// skipped helper seam visible in the plan JSON/summary.
+type OrphanHelper struct {
+	Name     string   `json:"name"`
+	GoName   string   `json:"go_name,omitempty"`
+	QueryIDs []string `json:"query_ids,omitempty"`
+	Reason   string   `json:"reason"`
 }
 
 // txHelperRole classifies an external helper fn as transaction plumbing:
@@ -154,6 +192,9 @@ type Plan struct {
 	FnLib bool `json:"fn_lib,omitempty"`
 	// FnHelpers carries one record per KindFnHelper unit, keyed by GoName.
 	FnHelpers []FnHelper `json:"fn_helpers,omitempty"`
+	// OrphanHelpers records same-file helpers whose declaration could not be
+	// read; their queries still became DBMethod units, never silent losses.
+	OrphanHelpers []OrphanHelper `json:"orphan_helpers,omitempty"`
 	// Warnings lists non-fatal coverage findings (advisory, never fatal —
 	// §4.2.8 lets the user omit conditions): dispatch arms the mapping
 	// leaves unmapped. Omission is a legitimate choice; silence about an
@@ -378,22 +419,17 @@ func Build(opts Options) (*Plan, error) {
 			if def.Name == opts.Main.Entry || strings.HasPrefix(def.Name, "chk_") || !called[def.Name] {
 				continue
 			}
-			params, paramIdx, ret, ok := helperSignatureDetailed(def, opts.Source)
-			if !ok {
-				p.Warnings = append(p.Warnings, fmt.Sprintf(
-					"%s is a same-file helper but its declaration could not be read — its calls keep the legacy drop handling", def.Name))
-				continue
-			}
-			end := def.BodyEndLine
-			if end <= def.BodyStartLine {
-				end = facts.NumLines
-			}
 			goName := common.Export(common.CamelGo(def.Name))
 			for goNames[goName] {
 				goName += "X"
 			}
 			goNames[goName] = true
-			h := localHelper{name: def.Name, goName: goName, start: def.BodyStartLine, end: end, params: params, paramIdx: paramIdx, ret: ret}
+			params, paramIdx, ret, ok := helperSignatureDetailed(def, opts.Source)
+			// Helper-owned queries are registered as DBMethod units whether or
+			// not the declaration reads cleanly: a query must never vanish from
+			// the plan/ledger just because its owning helper's signature was
+			// unreadable (portfolio-style struct-return helper).
+			var owned []string
 			for _, q := range opts.Main.Queries {
 				if q.OwningFunction != def.Name {
 					continue
@@ -404,15 +440,60 @@ func Build(opts Options) (*Plan, error) {
 						canon = cq
 					}
 				}
-				h.qids = append(h.qids, canon.ID)
+				owned = append(owned, canon.ID)
 				if !seen[canon.ID] {
 					seen[canon.ID] = true
 					canonical[canon.ID] = canon
 					dbQueries = append(dbQueries, canon)
 				}
 			}
+			if !ok {
+				reason := fmt.Sprintf("%s is a same-file helper but its declaration could not be read — its %d query(s) stay planned as DBMethod units; helper seam skipped (orphan record)", def.Name, len(owned))
+				p.Warnings = append(p.Warnings, reason+" — its calls keep the legacy drop handling")
+				p.OrphanHelpers = append(p.OrphanHelpers, OrphanHelper{
+					Name: def.Name, GoName: goName, QueryIDs: owned, Reason: reason,
+				})
+				continue
+			}
+			end := def.BodyEndLine
+			if end <= def.BodyStartLine {
+				end = facts.NumLines
+			}
+			h := localHelper{name: def.Name, goName: goName, start: def.BodyStartLine, end: end, params: params, paramIdx: paramIdx, ret: ret, qids: owned}
 			sameFile = append(sameFile, h)
 		}
+	}
+
+	// Any remaining query owned by a same-file fn_* helper whose declaration
+	// the scanner could not discover (e.g. a pointer-return definition shape)
+	// is still accounted for: it becomes a DBMethod unit and an explicit
+	// orphan-helper record, never a silent unmapped skip.
+	for _, q := range opts.Main.Queries {
+		if q.DuplicateOf != "" {
+			continue
+		}
+		canon := q
+		if q.DuplicateOf != "" {
+			if cq := queryByID[q.DuplicateOf]; cq != nil {
+				canon = cq
+			}
+		}
+		if seen[canon.ID] {
+			continue
+		}
+		owner := q.OwningFunction
+		if owner == "" || owner == opts.Main.Entry || !strings.HasPrefix(owner, "fn_") {
+			continue
+		}
+		seen[canon.ID] = true
+		canonical[canon.ID] = canon
+		dbQueries = append(dbQueries, canon)
+		goName := common.Export(common.CamelGo(owner))
+		reason := fmt.Sprintf("%s is a same-file helper whose declaration could not be discovered/read — its %d query(s) stay planned as DBMethod units; helper seam skipped (orphan record)", owner, 1)
+		p.Warnings = append(p.Warnings, reason)
+		p.OrphanHelpers = append(p.OrphanHelpers, OrphanHelper{
+			Name: owner, GoName: goName, QueryIDs: []string{canon.ID}, Reason: reason,
+		})
 	}
 
 	// Queries belonging to no mapped endpoint are deliberate skips.
@@ -525,12 +606,9 @@ func Build(opts Options) (*Plan, error) {
 		case fn.Resolved:
 			p.Dropped = append(p.Dropped, fn.Name+" (no SQL in its body — pure logic, inlined by the controller)")
 		default:
-			b := Stub{Fn: fn.Name, Reason: "defining file not provided — converted as a panicking stub; implement before relying on the calling endpoints"}
-			for _, e := range m.Endpoints {
-				if c, err := cond(e); err == nil && callsiteIn(fn.Callsites, c) {
-					b.Endpoints = append(b.Endpoints, e.Name)
-				}
-			}
+			b := Stub{Fn: fn.Name, Reason: "defining file not provided — converted as a typed explicit-failure seam; implement before relying on the calling endpoints"}
+			b.Endpoints = stubEndpoints(fn, m.Endpoints, cond)
+			InferStub(&b, opts.Source, opts.Main, fn.Callsites)
 			p.Stubs = append(p.Stubs, b)
 		}
 	}

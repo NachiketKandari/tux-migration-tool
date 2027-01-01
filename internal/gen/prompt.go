@@ -197,6 +197,33 @@ func (s *Service) StoreCallsFor(ids []string, p *plan.Plan) (map[string]budget.D
 // sql.NullString). No struct tags or per-field types: the body never emits
 // them, so they are pure token cost.
 func (s *Service) ControllerPromptContext(endpoint string, p *plan.Plan, storeMethods []string) (string, error) {
+	return s.ControllerPromptContextWithOptions(endpoint, p, storeMethods, PromptFactOptions{})
+}
+
+// ControllerPromptContextWithOptions is the additive structured-facts entry
+// point (P1 contract-complete prompts): it renders the same base context as
+// ControllerPromptContext plus a structured contract-facts block covering
+// response field provenance/completeness, validation/FNOTPRES defaults,
+// derived locals/guards, dynamic cursor selector tables, tx facts, and
+// typed stub signatures. The optional opts let the pipeline pass metadata it
+// owns (dynamic selector rows, extra guards, stubs) without changing any
+// existing caller.
+func (s *Service) ControllerPromptContextWithOptions(endpoint string, p *plan.Plan, storeMethods []string, opts PromptFactOptions) (string, error) {
+	base, err := s.controllerPromptBase(endpoint, p, storeMethods)
+	if err != nil {
+		return "", err
+	}
+	facts, ferr := s.ControllerContractFacts(endpoint, p, storeMethods, opts)
+	if ferr != nil {
+		return "", ferr
+	}
+	if block := facts.PromptBlock(); block != "" {
+		base = strings.TrimRight(base, "\n") + "\n" + block
+	}
+	return base, nil
+}
+
+func (s *Service) controllerPromptBase(endpoint string, p *plan.Plan, storeMethods []string) (string, error) {
 	c := s.ConditionOf(endpoint)
 	if c == nil {
 		return "", fmt.Errorf("gen: no condition for endpoint %s", endpoint)
@@ -529,4 +556,302 @@ func (s *Service) RenderControllerMethod(endpoint, body string) (string, error) 
 		ResponseType: "models." + s.responseType(endpoint),
 		Body:         strings.TrimRight(body, "\n"),
 	})
+}
+
+// ---- Structured contract facts (P1 contract-complete prompts) ----
+
+// DynamicSelectorVariantFact is one dynamic-cursor selector arm: the guard
+// predicate that selects it, the store/helper method it runs, and the row
+// fields it must shape. Supplied by the flow/pipeline layer when available.
+type DynamicSelectorVariantFact struct {
+	Name   string   `json:"name,omitempty"`
+	Guard  string   `json:"guard,omitempty"`
+	Method string   `json:"method,omitempty"`
+	Fields []string `json:"fields,omitempty"`
+}
+
+// DynamicSelectorFact is one dynamic cursor selector table: the selector
+// expression/identifier plus its gated variants.
+type DynamicSelectorFact struct {
+	Selector    string                       `json:"selector,omitempty"`
+	Variants    []DynamicSelectorVariantFact `json:"variants,omitempty"`
+	RequireLoop bool                         `json:"require_row_loop,omitempty"`
+}
+
+// PromptFactOptions carries optional structured metadata the pipeline can
+// pass to ControllerPromptContextWithOptions. Zero value keeps the
+// deterministic facts derivable from the IR/plan alone.
+type PromptFactOptions struct {
+	DynamicSelectors   []DynamicSelectorFact `json:"dynamic_selectors,omitempty"`
+	TxFacts            []string              `json:"tx_facts,omitempty"`
+	ExtraValidation    []string              `json:"extra_validation,omitempty"`
+	ExtraDerivedGuards []string              `json:"extra_derived_guards,omitempty"`
+	Stubs              []plan.Stub           `json:"stubs,omitempty"`
+}
+
+// ResponseFieldFact is one response field's provenance/completeness verdict.
+type ResponseFieldFact struct {
+	Field    string `json:"field"`
+	FMLField string `json:"fml_field,omitempty"`
+	Source   string `json:"source,omitempty"`
+	Complete bool   `json:"complete"`
+	Note     string `json:"note,omitempty"`
+}
+
+// ControllerContractFacts is the structured contract block a controller
+// prompt consumes: additive to the existing textual contract.
+type ControllerContractFacts struct {
+	Endpoint         string                `json:"endpoint"`
+	RequestFields    []string              `json:"request_fields,omitempty"`
+	ResponseFields   []ResponseFieldFact   `json:"response_fields,omitempty"`
+	Validation       []string              `json:"validation,omitempty"`
+	DerivedGuards    []string              `json:"derived_guards,omitempty"`
+	DerivedLocals    []string              `json:"derived_locals,omitempty"`
+	DynamicSelectors []DynamicSelectorFact `json:"dynamic_selectors,omitempty"`
+	TxFacts          []string              `json:"tx_facts,omitempty"`
+	StubSignatures   []string              `json:"stub_signatures,omitempty"`
+}
+
+// PromptBlock renders the structured contract facts in a stable, compact
+// prompt section. Empty facts render "".
+func (f *ControllerContractFacts) PromptBlock() string {
+	if f == nil {
+		return ""
+	}
+	var sb strings.Builder
+	writeList := func(title string, items []string) {
+		if len(items) == 0 {
+			return
+		}
+		sb.WriteString(title + ":\n")
+		for _, it := range items {
+			sb.WriteString("  - " + it + "\n")
+		}
+	}
+	// Response field provenance/completeness is its own structured list.
+	if len(f.ResponseFields) > 0 {
+		sb.WriteString("Contract facts — response field provenance/completeness:\n")
+		for _, rf := range f.ResponseFields {
+			status := "INCOMPLETE"
+			if rf.Complete {
+				status = "complete"
+			}
+			line := "  - " + rf.Field + " [" + status + "]"
+			if rf.Source != "" {
+				line += " ← " + rf.Source
+			}
+			if rf.FMLField != "" {
+				line += " (FML " + rf.FMLField + ")"
+			}
+			if rf.Note != "" {
+				line += " — " + rf.Note
+			}
+			sb.WriteString(line + "\n")
+		}
+	}
+	writeList("Contract facts — validation/required-field guards/FNOTPRES defaults", f.Validation)
+	writeList("Contract facts — derived locals", f.DerivedLocals)
+	writeList("Contract facts — derived guards", f.DerivedGuards)
+	if len(f.DynamicSelectors) > 0 {
+		sb.WriteString("Contract facts — dynamic cursor selectors:\n")
+		for _, ds := range f.DynamicSelectors {
+			line := "  - selector " + ds.Selector
+			if ds.RequireLoop {
+				line += " (iterate fetched rows per variant)"
+			}
+			sb.WriteString(line + "\n")
+			for _, v := range ds.Variants {
+				vl := "      variant " + v.Name
+				if v.Guard != "" {
+					vl += " under guard `" + v.Guard + "`"
+				}
+				if v.Method != "" {
+					vl += " → " + v.Method + "(...)"
+				}
+				if len(v.Fields) > 0 {
+					vl += " shaping " + strings.Join(v.Fields, ", ")
+				}
+				sb.WriteString(vl + "\n")
+			}
+		}
+	}
+	writeList("Contract facts — transaction", f.TxFacts)
+	writeList("Contract facts — typed stub seams (exact signatures)", f.StubSignatures)
+	if sb.Len() == 0 {
+		return ""
+	}
+	return sb.String() + "\n"
+}
+
+// ControllerContractFacts derives the structured contract facts for one
+// endpoint from the IR + plan. Optional pipeline-owned metadata (dynamic
+// selector tables, tx notes, stub signatures) arrives through opts.
+func (s *Service) ControllerContractFacts(endpoint string, p *plan.Plan, storeMethods []string, opts PromptFactOptions) (*ControllerContractFacts, error) {
+	c := s.ConditionOf(endpoint)
+	if c == nil {
+		return nil, fmt.Errorf("gen: no condition for endpoint %s", endpoint)
+	}
+	var ep plan.Endpoint
+	for _, e := range s.Mapping.Endpoints {
+		if e.Name == endpoint {
+			ep = e
+			break
+		}
+	}
+	facts := &ControllerContractFacts{Endpoint: endpoint}
+	for _, rf := range s.requestFields(ep, c) {
+		facts.RequestFields = append(facts.RequestFields, rf.Name)
+	}
+	// Row-field provenance: mirror responseShaping's FML add → row column
+	// derivation so the completeness list and the shaping map cannot drift.
+	var units []plan.Unit
+	for _, u := range p.Units {
+		if u.Kind != plan.KindDBMethod || len(u.QueryIDs) == 0 || !slices.Contains(storeMethods, u.Name) {
+			continue
+		}
+		units = append(units, u)
+	}
+	fmlAddByField := map[string][2]string{}
+	for _, op := range c.FmlOps {
+		if op.Kind != ir.FmlAdd || op.Dropped || op.Error {
+			continue
+		}
+		name := fieldFromFML(op.Field)
+		if _, seen := fmlAddByField[name]; !seen {
+			fmlAddByField[name] = [2]string{op.Target, op.Field}
+		}
+	}
+	for _, rf := range contractFields(c.FmlOps, ir.FmlAdd) {
+		fact := ResponseFieldFact{Field: rf.Name, FMLField: rf.JSONTag}
+		if hit, ok := fmlAddByField[rf.Name]; ok {
+			fact.FMLField = hit[1]
+		}
+		// Single-row reads contribute a direct source; multi-row reads map
+		// via RowShape position, alias-proof, like responseShaping.
+		for _, u := range units {
+			q := s.Query(u.QueryIDs[0])
+			if q == nil || q.Type.IsDML() || isCountQuery(q) {
+				continue
+			}
+			row := s.RowName(u.QueryIDs[0], u.Name)
+			fields, err := s.rowFields(u.QueryIDs[0], q)
+			if err != nil {
+				continue
+			}
+			if q.Type == ir.QuerySelectSingle {
+				for _, f := range fields {
+					if strings.Contains(strings.ToLower(f.Name), strings.ToLower(rf.Name)) || strings.Contains(strings.ToLower(rf.Name), strings.ToLower(f.Name)) {
+						fact.Source = common.GoStoreCallPrefix() + u.Name + " → " + row + "." + f.Name + ".String"
+						fact.Complete = true
+						break
+					}
+				}
+				if fact.Complete {
+					break
+				}
+				continue
+			}
+			if q.Type != ir.QuerySelectMulti {
+				continue
+			}
+			target := fmlAddByField[rf.Name][0]
+			rowField := ""
+			byHost := map[string]string{}
+			for i, hv := range q.RowShape {
+				if i < len(fields) {
+					byHost[normHost(hv)] = fields[i].Name
+				}
+			}
+			if target != "" {
+				rowField = byHost[normHost(target)]
+			}
+			if rowField == "" {
+				for _, f := range fields {
+					fl, rl := strings.ToLower(f.Name), strings.ToLower(rf.Name)
+					if strings.Contains(fl, rl) || strings.Contains(rl, fl) {
+						rowField = f.Name
+						break
+					}
+				}
+			}
+			if rowField != "" {
+				fact.Source = common.GoStoreCallPrefix() + u.Name + " → " + row + "." + rowField + ".String"
+				fact.Complete = true
+				break
+			}
+		}
+		if !fact.Complete && fact.FMLField == "" {
+			fact.Note = "no FML add and no producing row found — verify this field is intentionally constant"
+		} else if !fact.Complete {
+			fact.Note = "no row column matched the FML add target — map the closest row field"
+		}
+		facts.ResponseFields = append(facts.ResponseFields, fact)
+	}
+	// Validation / required-field guards / FNOTPRES defaults.
+	for _, op := range c.FmlOps {
+		if op.Kind != ir.FmlGet || op.Dropped || op.Error {
+			continue
+		}
+		name := common.FieldFromFML(op.Field)
+		if name == "" {
+			continue
+		}
+		if op.Optional {
+			facts.Validation = append(facts.Validation, "FNOTPRES default: request."+name+" is optional (FML "+op.Field+") — preserve the absent-value fallback guard when request."+name+` == ""`)
+		} else {
+			facts.Validation = append(facts.Validation, "required field/guard: request."+name+" (FML "+op.Field+") — validate/guard before use")
+		}
+		if op.Target != "" {
+			facts.DerivedLocals = append(facts.DerivedLocals, op.Target+" ← request."+name)
+		}
+	}
+	// Derived guards from the condition predicate and its flag variables.
+	if expr := strings.TrimSpace(c.Expr); expr != "" {
+		facts.DerivedGuards = append(facts.DerivedGuards, "condition: "+expr)
+	}
+	for _, fv := range c.FlagVars {
+		facts.DerivedGuards = append(facts.DerivedGuards, "flag: "+fv)
+	}
+	facts.Validation = append(facts.Validation, opts.ExtraValidation...)
+	facts.DerivedGuards = append(facts.DerivedGuards, opts.ExtraDerivedGuards...)
+	// Tx facts from the endpoint's db units.
+	for _, u := range units {
+		q := s.Query(u.QueryIDs[0])
+		if q == nil {
+			continue
+		}
+		if u.Tx && q.Type.IsDML() && q.Type != ir.QueryMerge {
+			facts.TxFacts = append(facts.TxFacts, u.Name+" requires tx *sqlx.Tx inside utils.ExecTransaction")
+		} else if q.Type.IsDML() {
+			facts.TxFacts = append(facts.TxFacts, u.Name+" is autocommit (no tx handle)")
+		}
+	}
+	facts.TxFacts = append(facts.TxFacts, opts.TxFacts...)
+	facts.DynamicSelectors = append(facts.DynamicSelectors, opts.DynamicSelectors...)
+	// Typed stub seam signatures.
+	seenStub := map[string]bool{}
+	for _, st := range opts.Stubs {
+		goName := st.GoName
+		if goName == "" {
+			goName = common.CamelLowerGo(st.Fn)
+		}
+		ret := st.Return
+		if !st.Typed && ret == "" {
+			ret = "int"
+		}
+		sig := st.Signature
+		if sig == "" {
+			sig = plan.FormatStubSignature(goName, st.Params, ret)
+		}
+		kind := st.Kind
+		if kind == "" {
+			kind = plan.StubKindPure
+		}
+		line := sig + " [" + kind + "] — typed explicit-failure seam (return -1 for int status), never variadic"
+		if !seenStub[line] {
+			seenStub[line] = true
+			facts.StubSignatures = append(facts.StubSignatures, line)
+		}
+	}
+	return facts, nil
 }

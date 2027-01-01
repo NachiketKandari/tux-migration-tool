@@ -216,27 +216,91 @@ func (s *Service) ControllerInterface(p *plan.Plan) (string, error) {
 	return s.render(templates.ControllerInterfaceFile, data)
 }
 
-// FnStubFile renders controller/fnstubs.go — the panicking package-level
-// stubs for unresolved external fns (stub-and-carry-on, 2026-09-10). The
-// controller bodies call these symbols; variadic any keeps the signature
-// honest (nothing is invented about the fn's real parameters).
+// FnStubFile renders controller/fnstubs.go — the typed explicit-failure
+// seams for unresolved external fns (stub-and-carry-on, 2026-09-10, typed
+// seams P1). The controller bodies call these typed symbols; the signature is
+// deterministic (prototype or call-site inference), never variadic any.
 func (s *Service) FnStubFile(p *plan.Plan) (string, error) {
 	return s.FnStubFileWithSynth(p, nil)
 }
 
 // FnStubFileWithSynth renders controller/fnstubs.go with LLM-synthesized
 // bodies where the stub synthesis seam accepted one (keyed by legacy fn
-// name); every other stub keeps the panicking placeholder.
+// name); every other stub keeps its typed explicit-failure seam.
 func (s *Service) FnStubFileWithSynth(p *plan.Plan, synth map[string]string) (string, error) {
-	data := templates.FnStubFileData{Package: "controller"}
+	data := templates.TypedFnStubFileData{Package: "controller"}
 	for _, st := range p.Stubs {
-		data.Stubs = append(data.Stubs, templates.FnStub{
-			Name:     common.CamelLowerGo(st.Fn),
-			Original: st.Fn,
-			Body:     synth[st.Fn],
+		goName := st.GoName
+		if goName == "" {
+			goName = common.CamelLowerGo(st.Fn)
+		}
+		params := st.Params
+		ret := st.Return
+		if !st.Typed && ret == "" {
+			ret = "int" // legacy hand-built stub keeps the corpus int status
+		}
+		sig := st.Signature
+		if sig == "" {
+			sig = plan.FormatStubSignature(goName, params, ret)
+		}
+		reason := st.Reason
+		if reason == "" {
+			reason = "undefined in the source corpus"
+		}
+		kind := st.Kind
+		if kind == "" {
+			kind = plan.StubKindPure
+		}
+		ps := make([]templates.ParamSpec, 0, len(params))
+		for _, pp := range params {
+			ps = append(ps, templates.ParamSpec{Name: pp.Name, Type: pp.Type})
+		}
+		data.Stubs = append(data.Stubs, templates.TypedFnStub{
+			Name:       goName,
+			Original:   st.Fn,
+			Reason:     reason,
+			Signature:  sig,
+			Params:     ps,
+			Return:     ret,
+			FailReturn: stubFailureReturn(ret),
+			Kind:       kind,
+			Body:       synth[st.Fn],
 		})
 	}
 	return s.render(templates.FnStubFile, data)
+}
+
+// stubFailureReturn renders the explicit failure return of a typed seam:
+// -1 for the legacy int status, nil for pointers/slices, zero values for
+// scalars, and nothing for a void function.
+func stubFailureReturn(ret string) string {
+	switch {
+	case ret == "":
+		return ""
+	case ret == "int":
+		return "return -1"
+	case ret == "string":
+		return `return ""`
+	case ret == "bool":
+		return "return false"
+	case strings.HasPrefix(ret, "*"), strings.HasPrefix(ret, "[]"),
+		strings.HasPrefix(ret, "map["), strings.HasPrefix(ret, "chan "),
+		ret == "error", ret == "any", ret == "interface{}":
+		return "return nil"
+	case isGenNumericType(ret):
+		return "return -1"
+	default:
+		return "return *new(" + ret + ")"
+	}
+}
+
+func isGenNumericType(t string) bool {
+	switch t {
+	case "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64",
+		"float32", "float64", "byte", "rune":
+		return true
+	}
+	return false
 }
 
 // HandlerInterface renders handler/interface.go: handler struct + interface

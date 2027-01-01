@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"tux-migration-tool/internal/common"
+	"tux-migration-tool/internal/gen"
 	"tux-migration-tool/internal/plan"
 )
 
@@ -46,7 +47,7 @@ var (
 // (endpoint header, fragment banner, locals, source text, flow draft).
 // includeShared gates the scenario shared-block extents (the chunk path
 // carries them only on the first fragment).
-func writePromptFacts(sb *strings.Builder, w factsWording, scen *scenPrompt, includeShared bool, source, receiver, dbContract, contract string, helpers, constants, errCodes []string, stubs []plan.Stub) {
+func writePromptFacts(sb *strings.Builder, w factsWording, scen *scenPrompt, includeShared bool, source, receiver, dbContract, contract string, helpers, constants, errCodes []string, stubs []plan.Stub, extraFacts ...*gen.ControllerContractFacts) {
 	if scen != nil && w.scenarioDecl != "" {
 		fmt.Fprintf(sb, "Scenario slice: %s — contradicted branches already folded away, implement exactly what remains. %s (int counters, EXEC SQL INCLUDE headers) are context only.\n", scen.Key, w.scenarioDecl)
 		if scen.Filter != "" {
@@ -107,9 +108,17 @@ func writePromptFacts(sb *strings.Builder, w factsWording, scen *scenPrompt, inc
 		sb.WriteString("\n")
 	}
 	if len(stubs) > 0 {
-		sb.WriteString("Stubbed helpers (generated package-level stubs, variadic args, int return): call the RIGHT stub per legacy fn, passing only declared identifiers (declare zero-value locals for C-only names; out-pointers become &local):\n")
+		sb.WriteString("Stubbed helpers (typed package-level seams — exact signatures, explicit failure return, never variadic and never panic): call the RIGHT seam per legacy fn, passing arguments matching its typed parameter list exactly (declare zero-value locals for C-only names; out-pointers become &local). Do not emit TODO/placeholder markers — implement real logic or fail with the listed error codes:\n")
 		writeStubEntries(sb, stubs)
 		sb.WriteString("\n")
+	}
+	for _, f := range extraFacts {
+		if f == nil {
+			continue
+		}
+		if block := f.PromptBlock(); block != "" && !strings.Contains(sb.String(), block) {
+			sb.WriteString(block)
+		}
 	}
 	sb.WriteString("Signature + structs (exact names; types noted once):\n" + contract + "\n\n")
 }
@@ -120,9 +129,55 @@ func writeDBContract(sb *strings.Builder, dbContract string) {
 }
 
 // writeStubEntries renders the stubbed-helper entries: the section prose
-// differs per builder, the entry shape never does.
+// differs per builder, the entry shape never does. Each entry is the typed
+// seam signature (never variadic ...any): a readable prototype or
+// deterministic call-site inference supplies the parameters, and the seam
+// fails explicitly until implemented.
 func writeStubEntries(sb *strings.Builder, stubs []plan.Stub) {
 	for _, st := range stubs {
-		fmt.Fprintf(sb, "  - %s(...) → %s(args ...any) int\n", st.Fn, common.CamelLowerGo(st.Fn))
+		goName := st.GoName
+		if goName == "" {
+			goName = common.CamelLowerGo(st.Fn)
+		}
+		sig := st.Signature
+		if sig == "" {
+			ret := st.Return
+			if !st.Typed && ret == "" {
+				ret = "int"
+			}
+			sig = plan.FormatStubSignature(goName, st.Params, ret)
+		}
+		kind := st.Kind
+		if kind == "" {
+			kind = plan.StubKindPure
+		}
+		fmt.Fprintf(sb, "  - %s → %s [%s] — typed seam, explicit failure return (never variadic, never panic)\n", st.Fn, sig, kind)
 	}
+}
+
+// writeDeterministicBaseline appends the deterministic skeleton baseline
+// section for one upgrade unit (when a skeleton method is available). It is
+// the convert-side hook for the default-baseline policy: callers that have a
+// landed deterministic method (e.g. chunk/upgrade paths without access to
+// deterministic.go's detSkeletonFor) can invoke it directly. Returns true when
+// a section was written.
+func writeDeterministicBaseline(sb *strings.Builder, skeletonMethod string) bool {
+	section := detSkeletonSection(skeletonMethod)
+	if strings.TrimSpace(section) == "" {
+		return false
+	}
+	sb.WriteString(section)
+	return true
+}
+
+// appendDeterministicBaseline returns prompt plus the deterministic skeleton
+// baseline section when one exists (budget checks stay the caller's concern,
+// matching detSkeletonFor's budget-gated contract).
+func appendDeterministicBaseline(prompt, skeletonMethod string) string {
+	var sb strings.Builder
+	sb.WriteString(prompt)
+	if !writeDeterministicBaseline(&sb, skeletonMethod) {
+		return prompt
+	}
+	return sb.String()
 }

@@ -125,7 +125,7 @@ INPUTS: request.<Field> exactly as defined.
 STORE: every c.store.* call shown appears exactly once, exact params/order, results captured; c.<Name>(...) calls are generated helpers — call as shown. No other c.* calls. Never SQL.
 FIELDS: verbatim struct/row names; sql.NullString via row.X.String.
 LITERALS (Go only): "Y" never 'Y'; 0 never '\0'; == never =.
-ERRORS: after every err-returning call: if err != nil { return nil, err }. A variable error message uses errors.New(msg) — never fmt.Errorf(variable). Return (return data, err / return nil, err) ONLY where this fragment's view shows one; otherwise fall through.
+ERRORS: after every err-returning call: if err != nil { return nil, err }. A variable error message uses errors.New(msg) — never fmt.Errorf(variable). Return (return data, err / return nil, err) ONLY where this fragment's view shows one; otherwise fall through. Never swallow errors ('_ = err', '_, _ ='); never panic. NO PLACEHOLDERS: never emit tuxconv:TODO/TODO/FIXME/placeholder markers — implement real logic or return the explicit error/S-code.
 JOINTS: a closing brace closes an earlier fragment's block; an if header open at the end is closed later. Listed earlier-fragment locals are reused, never redeclared; := only on first use in THIS fragment.
 LEGACY MAP (intent, never spelling): FML pack (Fadd32) → append shaped rows to data; tpreturn(TPSUCCESS) → return data, err (only where shown); error legs → return nil + S-code; CLOSE/SETNULL/SETLEN/MEMSET/buffer-math/DEBUG userlog → drop; session prologue (Fget32/chk_sssn/tpalloc) → drop. Never emit tpreturn/tpalloc/Fadd32/Fget32/errlog/userlog/EXEC SQL/FBFR32/unsafe.
 FLOW: same loops/branches/order; dead-looking branches still implemented; every shown store call appears under its condition.`
@@ -141,7 +141,7 @@ KEEP: every shown c.store.* call exactly once, same condition and order, exact p
 UNIFY: one declaration per local (reuse earlier, := on first use only); brace joints join without adding/dropping braces; data/err never shadowed with :=.
 SIGNATURE: c, request, data and err; return nil, err on error paths, data, err on success — where shown, else fall through.
 LEGACY MAP (intent, never spelling): FML pack → append shaped rows to data; tpreturn(TPSUCCESS) → return data, err; error legs → return nil + S-code; CLOSE/SETNULL/buffer bookkeeping/userlog → drop. Never emit tpreturn/tpalloc/Fadd32/Fget32/errlog/userlog/EXEC SQL/FBFR32/unsafe.
-FIELDS verbatim; sql.NullString via row.X.String. LITERALS Go-only: "Y", 0 for \0, ==. No logging. Check every error before use. A variable error message uses errors.New(msg), never fmt.Errorf(variable).`
+FIELDS verbatim; sql.NullString via row.X.String. LITERALS Go-only: "Y", 0 for \0, ==. No logging. Check every error before use. A variable error message uses errors.New(msg), never fmt.Errorf(variable). Never swallow errors or panic; never emit TODO/FIXME/placeholder markers.`
 
 // sliceScanner tracks brace/string/comment state across the flattened view's
 // lines so statement boundaries land only at true depth-0 statement ends —
@@ -520,9 +520,24 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 	helpersAll := legacyHelpers(opts.Plan, cx.view.Source)
 	constantsAll := legacyConstants(opts.Main, cx.cond, opts.Main.Entry)
 	errCodesAll := legacyErrorCodes(cx.cond)
-	contract, err := cx.svc.ControllerPromptContext(cx.unit.Name, opts.Plan, methods)
+	contract, err := cx.svc.ControllerPromptContextWithOptions(cx.unit.Name, opts.Plan, methods, gen.PromptFactOptions{Stubs: opts.Plan.Stubs})
 	if err != nil {
 		return "", "", err
+	}
+	var responseFieldNames []string
+	if facts, ferr := cx.svc.ControllerContractFacts(cx.unit.Name, opts.Plan, methods, gen.PromptFactOptions{Stubs: opts.Plan.Stubs}); ferr == nil && facts != nil {
+		for _, rf := range facts.ResponseFields {
+			responseFieldNames = append(responseFieldNames, rf.Field)
+		}
+	}
+	chunkBodyErrs := func(body string) []string {
+		var errs []string
+		errs = append(errs, placeholderMarkerErrs(body)...)
+		errs = append(errs, panicErrs(body)...)
+		errs = append(errs, swallowedErrorErrs(body, receiver)...)
+		errs = append(errs, emptyBranchErrs(body)...)
+		errs = append(errs, contractParityErrs(cx.view.Source, body, errCodesAll, nil, responseFieldNames, BodyGateOptions{StoreReceiver: receiver, RequireWork: true})...)
+		return errs
 	}
 
 	// The per-chunk scaffold is what a chunk's prompt actually carries: the
@@ -615,7 +630,11 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 				verr := validateFragment(body)
 				verr = append(verr, uncapturedStoreErrs(body, receiver)...)
 				verr = append(verr, requiredCallErrs(chunkText, body, receiver)...)
-				return append(verr, controllerTuxedoErrs(body)...)
+				verr = append(verr, controllerTuxedoErrs(body)...)
+				verr = append(verr, placeholderMarkerErrs(body)...)
+				verr = append(verr, panicErrs(body)...)
+				verr = append(verr, swallowedErrorErrs(body, receiver)...)
+				return append(verr, emptyBranchErrs(body)...)
 			},
 			Rejected: func(payload string) { fragRej = payload },
 		})
@@ -645,6 +664,7 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 	reqErrs := requiredCallErrs(cx.view.Source, combined, receiver)
 	txErrs := txGateErrs(combined, cx.calls)
 	condErrs := emptyIfErrs(combined)
+	condErrs = append(condErrs, chunkBodyErrs(combined)...)
 	if len(cx.census) > 0 {
 		condErrs = append(condErrs, conditionPresenceErrs(cx.census, combined)...)
 	}
@@ -662,6 +682,7 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 			rerrs = append(rerrs, controllerTuxedoErrs(fixed)...)
 			rerrs = append(rerrs, txGateErrs(fixed, cx.calls)...)
 			rerrs = append(rerrs, emptyIfErrs(fixed)...)
+			rerrs = append(rerrs, chunkBodyErrs(fixed)...)
 			if len(cx.census) > 0 {
 				rerrs = append(rerrs, conditionPresenceErrs(cx.census, fixed)...)
 			}
@@ -772,6 +793,10 @@ func composeFragments(cx chunkCtx, contract, fullSigs string, bodies []string) (
 			verr = append(verr, controllerTuxedoErrs(body)...)
 			verr = append(verr, txGateErrs(body, cx.calls)...)
 			verr = append(verr, emptyIfErrs(body)...)
+			verr = append(verr, placeholderMarkerErrs(body)...)
+			verr = append(verr, panicErrs(body)...)
+			verr = append(verr, swallowedErrorErrs(body, receiver)...)
+			verr = append(verr, emptyBranchErrs(body)...)
 			if len(cx.census) > 0 {
 				verr = append(verr, conditionPresenceErrs(cx.census, body)...)
 			}
@@ -832,6 +857,10 @@ func repairCombinedBody(cx chunkCtx, contract, fullSigs, body string, errs []str
 			verr = append(verr, controllerTuxedoErrs(b)...)
 			verr = append(verr, txGateErrs(b, cx.calls)...)
 			verr = append(verr, emptyIfErrs(b)...)
+			verr = append(verr, placeholderMarkerErrs(b)...)
+			verr = append(verr, panicErrs(b)...)
+			verr = append(verr, swallowedErrorErrs(b, receiver)...)
+			verr = append(verr, emptyBranchErrs(b)...)
 			if len(cx.census) > 0 {
 				verr = append(verr, conditionPresenceErrs(cx.census, b)...)
 			}

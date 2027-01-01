@@ -1,8 +1,13 @@
 package convert
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/printer"
+	"go/token"
 	"regexp"
 	"strings"
 
@@ -10,19 +15,21 @@ import (
 	"tux-migration-tool/internal/goast"
 	"tux-migration-tool/internal/ir"
 	"tux-migration-tool/internal/llm"
+	"tux-migration-tool/internal/plan"
 	"tux-migration-tool/internal/telemetry"
 	"tux-migration-tool/internal/validate"
 )
 
-// Stub synthesis (2026-09-16): unresolved external fns (plan.Stubs) render
-// into controller/fnstubs.go as panicking placeholders by default
-// (stub-and-carry-on). Before that render, each stub gets one best-effort
-// LLM attempt in its own seam call: the call shows the inferred input/output
-// signature plus every call-site line, and the model either implements the
-// helper as real idiomatic Go or explicitly declines with
-// CANNOT_SYNTHESIZE. A decline — or any gate failure — keeps the panicking
-// stub, never a guessed body. Deterministic-only runs (SkipLLM / nil client)
-// skip synthesis silently so -no-llm output is unchanged.
+// Stub synthesis (2026-09-16, typed seams P1): unresolved external fns
+// (plan.Stubs) render into controller/fnstubs.go as typed explicit-failure
+// seams by default (stub-and-carry-on). Before that render, each stub gets
+// one best-effort LLM attempt in its own seam call: the call shows the fixed
+// typed input/output signature plus every call-site line, and the model
+// either implements the helper as real idiomatic Go or explicitly declines
+// with CANNOT_SYNTHESIZE. A decline — or any gate failure — keeps the typed
+// explicit-failure seam, never a guessed body and never a variadic panic.
+// Deterministic-only runs (SkipLLM / nil client) skip synthesis silently so
+// -no-llm output is unchanged.
 
 // declineMarker is the model's explicit "not implementable" verdict. The
 // gate accepts it without retry; anything else must pass the purity gate.
@@ -30,13 +37,15 @@ const declineMarker = "CANNOT_SYNTHESIZE"
 
 // stubSynthSystem is the one-shot seam's fixed policy: pure-Go helpers only,
 // the transpiler's int-status convention, no new surface.
-const stubSynthSystem = `You implement one unresolved legacy Pro*C/Tuxedo helper as ONE idiomatic Go function.
+const stubSynthSystem = `You implement one unresolved legacy Pro*C/Tuxedo helper as ONE idiomatic Go function with a FIXED typed seam signature.
 Rules:
-- Emit ONLY one complete Go func declaration with the fixed name given — no package clause, no imports, no extra helpers or types.
-- Keep the inferred parameter order and count; fix a parameter TYPE only when the call sites clearly demand it. An argument the legacy passes by address (&x, an out-param) stays a pointer parameter.
-- Keep the legacy int status return: -1 on the failure paths, the legacy success value otherwise. Never add a Go error return.
+- Emit ONLY one complete Go func declaration with the fixed name and typed signature given — no package clause, no imports, no extra helpers or types, no variadic ...any.
+- Use the exact parameter names, types, count, order and return type shown in the prompt. The derived signature is the seam contract callers are generated against; changing it is a gate failure.
+- Keep the legacy int status return when the signature returns int: -1 on the failure paths, the legacy success value otherwise. For void signatures emit no return value. Never add a Go error return.
 - Pure logic only: strconv, strings, time, unicode and plain control flow. Never SQL, never Tuxedo/atmi/FML/userlog/errlog calls, never logging statements, never panic.
-- Translate the C idiom, don't transliterate it: C strings become Go strings, manual length loops become strconv/strings, every declared parameter is used (blank-assign what the logic genuinely ignores).
+- Every declared parameter must be used in the body (only name a parameter _ when the legacy genuinely ignores it). Never swallow errors with _ = err or _, _ =; check or propagate returned errors.
+- Never emit TODO/FIXME/placeholder markers, a bare constant-return body, an empty body, or an empty if/else branch.
+- Translate the C idiom, don't transliterate it: C strings become Go strings, manual length loops become strconv/strings.
 - The function must be gofmt-clean and parse as written.
 - When the helper needs SQL, Tuxedo/FML, file/network I/O, or its semantics are undecidable from the call sites shown, do NOT guess — reply with exactly: CANNOT_SYNTHESIZE: <one-line reason>`
 
@@ -57,13 +66,17 @@ type stubEvidence struct {
 	signature  string
 	returnNote string
 	hostTypes  []string // "name ctype" declarations backing the inference
+	params     []plan.FnParam
+	returnType string
+	kind       string
+	typed      bool
 }
 
 // synthesizeStubs attempts one LLM synthesis per plan stub and returns the
 // accepted bodies keyed by legacy fn name, plus a short per-fn mark for the
 // run summary ("synthesized" or "stubbed: <reason>"). Best-effort by
 // contract: any decline, gate failure, or transport error keeps the
-// panicking stub and never fails the run. One shot per stub (MaxRetries 0)
+// typed explicit-failure seam and never fails the run. One shot per stub (MaxRetries 0)
 // — controllers own the retry budget; stubs must not multiply LLM calls.
 func synthesizeStubs(ctx context.Context, opts Options, res *Result) (map[string]string, map[string]string) {
 	bodies := map[string]string{}
@@ -74,7 +87,7 @@ func synthesizeStubs(ctx context.Context, opts Options, res *Result) (map[string
 	hostIdx := hostTypeIndex(opts.Main)
 	srcLines := strings.Split(opts.Source, "\n")
 	for _, st := range opts.Plan.Stubs {
-		ev := collectStubEvidence(opts.Main, srcLines, hostIdx, st.Fn)
+		ev := collectStubEvidence(opts.Main, srcLines, hostIdx, st)
 		if len(ev.calls) == 0 {
 			marks[st.Fn] = "stubbed: no call sites in source"
 			continue
@@ -94,7 +107,7 @@ func synthesizeStubs(ctx context.Context, opts Options, res *Result) (map[string
 			},
 			Extract: cleanBody,
 			Gate: func(body string) []string {
-				return stubSynthGate(body, ev.goName)
+				return stubSynthGateTyped(body, ev)
 			},
 		})
 		res.LLMCalls += calls
@@ -110,7 +123,7 @@ func synthesizeStubs(ctx context.Context, opts Options, res *Result) (map[string
 			telemetry.Log(ctx).Info("stub synthesized", "fn", st.Fn, "callsites", len(ev.calls))
 		default:
 			marks[st.Fn] = "stubbed: synthesis rejected"
-			telemetry.Log(ctx).Warn("stub synthesis failed — keeping panic stub",
+			telemetry.Log(ctx).Warn("stub synthesis failed — keeping typed explicit-failure seam",
 				"fn", st.Fn, "error", strings.Join(notes, "; "))
 		}
 	}
@@ -120,8 +133,22 @@ func synthesizeStubs(ctx context.Context, opts Options, res *Result) (map[string
 // collectStubEvidence reads one stub's call sites straight from the entry
 // source (the IR keeps call-site lines, not argument text) and infers a Go
 // signature from the argument shapes plus the file's host declarations.
-func collectStubEvidence(main *ir.File, srcLines []string, hostIdx map[string]ir.HostVar, fn string) stubEvidence {
-	ev := stubEvidence{fn: fn, goName: common.CamelLowerGo(fn)}
+func collectStubEvidence(main *ir.File, srcLines []string, hostIdx map[string]ir.HostVar, st plan.Stub) stubEvidence {
+	fn := st.Fn
+	ev := stubEvidence{fn: fn, goName: st.GoName}
+	if ev.goName == "" {
+		ev.goName = common.CamelLowerGo(fn)
+	}
+	if st.Typed {
+		ev.params = append([]plan.FnParam{}, st.Params...)
+		ev.returnType = st.Return
+		ev.kind = st.Kind
+		ev.typed = true
+		ev.signature = st.Signature
+		if ev.signature == "" {
+			ev.signature = plan.FormatStubSignature(ev.goName, ev.params, ev.returnType)
+		}
+	}
 	var sites []int
 	for _, ext := range main.ExternalFns {
 		if ext.Name == fn {
@@ -144,29 +171,41 @@ func collectStubEvidence(main *ir.File, srcLines []string, hostIdx map[string]ir
 	if len(ev.calls) == 0 {
 		return ev
 	}
-	// Signature inference uses the call with the most arguments (overloads
-	// do not exist in the corpus; arity disagreements surface in the
-	// prompt as multiple call-site lines for the model to reconcile).
-	best := ev.calls[0]
-	for _, c := range ev.calls[1:] {
-		if len(c.args) > len(best.args) {
-			best = c
+	if !ev.typed {
+		// Signature inference uses the call with the most arguments (overloads
+		// do not exist in the corpus; arity disagreements surface in the
+		// prompt as multiple call-site lines for the model to reconcile).
+		best := ev.calls[0]
+		for _, c := range ev.calls[1:] {
+			if len(c.args) > len(best.args) {
+				best = c
+			}
+		}
+		usedNames := map[string]bool{}
+		for i, raw := range best.args {
+			name, typ := inferStubParam(raw, i, hostIdx)
+			if usedNames[name] {
+				name = fmt.Sprintf("p%d", i)
+			}
+			usedNames[name] = true
+			ev.params = append(ev.params, plan.FnParam{Name: name, Type: typ})
+			if h, ok := lookupHost(hostIdx, baseIdentOf(raw)); ok {
+				ev.hostTypes = append(ev.hostTypes, h.Name+" "+strings.TrimSpace(h.CType))
+			}
+		}
+		ev.returnType = "int"
+		ev.kind = plan.StubKindPure
+		ev.typed = true
+		ev.signature = plan.FormatStubSignature(ev.goName, ev.params, ev.returnType)
+	} else {
+		for _, c := range ev.calls {
+			for _, raw := range c.args {
+				if h, ok := lookupHost(hostIdx, baseIdentOf(raw)); ok {
+					ev.hostTypes = append(ev.hostTypes, h.Name+" "+strings.TrimSpace(h.CType))
+				}
+			}
 		}
 	}
-	params := make([]string, 0, len(best.args))
-	usedNames := map[string]bool{}
-	for i, raw := range best.args {
-		name, typ := inferStubParam(raw, i, hostIdx)
-		if usedNames[name] {
-			name = fmt.Sprintf("p%d", i)
-		}
-		usedNames[name] = true
-		params = append(params, name+" "+typ)
-		if h, ok := lookupHost(hostIdx, baseIdentOf(raw)); ok {
-			ev.hostTypes = append(ev.hostTypes, h.Name+" "+strings.TrimSpace(h.CType))
-		}
-	}
-	ev.signature = "func " + ev.goName + "(" + strings.Join(params, ", ") + ") int"
 	ev.returnNote = returnUsageNote(ev.calls)
 	return ev
 }
@@ -181,7 +220,7 @@ func buildStubPrompt(ev stubEvidence) string {
 	for _, c := range ev.calls {
 		fmt.Fprintf(&sb, "  L%d: %s\n", c.line, c.text)
 	}
-	sb.WriteString("\nInferred signature (from call sites + host declarations — fix a TYPE only when the call sites clearly demand it; never reorder, add, or drop parameters):\n  " + ev.signature + "\n\n")
+	sb.WriteString("\nFixed typed signature (use verbatim — exact name, parameter names/types/order, return type; never variadic ...any; never add/reorder/drop parameters):\n  " + ev.signature + "\n\n")
 	if len(ev.hostTypes) > 0 {
 		sb.WriteString("Host declarations:\n")
 		for _, h := range ev.hostTypes {
@@ -189,35 +228,107 @@ func buildStubPrompt(ev stubEvidence) string {
 		}
 		sb.WriteString("\n")
 	}
-	sb.WriteString("Return convention: " + ev.returnNote + "\n\n")
+	sb.WriteString("Return convention: " + ev.returnNote + "\n")
+	if ev.returnType != "" && ev.returnType != "int" {
+		sb.WriteString("Return type: " + ev.returnType + " (explicit failure/zero value on failure paths).\n")
+	}
+	sb.WriteString("No TODO/FIXME/placeholder markers, no panic, no constant-return or empty body, no ignored parameters, no swallowed errors (`_ = err` / `_, _ =`).\n\n")
 	sb.WriteString("Reply with exactly `" + declineMarker + ": <reason>` when the helper needs SQL, Tuxedo/FML, I/O, or is otherwise undecidable. Otherwise emit ONLY the complete Go func declaration.")
 	return sb.String()
 }
 
-// stubSynthGate validates one synthesis attempt: the decline marker passes
-// through, anything else must be a parse-clean, panic-free, SQL-free func
-// with the fixed name and an int return.
+// stubSynthGate is the legacy two-argument gate entry point: it validates a
+// synthesis attempt against the fixed name and int status return while
+// applying the full P1 body gates (no TODO, panic, no-op/constant return,
+// ignored params, swallowed errors, empty branches).
 func stubSynthGate(body, goName string) []string {
+	return stubSynthGateFull(body, stubEvidence{fn: goName, goName: goName, returnType: "int", typed: true}, false)
+}
+
+// stubSynthGateTyped validates one synthesis attempt against the stub's
+// fixed typed signature: the decline marker passes through, anything else
+// must parse as one func with the exact typed signature, be SQL/Tuxedo-free,
+// and pass the contract-complete body gates.
+func stubSynthGateTyped(body string, ev stubEvidence) []string {
+	return stubSynthGateFull(body, ev, true)
+}
+
+func stubSynthGateFull(body string, ev stubEvidence, strictSig bool) []string {
 	if isDeclined(body) {
 		return nil
 	}
+	goName := ev.goName
 	var errs []string
 	if !strings.Contains(body, "func "+goName+"(") {
-		errs = append(errs, "the function must be declared with the fixed name: func "+goName+"(...) — emit one complete Go func, nothing else")
+		errs = append(errs, "[signature] the function must be declared with the fixed name: func "+goName+"(...) — emit one complete Go func, nothing else")
 	}
 	if _, ferr := goast.Emit("convert: stub synthesis", "package controller\n\n"+body); ferr != nil {
 		errs = append(errs, validate.TrimGoErrors(ferr.Error())...)
 	}
-	if strings.Contains(body, "panic(") {
-		errs = append(errs, "synthesized helpers must implement the logic — never panic")
+	if strictSig {
+		want := ev.signature
+		if want == "" {
+			want = plan.FormatStubSignature(goName, ev.params, ev.returnType)
+		}
+		if got, ok := parsedStubFuncSignature(body); ok {
+			if got != normalizeSignature(want) {
+				errs = append(errs, "[signature] synthesized body must match the fixed typed signature "+want+" (got "+got+") — do not add/reorder/drop parameters or change the return type")
+			}
+		} else if strings.Contains(body, "func "+goName+"(") {
+			errs = append(errs, "[signature] synthesized body must be one Go func declaration matching the fixed typed signature "+want)
+		}
+	} else if ev.returnType == "int" && !stubIntReturn.MatchString(body) {
+		errs = append(errs, "[signature] the function must keep the legacy int status return (func "+goName+"(...) int)")
 	}
 	if loc := sqlTuxedoRef.FindString(body); loc != "" {
 		errs = append(errs, "synthesized helpers must be pure Go — no SQL/Tuxedo/FML reference ("+loc+")")
 	}
-	if !stubIntReturn.MatchString(body) {
-		errs = append(errs, "the function must keep the legacy int status return (func "+goName+"(...) int)")
+	errs = append(errs, placeholderMarkerErrs(body)...)
+	errs = append(errs, panicErrs(body)...)
+	errs = append(errs, swallowedErrorErrs(body, "")...)
+	errs = append(errs, ignoredParamErrs(body, ev.params)...)
+	errs = append(errs, noOpConstantErrs(body, true)...)
+	errs = append(errs, emptyBranchErrs(body)...)
+	return dedupeErrs(errs)
+}
+
+func dedupeErrs(errs []string) []string {
+	seen := map[string]bool{}
+	out := errs[:0]
+	for _, e := range errs {
+		if e == "" || seen[e] {
+			continue
+		}
+		seen[e] = true
+		out = append(out, e)
 	}
-	return errs
+	return out
+}
+
+// parsedStubFuncSignature renders the first top-level func declaration's
+// signature (whitespace-normalized, body excluded) — "" when absent.
+func parsedStubFuncSignature(body string) (string, bool) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "stub.go", "package controller\n\n"+body, 0)
+	if err != nil {
+		return "", false
+	}
+	for _, d := range file.Decls {
+		fd, ok := d.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		var buf bytes.Buffer
+		if perr := printer.Fprint(&buf, fset, fd); perr != nil {
+			return "", false
+		}
+		got := buf.String()
+		if i := strings.IndexByte(got, '{'); i >= 0 {
+			got = got[:i]
+		}
+		return normalizeSignature(got), true
+	}
+	return "", false
 }
 
 var (

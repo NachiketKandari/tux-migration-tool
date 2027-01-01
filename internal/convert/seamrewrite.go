@@ -314,7 +314,7 @@ var strcpyServiceRe = regexp.MustCompile(`^\s*(?:/\*.*?\*/\s*)*strcpy\s*\(\s*c_S
 
 // stripSessionArgs drops middleware-owned identifiers (session service
 // name, error buffers, user/session ids) from calls to unresolved legacy
-// fns in a view — the Go stub is variadic and the accepted shape omits
+// fns in a view — the Go typed seam omits them and the accepted shape omits
 // them. Also drops the strcpy(c_ServiceName, rqst->name) prologue line.
 // fnNames carries the legacy fn spellings (plan.Stub.Fn); other callees
 // keep every arg, including out-params like &c_d2u_active_flg. Returns the
