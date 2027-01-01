@@ -67,8 +67,13 @@ func (s *Service) queryInTxSpan(queryKey string, q *ir.Query) bool {
 	return false
 }
 
-// scenarioMarksTx checks the scenario's per-query Tx vote and its TX spans
-// against the query's site lines.
+// scenarioMarksTx checks the scenario's per-query Tx vote against the
+// query's identity. Span coverage is intentionally not read from
+// sc.TxSpans: flow's linear begin→commit pairing stops at the first commit
+// even when a branch has an early commit and another path commits much
+// later. The caller unions this vote with the corrected source span model
+// (sourceTxCovers), which understands early commits as conservative live
+// spans rather than one linear pair.
 func (s *Service) scenarioMarksTx(sc *flow.Scenario, queryKey string, q *ir.Query, sites []int) bool {
 	if sc == nil {
 		return false
@@ -79,13 +84,6 @@ func (s *Service) scenarioMarksTx(sc *flow.Scenario, queryKey string, q *ir.Quer
 		}
 		if queryIDMatches(sq.ID, queryKey, q) {
 			return true
-		}
-	}
-	for _, sp := range sc.TxSpans {
-		for _, line := range sites {
-			if sp.BeginLine < line && line < sp.CommitLine {
-				return true
-			}
 		}
 	}
 	return false
@@ -185,14 +183,24 @@ func (s *Service) endpointOwnsQuery(e plan.Endpoint, queryKey string, q *ir.Quer
 	return false
 }
 
-// sourceTxSpans scans source lines [from,to] for paired tx begin/commit call
-// sites. A begin without a closing commit opens no span (same posture as
-// flow.txSpansOf).
+// sourceTxSpans scans source lines for paired tx begin/commit call sites.
+//
+// Pairing is intentionally conservative about early commits: a transaction
+// that has an early commit inside one branch (whose path exits) and another
+// commit on the continuing path remains live until the last commit before
+// the next begin. The old linear stack pairing closed the span at the first
+// commit and emitted every post-early-commit DML/read as autocommit even
+// though it was still inside the transaction on the surviving path. Aborts
+// never close a span; a begin without any commit opens no span.
+//
+// [from,to] limits the returned spans to those overlapping the endpoint's
+// source range, but pairing itself scans the whole function so a begin in a
+// shared preamble before `from` still covers queries inside the range.
 func (s *Service) sourceTxSpans(from, to int) [][2]int {
 	if strings.TrimSpace(s.source) == "" {
 		return nil
 	}
-	lines := s.sourceLines()
+	lines := stripCCommentLines(s.sourceLines())
 	if from < 1 {
 		from = 1
 	}
@@ -202,24 +210,85 @@ func (s *Service) sourceTxSpans(from, to int) [][2]int {
 	if from > to {
 		return nil
 	}
-	var open []int
-	var spans [][2]int
-	for n := from; n <= to && n <= len(lines); n++ {
+	var begins, commits []int
+	for n := 1; n <= len(lines); n++ {
 		line := lines[n-1]
-		if i := strings.Index(line, "//"); i >= 0 {
-			line = line[:i]
-		}
 		if txBeginCallRe.MatchString(line) {
-			open = append(open, n)
-			continue
+			begins = append(begins, n)
 		}
-		if txCommitCallRe.MatchString(line) && len(open) > 0 {
-			b := open[len(open)-1]
-			open = open[:len(open)-1]
-			spans = append(spans, [2]int{b, n})
+		if txCommitCallRe.MatchString(line) {
+			commits = append(commits, n)
 		}
 	}
+	var spans [][2]int
+	for i, b := range begins {
+		nextBegin := len(lines) + 1
+		if i+1 < len(begins) {
+			nextBegin = begins[i+1]
+		}
+		lastCommit := 0
+		for _, c := range commits {
+			if c > b && c < nextBegin {
+				lastCommit = c
+			}
+		}
+		if lastCommit == 0 {
+			continue
+		}
+		if lastCommit < from || b > to {
+			continue
+		}
+		spans = append(spans, [2]int{b, lastCommit})
+	}
 	return spans
+}
+
+// stripCCommentLines removes // and /* */ comments from all source lines,
+// carrying block-comment state across lines. Literals are respected so a
+// `//` or `/*` inside a string/char literal does not start a comment.
+func stripCCommentLines(lines []string) []string {
+	out := make([]string, len(lines))
+	inBlock := false
+	for i, raw := range lines {
+		var b strings.Builder
+		inQuote := byte(0)
+		for j := 0; j < len(raw); j++ {
+			c := raw[j]
+			if inBlock {
+				if c == '*' && j+1 < len(raw) && raw[j+1] == '/' {
+					inBlock = false
+					j++
+				}
+				continue
+			}
+			if inQuote != 0 {
+				b.WriteByte(c)
+				if c == '\\' && j+1 < len(raw) {
+					j++
+					b.WriteByte(raw[j])
+					continue
+				}
+				if c == inQuote {
+					inQuote = 0
+				}
+				continue
+			}
+			switch {
+			case c == '\'' || c == '"':
+				inQuote = c
+				b.WriteByte(c)
+			case c == '/' && j+1 < len(raw) && raw[j+1] == '/':
+				j = len(raw)
+			case c == '/' && j+1 < len(raw) && raw[j+1] == '*':
+				inBlock = true
+				j++
+			default:
+				b.WriteByte(c)
+			}
+		}
+		out[i] = b.String()
+	}
+	return out
 }
 
 func (s *Service) sourceTxCovers(from, to int, sites []int) bool {

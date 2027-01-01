@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"strings"
 
+	"tux-migration-tool/internal/flow"
 	"tux-migration-tool/internal/ir"
 	"tux-migration-tool/internal/pred"
 	"tux-migration-tool/internal/templates"
@@ -28,6 +29,7 @@ type detShapeCtx struct {
 	// reqFields indexes the endpoint's request contract by FML field name so
 	// repeated response fields can iterate the matching request slice.
 	reqFields  map[string]templates.FieldSpec
+	tree       *flow.Tree
 	derivedRes *detDerivedCtx
 }
 
@@ -204,6 +206,7 @@ func (c *detShapeCtx) derivedResolver() *detDerivedCtx {
 		d := newDetDerivedCtx(nil, c.reqMap, nil, c.producers)
 		d.lines = strings.Split(c.source, "\n")
 		d.locals = c.locals
+		d.tree = c.tree
 		d.s = &Service{source: c.source, Main: c.main}
 		c.derivedRes = d
 	}
@@ -213,6 +216,53 @@ func (c *detShapeCtx) derivedResolver() *detDerivedCtx {
 func (c *detShapeCtx) assignmentFor(host string, beforeLine int) (detAssign, bool) {
 	c.ensureAssignments()
 	list := c.assigns[host]
+	if d := c.derivedResolver(); d != nil && d.tree != nil {
+		d.ensureAssignments()
+		if d.ctrl == nil {
+			d.ctrl = buildDetControlIndex(d.tree, len(d.lines)+2)
+		}
+		useAnc := d.ctrl.ancestryOf(beforeLine)
+		var best detAssign
+		found := false
+		for _, a := range d.assigns[host] {
+			if beforeLine > 0 && a.line > beforeLine {
+				continue
+			}
+			if d.ctrl.inLoop(a.line) || !d.ctrl.dominates(a.line, useAnc) {
+				continue
+			}
+			if d.hostOverwrittenByQuery(host, a.line, beforeLine) {
+				continue
+			}
+			if !found || a.line > best.line {
+				best, found = a, true
+			}
+		}
+		if found {
+			overridden := false
+			for _, a := range d.assigns[host] {
+				if a.line <= best.line || (beforeLine > 0 && a.line > beforeLine) {
+					continue
+				}
+				if d.hostOverwrittenByQuery(host, a.line, beforeLine) {
+					continue
+				}
+				if d.ctrl.inLoop(a.line) || (d.ctrl.mayReach(a.line, useAnc) && !d.ctrl.dominates(a.line, useAnc)) {
+					overridden = true
+					break
+				}
+			}
+			if !overridden {
+				return best, true
+			}
+		}
+		if len(d.assigns[host]) > 0 {
+			// Branch/loop-dependent: do not fall back to the lexical last
+			// assignment; resolveValue's derived-resolver path can still
+			// build a complete if/else chain or leave it unresolved.
+			return detAssign{}, false
+		}
+	}
 	var best detAssign
 	found := false
 	for _, a := range list {

@@ -10,7 +10,7 @@ func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context, tx 
 	count, _ := result.RowsAffected()
 	if count == 0 {
 		logger.Log({{.CtxName}}).Error(sql.ErrNoRows.Error())
-		return {{.ZeroReturn}}
+		return {{.ZeroRowsReturn}}
 	}
 	return {{.SuccessReturn}}{{else}}_, err := tx.ExecContext({{.CtxName}}, query{{if .CallArgs}}, {{.CallArgs}}{{end}})
 	if err != nil {

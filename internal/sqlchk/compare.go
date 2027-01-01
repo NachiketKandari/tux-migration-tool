@@ -270,6 +270,16 @@ func Compare(source, generated string) []Deviation {
 	var devs []Deviation
 	sb, gb := clausesOf(normalizeSQL(source)), clausesOf(normalizeSQL(generated))
 
+	if binds := arrayHostBinds(source); len(binds) > 0 {
+		devs = append(devs, Deviation{Kind: DevBinds, Detail: fmt.Sprintf(
+			"array host bind %s is not modeled: generated store methods bind one scalar parameter, not the source array occurrence",
+			strings.Join(binds, ", "))})
+	} else if binds := arrayHostBinds(generated); len(binds) > 0 {
+		devs = append(devs, Deviation{Kind: DevBinds, Detail: fmt.Sprintf(
+			"generated SQL keeps array host bind %s that no scalar bind parameter can satisfy",
+			strings.Join(binds, ", "))})
+	}
+
 	if d := diffBinds(sb, gb); d != "" {
 		devs = append(devs, Deviation{Kind: DevBinds, Detail: d})
 	}
@@ -436,4 +446,68 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// arrayHostBinds lists the `:name[...]` host-variable array references in sql
+// (first-appearance order), ignoring string literals and comments. These are
+// real Pro*C array binds: the generated store method only has a scalar bind
+// parameter, so keeping this fact visible as a binds deviation is honest even
+// when the surrounding SQL text matches after normalization.
+func arrayHostBinds(sql string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for i := 0; i < len(sql); i++ {
+		c := sql[i]
+		switch {
+		case c == '\'':
+			j := i + 1
+			for j < len(sql) {
+				if sql[j] == '\'' {
+					if j+1 < len(sql) && sql[j+1] == '\'' {
+						j += 2
+						continue
+					}
+					break
+				}
+				j++
+			}
+			i = j
+		case c == '-' && i+1 < len(sql) && sql[i+1] == '-':
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			end := strings.Index(sql[i+2:], "*/")
+			if end < 0 {
+				i = len(sql)
+			} else {
+				i += end + 3
+			}
+		case c == ':':
+			j := i + 1
+			for j < len(sql) && (sql[j] == ' ' || sql[j] == '\t') {
+				j++
+			}
+			start := j
+			for j < len(sql) && isWordChar(sql[j]) {
+				j++
+			}
+			if j == start {
+				continue
+			}
+			name := sql[start:j]
+			k := j
+			for k < len(sql) && (sql[k] == ' ' || sql[k] == '\t') {
+				k++
+			}
+			if k < len(sql) && sql[k] == '[' {
+				if !seen[name] {
+					seen[name] = true
+					out = append(out, ":"+name+"[...]")
+				}
+			}
+			i = j - 1
+		}
+	}
+	return out
 }

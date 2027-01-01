@@ -36,9 +36,9 @@ func (s *Service) helperStructModels(p *plan.Plan, have map[string]bool) []templ
 			continue
 		}
 		var fieldsSrc string
-		for tag, body := range defs {
-			if common.CamelGo(tag) == name {
-				fieldsSrc = body
+		for _, def := range defs {
+			if common.CamelGo(def.name) == name {
+				fieldsSrc = def.body
 				break
 			}
 		}
@@ -57,7 +57,7 @@ func (s *Service) helperStructModels(p *plan.Plan, have map[string]bool) []templ
 				continue
 			}
 			gname := common.Export(common.CamelGo(fld))
-			if gname == "" || seen[gname] {
+			if !validGoIdent(gname) || seen[gname] {
 				continue
 			}
 			seen[gname] = true
@@ -93,14 +93,41 @@ func stripCComments(s string) string {
 	return s
 }
 
-func parseCStructDefs(src string) map[string]string {
-	out := map[string]string{}
+// cStructDef is one C struct definition in source order. The ordered slice
+// (not a map) keeps helperStructModels deterministic when two C names
+// normalize to the same Go type name.
+type cStructDef struct {
+	name string
+	body string
+}
+
+func parseCStructDefs(src string) []cStructDef {
+	var out []cStructDef
+	seen := map[string]bool{}
 	for _, m := range cStructDefRe.FindAllStringSubmatch(src, -1) {
-		if len(m) == 3 && m[1] != "" {
-			out[m[1]] = m[2]
+		if len(m) == 3 && m[1] != "" && !seen[m[1]] {
+			seen[m[1]] = true
+			out = append(out, cStructDef{name: m[1], body: m[2]})
 		}
 	}
 	return out
+}
+
+func validGoIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			continue
+		}
+		if i > 0 && c >= '0' && c <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // parseCStructField splits `type [*]name[array]` into type and field name.

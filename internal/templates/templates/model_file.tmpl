@@ -8,7 +8,7 @@ import "database/sql"
 
 type {{.Name}} struct {
 {{- range .Fields}}
-	{{.Name}} {{.Type}} `{{.Tag}}`
+	{{.Name}} {{.Type}}{{if .Tag}} `{{.Tag}}`{{end}}
 {{- end}}
 }
 {{- end}}

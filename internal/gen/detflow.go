@@ -20,10 +20,25 @@ const (
 
 // detEvent is one store/helper call event placed in a flow node.
 type detEvent struct {
-	line int
-	kind int // 0 = store, 1 = helper
-	dc   *detCall
-	h    *detHelper
+	line  int
+	kind  int // 0 = store, 1 = helper, 2 = multi-variant cursor dispatch
+	dc    *detCall
+	h     *detHelper
+	group *detCursorGroup
+}
+
+// detCursorGroup is a multi-variant dynamic cursor family owned by one
+// endpoint: the variants must be selected by their legacy guards, never
+// called sequentially.
+type detCursorGroup struct {
+	name     string
+	line     int
+	variants []detCursorVariant
+}
+
+type detCursorVariant struct {
+	dc    *detCall
+	guard string
 }
 
 // detItem is a flow-tree node (or a bare event leaf) used by the renderer.
@@ -117,9 +132,14 @@ type detFlowRenderer struct {
 	// skipCalls are planned calls force-omitted because they cannot be
 	// safely declared (e.g. a nested read with no capture type).
 	skipCalls map[*detCall]bool
+
+	// cursorGroups are multi-variant dynamic cursor families rendered as one
+	// guarded dispatch instead of unconditional sequential calls.
+	cursorGroups []*detCursorGroup
+	dispatchCall map[*detCall]bool
 }
 
-func newDetFlowRenderer(s *Service, mode detFlowMode, tree *flow.Tree, ctx detCondCtx, ordered []*detCall, helpers []detHelper, methodName string) *detFlowRenderer {
+func newDetFlowRenderer(s *Service, mode detFlowMode, tree *flow.Tree, ctx detCondCtx, ordered []*detCall, helpers []detHelper, methodName string, cursorGroups ...[]*detCursorGroup) *detFlowRenderer {
 	r := &detFlowRenderer{
 		s:                  s,
 		mode:               mode,
@@ -138,6 +158,7 @@ func newDetFlowRenderer(s *Service, mode detFlowMode, tree *flow.Tree, ctx detCo
 		emittedHelperDepth: map[*detHelper]int{},
 		droppedEvents:      map[*detEvent]bool{},
 		skipCalls:          map[*detCall]bool{},
+		dispatchCall:       map[*detCall]bool{},
 	}
 	if tree != nil {
 		for _, h := range flow.Match(tree) {
@@ -159,9 +180,30 @@ func newDetFlowRenderer(s *Service, mode detFlowMode, tree *flow.Tree, ctx detCo
 			}
 		}
 	}
+	if len(cursorGroups) > 0 && len(cursorGroups[0]) > 0 {
+		r.cursorGroups = cursorGroups[0]
+		for _, g := range r.cursorGroups {
+			if g == nil {
+				continue
+			}
+			for _, v := range g.variants {
+				if v.dc != nil {
+					r.dispatchCall[v.dc] = true
+				}
+			}
+		}
+	}
 	var evs []*detEvent
 	for _, dc := range ordered {
+		if r.dispatchCall[dc] {
+			continue
+		}
 		evs = append(evs, &detEvent{line: dc.line, kind: 0, dc: dc})
+	}
+	for _, g := range r.cursorGroups {
+		if g != nil && len(g.variants) > 0 {
+			evs = append(evs, &detEvent{line: g.line, kind: 2, group: g})
+		}
 	}
 	for i := range helpers {
 		evs = append(evs, &detEvent{line: helpers[i].line, kind: 1, h: &helpers[i]})
@@ -346,6 +388,12 @@ func (r *detFlowRenderer) buildItems(nodes []*flow.Node, evs []*detEvent, lo, hi
 		if r.droppedEvents[ev] {
 			continue
 		}
+		if ev.kind == 2 {
+			// Multi-variant cursor dispatch is emitted once at the method
+			// root; it must not be nested inside one variant's own branch.
+			eventOnly = append(eventOnly, ev)
+			continue
+		}
 		if ev.line < lo || ev.line > hi || r.inPreamble(ev.line) {
 			eventOnly = append(eventOnly, ev)
 			continue
@@ -421,6 +469,9 @@ func (r *detFlowRenderer) relocateEvents(lo, hi int) {
 		// Scenario preamble events stay at root, ordered by their original
 		// source line; they are never relocated into a later arm.
 		if r.inPreamble(ev.line) {
+			continue
+		}
+		if ev.kind == 2 || ev.group != nil {
 			continue
 		}
 		if ev.dc == nil {
@@ -831,6 +882,10 @@ func (r *detFlowRenderer) emitEvent(sb *strings.Builder, ev *detEvent, indent st
 		return
 	}
 	depth := strings.Count(indent, "\t")
+	if ev.kind == 2 {
+		r.emitCursorDispatch(sb, ev.group, indent, depth)
+		return
+	}
 	var b strings.Builder
 	if ev.kind == 1 {
 		if ev.h == nil {
@@ -864,6 +919,140 @@ func (r *detFlowRenderer) emitEvent(sb *strings.Builder, ev *detEvent, indent st
 		}
 	}
 	writeIndented(sb, b.String(), indent)
+}
+
+// emitCursorDispatch renders one multi-variant cursor family. When every
+// variant guard maps to a Go condition (or an explicit else), it emits one
+// if/else chain with exactly one variant call per branch. When any guard
+// depends on unresolved legacy state, it emits an explicit TODO if/else
+// structure and no unconditional variant calls.
+func (r *detFlowRenderer) emitCursorDispatch(sb *strings.Builder, g *detCursorGroup, indent string, depth int) {
+	if g == nil || len(g.variants) == 0 {
+		return
+	}
+	type arm struct {
+		cond   string
+		isElse bool
+		mapped bool
+		dc     *detCall
+		legacy string
+		method string
+		line   int
+	}
+	arms := make([]arm, len(g.variants))
+	allResolved := true
+	seenElse := false
+	for i, v := range g.variants {
+		a := arm{dc: v.dc, legacy: strings.TrimSpace(v.guard)}
+		if v.dc != nil {
+			a.method = v.dc.call.Name
+			a.line = v.dc.line
+		}
+		switch {
+		case a.legacy == "":
+			allResolved = false
+		case strings.EqualFold(a.legacy, "else"):
+			a.isElse = true
+			a.mapped = true
+			if seenElse {
+				allResolved = false
+			}
+			seenElse = true
+		default:
+			e := parseDetCond(a.legacy)
+			if cond, ok := detGoCond(&e, r.cond); ok && strings.TrimSpace(cond) != "" {
+				a.cond = cond
+				a.mapped = true
+			} else {
+				allResolved = false
+			}
+		}
+		arms[i] = a
+	}
+	if seenElse && !arms[len(arms)-1].isElse {
+		allResolved = false
+	}
+	if !allResolved {
+		fmt.Fprintf(sb, "%s// tuxconv:TODO %s: cursor dispatch %s — %d variant guard(s) cannot be mapped to Go; no variant is selected here (legacy guards: %s)\n",
+			indent, ControlFlowNotRendered, g.name, len(g.variants), cursorLegacyGuards(g))
+		for i, a := range arms {
+			if i == 0 {
+				fmt.Fprintf(sb, "%sif false {\n", indent)
+			} else {
+				fmt.Fprintf(sb, "%s} else if false {\n", indent)
+			}
+			fmt.Fprintf(sb, "%s\t// tuxconv:TODO %s: variant %s at line %d under legacy guard %q — replace false with the mapped Go guard before calling this variant\n",
+				indent, ControlFlowNotRendered, a.method, a.line, a.legacy)
+			dc := a.dc
+			if dc == nil || r.skipCalls[dc] {
+				continue
+			}
+			// Keep the call inside its branch (never unconditional) so the
+			// response-shaping contract and row producers stay visible; the
+			// branch is guarded by false until the legacy guard is mapped.
+			r.emittedCalls[dc] = true
+			r.emittedDepth[dc] = depth + 1
+			var callSb strings.Builder
+			if r.mode == detFlowController {
+				detEmitControllerStoreCall(&callSb, dc, r.predecl[dc])
+			} else {
+				detEmitFnStoreCallRet(&callSb, dc, r.outs, r.fnReturn, r.inClosure, &r.errDecl, r.predecl[dc])
+			}
+			writeIndented(sb, callSb.String(), indent+"\t")
+		}
+		fmt.Fprintf(sb, "%s} else {\n%s\t// tuxconv:TODO %s: no cursor variant selected — map the guards above to the Go request contract\n%s}\n",
+			indent, indent, ControlFlowNotRendered, indent)
+		return
+	}
+	for i, a := range arms {
+		switch {
+		case i == 0:
+			if a.isElse {
+				fmt.Fprintf(sb, "%sif true {\n", indent)
+			} else {
+				fmt.Fprintf(sb, "%sif %s {\n", indent, a.cond)
+			}
+		case a.isElse:
+			fmt.Fprintf(sb, "%s} else {\n", indent)
+		default:
+			fmt.Fprintf(sb, "%s} else if %s {\n", indent, a.cond)
+		}
+		dc := a.dc
+		if dc == nil || r.skipCalls[dc] {
+			fmt.Fprintf(sb, "%s\t// tuxconv:TODO %s: skipped cursor variant %s at line %d\n",
+				indent, CallNotRenderedMark, a.method, a.line)
+			continue
+		}
+		r.emittedCalls[dc] = true
+		r.emittedDepth[dc] = depth + 1
+		var callSb strings.Builder
+		if r.mode == detFlowController {
+			detEmitControllerStoreCall(&callSb, dc, r.predecl[dc])
+		} else {
+			detEmitFnStoreCallRet(&callSb, dc, r.outs, r.fnReturn, r.inClosure, &r.errDecl, r.predecl[dc])
+		}
+		writeIndented(sb, callSb.String(), indent+"\t")
+	}
+	fmt.Fprintf(sb, "%s}\n", indent)
+}
+
+func cursorLegacyGuards(g *detCursorGroup) string {
+	if g == nil {
+		return ""
+	}
+	parts := make([]string, 0, len(g.variants))
+	for _, v := range g.variants {
+		guard := strings.TrimSpace(v.guard)
+		if guard == "" {
+			guard = "<none>"
+		}
+		name := "variant"
+		if v.dc != nil {
+			name = v.dc.call.Name
+		}
+		parts = append(parts, name+"="+guard)
+	}
+	return strings.Join(parts, "; ")
 }
 
 func (r *detFlowRenderer) recordPre(lines []string) {
