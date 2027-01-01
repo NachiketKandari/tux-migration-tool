@@ -14,11 +14,11 @@
 run:
   profile: onprem-vllm        # which models[] entry generation uses (R1)
   temperature: 0.1            # pinned for deterministic runs (Q1)
-  maxContextTokens: 16000     # VALIDATED ONLY (must be >= maxPromptTokens); no engine
+  maxContextTokens: 262144    # VALIDATED ONLY (must be >= maxPromptTokens); no engine
                               # reads it — dynamic mode sizes against modelContextTokens
   maxPromptTokens: 10000      # hard per-call prompt ceiling; a prompt or projected body
                               # over the ceilings routes the endpoint to fragments
-  maxOutputTokens: 4096       # static output ceiling; dynamic mode still caps fragment
+  maxOutputTokens: 32768      # static output ceiling; dynamic mode still caps fragment
                               # slices at ¾ of its char equivalent
   charsPerToken: 3            # token estimator ratio: tokens ≈ chars/ratio. Dense Pro*C
                               # measured ~2.8 chars/token at the provider — lower for C
@@ -27,8 +27,8 @@ run:
                               #       modelMaxOutputTokens)
                               # used as max_tokens when the seam sets no override;
                               # under 256 tokens of room fails loudly
-  modelContextTokens: 16000   # dynamic only: the served model's real context length
-  modelMaxOutputTokens: 4096  # dynamic only: the provider's per-request completion cap
+  modelContextTokens: 262144  # dynamic only: Qwen3.8-27B-FP8 context window (262144 total)
+  modelMaxOutputTokens: 32768 # dynamic only: provider's per-request output cap (32768 max)
   outputReserveTokens: 1024   # dynamic only: estimator-skew headroom
   llm: true                   # THE one AI knob: false (or -no-llm on any command)
                               # = deterministic-only run — controllers render
@@ -37,16 +37,16 @@ run:
 
 models:                       # OpenAI-compatible profiles (provider must be
   - name: onprem-vllm         # "openai-compatible"); names must be unique
-    model: <served-model-id>  # the exact served id, e.g. qwen3-vl-30b-a3b
+    model: /opt/vllm/models/Qwen3.8-27B-FP8  # exact served id (262144 ctx / 32768 out)
     provider: openai-compatible
-    apiBase: http://vllm.internal:8002/v1
+    apiBase: https://ai.iseccorp.in/api  # OpenAI-compatible base; client POSTs /chat/completions
     apiKeyEnv: VLLM_API_KEY   # env var wins; unresolved key degrades to -no-llm
     requestOptions:
       temperature: 0.1        # absent → run.temperature
-      maxTokens: 4096         # align with run.modelMaxOutputTokens. In static mode keep it
+      maxTokens: 32768        # align with run.modelMaxOutputTokens. In static mode keep it
                               # <= run.maxOutputTokens (output checks use run.*)
-      stream: true            # accepted; the seam's Chat call is non-streaming
-      timeout: 300s           # long 16k prompts + long bodies (stock: 120s)
+      stream: false           # non-streaming Chat sends stream:false; true is supported for SSE
+      timeout: 300s           # long prompts + long bodies (stock: 120s)
       retries: 3              # transport/5xx retries with backoff
   - name: local-dev-openrouter # local development profile, same schema
     provider: openai-compatible

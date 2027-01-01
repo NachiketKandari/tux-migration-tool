@@ -268,12 +268,9 @@ func (c *openaiClient) post(ctx context.Context, body []byte) (io.ReadCloser, bo
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.endpoint.APIKey != "" {
-		// Same signature pr-review uses against the on-prem vLLM endpoint:
-		// both header shapes together (client.go:132-133 there). OpenRouter
-		// reads Bearer; on-prem reads api-key — sending both is harmless and
-		// keeps the two tools on one working credential convention.
+		// Office / OpenRouter OpenAI-compatible endpoints authenticate with
+		// Authorization: Bearer only (no legacy api-key header).
 		req.Header.Set("Authorization", "Bearer "+c.endpoint.APIKey)
-		req.Header.Set("api-key", c.endpoint.APIKey)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {

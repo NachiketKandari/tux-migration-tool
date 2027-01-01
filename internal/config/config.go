@@ -44,26 +44,29 @@ func DefaultPaths() Paths {
 func Default() *Config {
 	return &Config{
 		Run: Run{
-			Profile:             "onprem-vllm",
-			Temperature:         0.1,
-			MaxContextTokens:    16000,
-			MaxPromptTokens:     12000,
-			MaxOutputTokens:     4000,
-			CharsPerToken:       4,
-			TokenPolicy:         "static",
-			OutputReserveTokens: 768,
-			LLM:                 true,
+			Profile:              "onprem-vllm",
+			Temperature:          0.1,
+			MaxContextTokens:     262144,
+			MaxPromptTokens:      12000,
+			MaxOutputTokens:      32768,
+			CharsPerToken:        4,
+			TokenPolicy:          "static",
+			ModelContextTokens:   262144,
+			ModelMaxOutputTokens: 32768,
+			OutputReserveTokens:  768,
+			LLM:                  true,
 		},
 		Models: []Model{
 			{
 				Name:     "onprem-vllm",
 				Provider: "openai-compatible",
-				// The exact served model id pr-review uses against this
-				// endpoint — vLLM answers only the name it was launched with.
-				Model:     "<served-model-id>",
-				APIBase:   "http://vllm.internal:8002/v1",
+				// Office OpenAI-compatible gateway: POST
+				// https://ai.iseccorp.in/api/chat/completions with
+				// Authorization: Bearer <key>, model id exact.
+				Model:     "/opt/vllm/models/Qwen3.8-27B-FP8",
+				APIBase:   "https://ai.iseccorp.in/api",
 				APIKeyEnv: "VLLM_API_KEY",
-				Options:   RequestOptions{Temperature: ptr(0.1), MaxTokens: 4000, Stream: true, Timeout: Duration(120 * time.Second), Retries: 3},
+				Options:   RequestOptions{Temperature: ptr(0.1), MaxTokens: 32768, Stream: false, Timeout: Duration(120 * time.Second), Retries: 3},
 			},
 			{
 				Name:      "local-dev-openrouter",

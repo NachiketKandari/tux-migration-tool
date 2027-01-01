@@ -674,8 +674,8 @@ the LLM is used only where a profile actually resolves: copy
 [`configs/.tuxconv.example.yaml`](configs/.tuxconv.example.yaml) to the
 working-directory root as `.tuxconv.yaml` (or point any command at it with
 `-config`) and edit — `run.profile` selects the
-`models[]` entry (`onprem-vllm` on-prem by default, `local-dev-openrouter` for
-local dev), keys resolve via `apiKeyEnv` (env first, the gitignored `apiKey`
+`models[]` entry (`onprem-vllm` office gateway by default: `https://ai.iseccorp.in/api`,
+model `/opt/vllm/models/Qwen3.8-27B-FP8`; `local-dev-openrouter` for local dev), keys resolve via `apiKeyEnv` (env first, the gitignored `apiKey`
 literal as local-dev fallback — never commit a key). A profile whose key
 doesn't resolve degrades to deterministic-only with the routing decision
 logged (`key_source=unresolved`), never a hard failure.
@@ -806,7 +806,7 @@ go run ./cmd/tuxconv convertgo <dir>/<entry>.pc -no-llm   # consumes the mapping
 
 `analyze` and `extract` never call the LLM at all. Egress note: live calls
 send **derived** content only (query-replaced views, struct contracts); for
-zero external egress run `-no-llm` or keep the on-prem `onprem-vllm` profile.
+zero external egress run `-no-llm` or keep the office `onprem-vllm` profile.
 Every LLM exchange is archived with its assembled prompt and raw response in
 `conversion_logs/audit/<run-id>/` (`<seam>-<name>-attempt<n>.json`), plus
 the deterministic trails: `sql-aliases.json` (computed-column item → alias
