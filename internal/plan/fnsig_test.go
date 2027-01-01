@@ -275,13 +275,103 @@ func TestInferStubFromCallsitesDropsSessionArgsAndDefaultsTypes(t *testing.T) {
 	if !st.Typed {
 		t.Fatal("stub not marked typed")
 	}
-	// c_user_id and li_session_id are middleware/session args stripped from
-	// the view call site, so the typed seam must drop them too.
-	if len(st.Params) != 1 || st.Params[0].Type != "string" {
-		t.Fatalf("params = %+v, want only c_payload string", st.Params)
+	// li_session_id is middleware-owned and dropped, while the user id is a
+	// real input and stays (reconciled with helperDropParams).
+	if len(st.Params) != 2 || st.Params[0] != (FnParam{Name: "cUserId", Type: "string"}) ||
+		st.Params[1] != (FnParam{Name: "cPayload", Type: "string"}) {
+		t.Fatalf("params = %+v, want cUserId and cPayload strings", st.Params)
 	}
-	if st.Signature != "func fnParse(cPayload string) int" {
+	if st.Signature != "func fnParse(cUserId string, cPayload string) int" {
 		t.Errorf("signature = %q", st.Signature)
+	}
+}
+
+func TestInferStubPrototypeKeepsUserIdAndDropsSession(t *testing.T) {
+	src := `int fn_lookup(char *c_user_id, long l_sssn_id, char *c_key);
+void HANDLE() {
+	fn_lookup(c_user_id, l_sssn_id, c_key);
+}
+`
+	st := Stub{Fn: "fn_lookup", Reason: "undefined"}
+	InferStub(&st, src, &ir.File{}, []int{3})
+	want := []FnParam{{Name: "c_user_id", Type: "string"}, {Name: "c_key", Type: "string"}}
+	if len(st.Params) != len(want) {
+		t.Fatalf("params = %+v, want %+v", st.Params, want)
+	}
+	for i := range want {
+		if st.Params[i] != want[i] {
+			t.Errorf("param[%d] = %+v, want %+v", i, st.Params[i], want[i])
+		}
+	}
+}
+
+func TestInferStubPartialPrototypeFallsBackToCallsites(t *testing.T) {
+	src := `int fn_calc(MYSTERY_TYPE c_weird, char *c_name);
+void HANDLE() {
+	fn_calc(c_name, "x");
+}
+`
+	st := Stub{Fn: "fn_calc", Reason: "undefined"}
+	InferStub(&st, src, &ir.File{}, []int{3})
+	if len(st.Params) != 2 {
+		t.Fatalf("params = %+v, want callsite-inferred 2 params (partial prototype must not drop one)", st.Params)
+	}
+	for _, p := range st.Params {
+		if p.Name == "c_weird" {
+			t.Fatalf("unmappable prototype parameter survived: %+v", st.Params)
+		}
+	}
+	if st.Params[0] != (FnParam{Name: "cName", Type: "string"}) || st.Params[1].Type != "string" {
+		t.Errorf("params = %+v, want callsite inference", st.Params)
+	}
+}
+
+func TestInferStubUnreadablePrototypeFallsBackToCallsites(t *testing.T) {
+	src := `MYSTERY_RET fn_emit(char *c_name);
+void HANDLE() {
+	fn_emit(c_name);
+}
+`
+	st := Stub{Fn: "fn_emit", Reason: "undefined"}
+	InferStub(&st, src, &ir.File{}, []int{3})
+	if len(st.Params) != 1 || st.Params[0].Name != "cName" || st.Params[0].Type != "string" {
+		t.Fatalf("params = %+v, want one callsite-inferred cName string", st.Params)
+	}
+	if st.Return != "int" {
+		t.Errorf("return = %q, want legacy int default", st.Return)
+	}
+}
+
+func TestBuildFnLibMarksDerivedSignaturesFixed(t *testing.T) {
+	src := `int fn_double(int i_val)
+{
+	return i_val * 2;
+}
+
+void HANDLE() {
+	int i_x;
+	i_x = fn_double(3);
+}
+`
+	f := &ir.File{Path: "fn_sample.pc", Functions: []string{"fn_double", "HANDLE"}}
+	p, err := BuildFnLib(Options{Main: f, Source: src, Budget: budget.New(12000, 4000, 4)})
+	if err != nil {
+		t.Fatalf("BuildFnLib: %v", err)
+	}
+	found := false
+	for _, h := range p.FnHelpers {
+		if h.Name == "fn_double" {
+			found = true
+			if !h.Fixed {
+				t.Errorf("fn-lib helper signature not marked Fixed: %+v", h)
+			}
+			if len(h.Params) != 1 || h.Params[0] != (FnParam{Name: "i_val", Type: "int"}) {
+				t.Errorf("params = %+v", h.Params)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("fn_double helper missing: %+v", p.FnHelpers)
 	}
 }
 

@@ -134,9 +134,8 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("validate.compile %q: only \"auto\", \"always\" or \"never\"", c.ValidateCfg.Compile)
 	}
-	if c.ValidateCfg.Compile == "always" && strings.TrimSpace(c.Paths.MainGo) == "" {
-		return fmt.Errorf("validate.compile \"always\" requires paths.mainGo (the target module anchor)")
-	}
+	// compile "always" is supported offline too: validate/compilegate run
+	// the generated-tree gate when paths.mainGo is absent.
 
 	for _, p := range []struct{ name, v string }{
 		{"paths.ledger", c.Paths.Ledger},

@@ -3,6 +3,9 @@ package gen
 import (
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"sort"
@@ -281,7 +284,80 @@ func (s *Service) FnStubFileWithSynth(p *plan.Plan, synth map[string]string) (st
 			Body:       synth[st.Fn],
 		})
 	}
-	return s.render(templates.FnStubFile, data)
+	rendered, err := s.render(templates.FnStubFile, data)
+	if err != nil {
+		return "", err
+	}
+	return injectFnStubImports(rendered, s)
+}
+
+// injectFnStubImports derives the import block for controller/fnstubs.go
+// from the rendered declarations and synthesized bodies: struct types use
+// models.*, and pure synthesized helpers may use strings/strconv/time/etc.
+func injectFnStubImports(rendered string, svc *Service) (string, error) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "fnstubs.go", rendered, 0)
+	if err != nil {
+		return "", fmt.Errorf("gen: parse fnstubs.go: %w", err)
+	}
+	qualPaths := map[string]string{
+		"bytes": "bytes", "context": "context", "errors": "errors", "fmt": "fmt",
+		"math": "math", "regexp": "regexp", "sort": "sort", "strconv": "strconv",
+		"strings": "strings", "time": "time", "unicode": "unicode", "utf8": "unicode/utf8",
+	}
+	if svc != nil && svc.ModelsPkg != "" {
+		qualPaths["models"] = svc.ModelsPkg
+	}
+	used := map[string]bool{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if id, ok := sel.X.(*ast.Ident); ok {
+			used[id.Name] = true
+		}
+		return true
+	})
+	type imp struct{ qual, path string }
+	var imports []imp
+	seenPath := map[string]bool{}
+	for qual := range used {
+		path, ok := qualPaths[qual]
+		if !ok || seenPath[path] {
+			continue
+		}
+		seenPath[path] = true
+		imports = append(imports, imp{qual: qual, path: path})
+	}
+	if len(imports) == 0 {
+		return rendered, nil
+	}
+	sort.Slice(imports, func(i, j int) bool { return imports[i].path < imports[j].path })
+	var block strings.Builder
+	block.WriteString("\nimport (\n")
+	for _, im := range imports {
+		base := filepath.Base(im.path)
+		if base == im.qual {
+			block.WriteString("\t\"" + im.path + "\"\n")
+		} else {
+			block.WriteString("\t" + im.qual + " \"" + im.path + "\"\n")
+		}
+	}
+	block.WriteString(")\n")
+	// Insert after the package clause line.
+	end := fset.Position(f.Name.End()).Offset
+	nl := strings.IndexByte(rendered[end:], '\n')
+	if nl < 0 {
+		return rendered + block.String(), nil
+	}
+	insertAt := end + nl + 1
+	out := rendered[:insertAt] + block.String() + rendered[insertAt:]
+	formatted, ferr := gofmt(out)
+	if ferr != nil {
+		return "", ferr
+	}
+	return formatted, nil
 }
 
 // stubFailureReturn renders the explicit failure return of a typed seam:

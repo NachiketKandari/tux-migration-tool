@@ -13,6 +13,27 @@ import (
 	"tux-migration-tool/internal/templates"
 )
 
+// RowFieldNames returns the generated model field names for a query's row
+// shape (nil when unknown/unreadable). Selector facts use it to state the
+// fields each cursor variant must shape.
+func (s *Service) RowFieldNames(queryKey string) []string {
+	q := s.Query(queryKey)
+	if q == nil {
+		return nil
+	}
+	fields, err := s.rowFields(queryKey, q)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if f.Name != "" {
+			out = append(out, f.Name)
+		}
+	}
+	return out
+}
+
 // ConditionOf returns the condition backing an endpoint name.
 func (s *Service) ConditionOf(endpoint string) *ir.Condition {
 	for _, e := range s.Mapping.Endpoints {
@@ -592,11 +613,14 @@ func (s *Service) RenderControllerMethod(endpoint, body string) (string, error) 
 // DynamicSelectorVariantFact is one dynamic-cursor selector arm: the guard
 // predicate that selects it, the store/helper method it runs, and the row
 // fields it must shape. Supplied by the flow/pipeline layer when available.
+// RawGuard keeps the legacy spelling; Default marks an else/default arm.
 type DynamicSelectorVariantFact struct {
-	Name   string   `json:"name,omitempty"`
-	Guard  string   `json:"guard,omitempty"`
-	Method string   `json:"method,omitempty"`
-	Fields []string `json:"fields,omitempty"`
+	Name     string   `json:"name,omitempty"`
+	Guard    string   `json:"guard,omitempty"`
+	RawGuard string   `json:"raw_guard,omitempty"`
+	Default  bool     `json:"default,omitempty"`
+	Method   string   `json:"method,omitempty"`
+	Fields   []string `json:"fields,omitempty"`
 }
 
 // DynamicSelectorFact is one dynamic cursor selector table: the selector
@@ -696,8 +720,15 @@ func (f *ControllerContractFacts) PromptBlock() string {
 			sb.WriteString(line + "\n")
 			for _, v := range ds.Variants {
 				vl := "      variant " + v.Name
-				if v.Guard != "" {
+				if v.Default {
+					vl += " under default/else arm"
+				} else if v.Guard != "" {
 					vl += " under guard `" + v.Guard + "`"
+					if v.RawGuard != "" && v.RawGuard != v.Guard {
+						vl += " (legacy: `" + v.RawGuard + "`)"
+					}
+				} else if v.RawGuard != "" {
+					vl += " under UNMAPPED guard `" + v.RawGuard + "`"
 				}
 				if v.Method != "" {
 					vl += " → " + v.Method + "(...)"
@@ -848,13 +879,14 @@ func (s *Service) ControllerContractFacts(endpoint string, p *plan.Plan, storeMe
 	}
 	facts.Validation = append(facts.Validation, opts.ExtraValidation...)
 	facts.DerivedGuards = append(facts.DerivedGuards, opts.ExtraDerivedGuards...)
-	// Tx facts from the endpoint's db units.
+	// Tx facts from the endpoint's db units: use the same tx-span resolution
+	// the renderer uses so MERGE and in-span reads get accurate requirements.
 	for _, u := range units {
 		q := s.Query(u.QueryIDs[0])
 		if q == nil {
 			continue
 		}
-		if u.Tx && q.Type.IsDML() && q.Type != ir.QueryMerge {
+		if s.QueryUsesTx(u.QueryIDs[0], q, u.Tx) {
 			facts.TxFacts = append(facts.TxFacts, u.Name+" requires tx *sqlx.Tx inside utils.ExecTransaction")
 		} else if q.Type.IsDML() {
 			facts.TxFacts = append(facts.TxFacts, u.Name+" is autocommit (no tx handle)")
@@ -881,7 +913,7 @@ func (s *Service) ControllerContractFacts(endpoint string, p *plan.Plan, storeMe
 		if kind == "" {
 			kind = plan.StubKindPure
 		}
-		line := sig + " [" + kind + "] — typed explicit-failure seam (return -1 for int status), never variadic"
+		line := sig + " [" + kind + "] — typed explicit-failure seam (type-correct failure/zero return on failure paths), never variadic"
 		if !seenStub[line] {
 			seenStub[line] = true
 			facts.StubSignatures = append(facts.StubSignatures, line)

@@ -546,9 +546,24 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 		errs = append(errs, panicErrs(body)...)
 		errs = append(errs, swallowedErrorErrs(body, receiver)...)
 		errs = append(errs, emptyBranchErrs(body)...)
+		errs = append(errs, controllerSQLErrs(body)...)
 		if opts.LLM != nil {
-			errs = append(errs, contractParityErrs(cx.view.Source, body, errCodesAll, nil, responseFieldNames, gateOpts)...)
+			errs = append(errs, contractParityErrs(cx.view.Source, body, errCodesAll, validationGuardsFromFacts(facts, cx.cond), responseFieldNames, gateOpts)...)
 		}
+		return dedupeErrs(errs)
+	}
+	validateCombined := func(body string) []string {
+		var errs []string
+		errs = append(errs, validateBody(opts, body)...)
+		errs = append(errs, requiredCallErrs(cx.view.Source, body, receiver)...)
+		errs = append(errs, controllerTuxedoErrs(body)...)
+		errs = append(errs, txGateErrs(body, cx.calls)...)
+		errs = append(errs, emptyIfErrs(body)...)
+		errs = append(errs, chunkBodyErrs(body)...)
+		if len(cx.census) > 0 {
+			errs = append(errs, conditionPresenceErrs(cx.census, body)...)
+		}
+		errs = append(errs, scenarioGuardErrs(cx.guards, cx.guardBind, body)...)
 		return dedupeErrs(errs)
 	}
 
@@ -638,13 +653,14 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 				return prompt, seamMessages(systemPromptFragment, prompt, prev, fixHintFragment, attemptNotes, opts.RetryRepair)
 			},
 			Extract: func(content string) string {
-				return ensureLegacyErrorCodes(cleanBody(content), fnErrorCodes(cx.view.Source))
+				return cleanBody(content)
 			},
 			Gate: func(body string) []string {
 				verr := validateFragment(body)
 				verr = append(verr, uncapturedStoreErrs(body, receiver)...)
 				verr = append(verr, requiredCallErrs(chunkText, body, receiver)...)
 				verr = append(verr, controllerTuxedoErrs(body)...)
+				verr = append(verr, controllerSQLErrs(body)...)
 				verr = append(verr, placeholderMarkerErrs(body)...)
 				verr = append(verr, panicErrs(body)...)
 				verr = append(verr, swallowedErrorErrs(body, receiver)...)
@@ -667,7 +683,6 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 	}
 
 	combined := strings.Join(bodies, "\n")
-	combined = ensureLegacyErrorCodes(combined, errCodesAll)
 	// The fragments passed their own parse-only gates, but the stitch can
 	// leave a local the compiler calls unused across fragment scopes — a
 	// shape the pipeline owns, not a translation defect. Neutralize it before
@@ -697,6 +712,7 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 			rerrs := validateBody(opts, fixed)
 			rerrs = append(rerrs, requiredCallErrs(cx.view.Source, fixed, receiver)...)
 			rerrs = append(rerrs, controllerTuxedoErrs(fixed)...)
+			rerrs = append(rerrs, controllerSQLErrs(fixed)...)
 			rerrs = append(rerrs, txGateErrs(fixed, cx.calls)...)
 			rerrs = append(rerrs, emptyIfErrs(fixed)...)
 			rerrs = append(rerrs, chunkBodyErrs(fixed)...)
@@ -747,16 +763,36 @@ func controllerBodyChunked(cx chunkCtx) (string, string, error) {
 	// after a successful tx-wrap repair, which already owns the final shape.
 	if !repaired {
 		if composed, ok := composeFragments(cx, contract, fullSigs, bodies); ok {
-			combined = composed
+			if cerrs := validateCombined(composed); len(cerrs) == 0 {
+				combined = composed
+			} else {
+				telemetry.Log(cx.ctx).Warn("composer output failed combined re-gate — keeping concatenated fragments",
+					"unit", cx.unit.Name, "errors", strings.Join(cerrs, "; "))
+			}
 		}
 	}
 	if cx.axisVar != "" {
 		if fixed, ok := repairArmWrapper(combined, cx.axisVar); ok {
-			telemetry.Log(cx.ctx).Info("arm wrapper unwrapped", "unit", cx.unit.Name, "axis", cx.axisVar)
-			combined = fixed
+			if aerrs := validateCombined(fixed); len(aerrs) == 0 {
+				telemetry.Log(cx.ctx).Info("arm wrapper unwrapped", "unit", cx.unit.Name, "axis", cx.axisVar)
+				combined = fixed
+			} else {
+				telemetry.Log(cx.ctx).Warn("arm-wrapper repair failed combined re-gate — keeping previous body",
+					"unit", cx.unit.Name, "errors", strings.Join(aerrs, "; "))
+			}
 		}
 	}
-	combined = ensureTerminalReturn(combined)
+	if term := ensureTerminalReturn(combined); term != combined {
+		if terrs := validateCombined(term); len(terrs) == 0 {
+			combined = term
+		} else {
+			telemetry.Log(cx.ctx).Warn("terminal-return repair failed combined re-gate — keeping previous body",
+				"unit", cx.unit.Name, "errors", strings.Join(terrs, "; "))
+		}
+	}
+	if finalErrs := validateCombined(combined); len(finalErrs) > 0 {
+		return "", rejected, fmt.Errorf("combined fragment body failed validation after mutation: %s", strings.Join(finalErrs, "; "))
+	}
 	opts.Ledger.Set(cx.unit.ID, ledger.StatusValidated, "")
 	return combined, "", nil
 }
@@ -769,7 +805,17 @@ func buildComposerPrompt(cx chunkCtx, contract, dbContract string, bodies []stri
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Endpoint: %s\n\n", cx.unit.Name)
 	fmt.Fprintf(&sb, "Stitch %d fragment outputs into ONE controller method body (template owns the wrapper + START/END logs). The fragments already translate the flattened logic (SQL already replaced) — merge them, code only.\n\n", len(bodies))
-	writePromptFacts(&sb, composerWording, cx.scen, false, cx.view.Source, receiverOf(cx.opts), dbContract, contract, nil, nil, nil, nil)
+	var helpers, constants []string
+	var stubs []plan.Stub
+	if cx.opts.Plan != nil {
+		helpers = legacyHelpers(cx.opts.Plan, cx.view.Source)
+		stubs = filterStubs(cx.opts.Plan.Stubs, cx.view.Source)
+	}
+	if cx.opts.Main != nil {
+		constants = legacyConstants(cx.opts.Main, cx.cond, cx.opts.Main.Entry)
+	}
+	errCodes := fnErrorCodes(cx.view.Source)
+	writePromptFacts(&sb, composerWording, cx.scen, false, cx.view.Source, receiverOf(cx.opts), dbContract, contract, helpers, constants, errCodes, stubs)
 	for i, b := range bodies {
 		fmt.Fprintf(&sb, "Fragment output %d of %d:\n%s\n\n", i+1, len(bodies), b)
 	}
@@ -804,12 +850,13 @@ func composeFragments(cx chunkCtx, contract, fullSigs string, bodies []string) (
 			return prompt, seamMessages(systemPromptComposer, prompt, prev, fixHintMergedBody, attemptNotes, opts.RetryRepair)
 		},
 		Extract: func(content string) string {
-			return ensureLegacyErrorCodes(cleanBody(content), fnErrorCodes(cx.view.Source))
+			return cleanBody(content)
 		},
 		Gate: func(body string) []string {
 			verr := validateBody(opts, body)
 			verr = append(verr, requiredCallErrs(cx.view.Source, body, receiver)...)
 			verr = append(verr, controllerTuxedoErrs(body)...)
+			verr = append(verr, controllerSQLErrs(body)...)
 			verr = append(verr, txGateErrs(body, cx.calls)...)
 			verr = append(verr, emptyIfErrs(body)...)
 			verr = append(verr, placeholderMarkerErrs(body)...)
@@ -821,7 +868,7 @@ func composeFragments(cx chunkCtx, contract, fullSigs string, bodies []string) (
 			}
 			verr = append(verr, scenarioGuardErrs(cx.guards, cx.guardBind, body)...)
 			if len(verr) == 0 && opts.LLM != nil {
-				verr = append(verr, contractParityErrs(cx.view.Source, body, fnErrorCodes(cx.view.Source), nil, responseFieldsFromFacts(cx.contractFacts), controllerGateOptions(opts, cx.calls, cx.selectorGate))...)
+				verr = append(verr, contractParityErrs(cx.view.Source, body, fnErrorCodes(cx.view.Source), validationGuardsFromFacts(cx.contractFacts, cx.cond), responseFieldsFromFacts(cx.contractFacts), controllerGateOptions(opts, cx.calls, cx.selectorGate))...)
 			}
 			return verr
 		},
@@ -853,7 +900,17 @@ func repairCombinedBody(cx chunkCtx, contract, fullSigs, body string, errs []str
 	fmt.Fprintf(&sb, "Endpoint: %s\n\n", cx.unit.Name)
 	sb.WriteString("The Go controller body below failed validation. Fix exactly the listed problems and emit the corrected full body (code only, no fences, no prose).\n\n")
 	sb.WriteString("Validation errors:\n  - " + strings.Join(errs, "\n  - ") + "\n\n")
-	writePromptFacts(&sb, composerWording, cx.scen, false, cx.view.Source, receiver, fullSigs, contract, nil, nil, nil, nil)
+	var helpers, constants []string
+	var stubs []plan.Stub
+	if opts.Plan != nil {
+		helpers = legacyHelpers(opts.Plan, cx.view.Source)
+		stubs = filterStubs(opts.Plan.Stubs, cx.view.Source)
+	}
+	if opts.Main != nil {
+		constants = legacyConstants(opts.Main, cx.cond, opts.Main.Entry)
+	}
+	errCodes := fnErrorCodes(cx.view.Source)
+	writePromptFacts(&sb, composerWording, cx.scen, false, cx.view.Source, receiver, fullSigs, contract, helpers, constants, errCodes, stubs)
 	sb.WriteString("\nBody to fix:\n" + body + "\n")
 	prompt := sb.String()
 	if opts.Budget.MaxPromptTokens > 0 {
@@ -873,12 +930,13 @@ func repairCombinedBody(cx chunkCtx, contract, fullSigs, body string, errs []str
 			return prompt, seamMessages(systemPrompt, prompt, prev, fixHintMethodBody, attemptNotes, true)
 		},
 		Extract: func(content string) string {
-			return ensureLegacyErrorCodes(repairControllerBody(cx.ctx, cx.unit.Name, cx.axisVar, content), fnErrorCodes(cx.view.Source))
+			return repairControllerBody(cx.ctx, cx.unit.Name, cx.axisVar, content)
 		},
 		Gate: func(b string) []string {
 			verr := validateBody(opts, b)
 			verr = append(verr, requiredCallErrs(cx.view.Source, b, receiver)...)
 			verr = append(verr, controllerTuxedoErrs(b)...)
+			verr = append(verr, controllerSQLErrs(b)...)
 			verr = append(verr, txGateErrs(b, cx.calls)...)
 			verr = append(verr, emptyIfErrs(b)...)
 			verr = append(verr, placeholderMarkerErrs(b)...)
@@ -890,7 +948,7 @@ func repairCombinedBody(cx chunkCtx, contract, fullSigs, body string, errs []str
 			}
 			verr = append(verr, scenarioGuardErrs(cx.guards, cx.guardBind, b)...)
 			if len(verr) == 0 && opts.LLM != nil {
-				verr = append(verr, contractParityErrs(cx.view.Source, b, fnErrorCodes(cx.view.Source), nil, responseFieldsFromFacts(cx.contractFacts), controllerGateOptions(opts, cx.calls, cx.selectorGate))...)
+				verr = append(verr, contractParityErrs(cx.view.Source, b, fnErrorCodes(cx.view.Source), validationGuardsFromFacts(cx.contractFacts, cx.cond), responseFieldsFromFacts(cx.contractFacts), controllerGateOptions(opts, cx.calls, cx.selectorGate))...)
 			}
 			return verr
 		},

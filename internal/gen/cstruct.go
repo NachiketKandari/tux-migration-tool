@@ -24,14 +24,27 @@ func (s *Service) helperStructModels(p *plan.Plan, have map[string]bool) []templ
 	if len(defs) == 0 {
 		return nil
 	}
-	var out []templates.StructSpec
-	for _, h := range p.FnHelpers {
-		ret := strings.TrimSpace(h.Return)
-		ret = strings.TrimSpace(strings.TrimLeft(ret, "*[]"))
-		if !strings.HasPrefix(ret, "models.") {
-			continue
+	var want []string
+	addType := func(typ string) {
+		name := modelTypeName(typ)
+		if name != "" {
+			want = append(want, name)
 		}
-		name := strings.TrimPrefix(ret, "models.")
+	}
+	for _, h := range p.FnHelpers {
+		addType(h.Return)
+		for _, pp := range h.Params {
+			addType(pp.Type)
+		}
+	}
+	for _, st := range p.Stubs {
+		addType(st.Return)
+		for _, pp := range st.Params {
+			addType(pp.Type)
+		}
+	}
+	var out []templates.StructSpec
+	for _, name := range want {
 		if name == "" || have[name] {
 			continue
 		}
@@ -72,6 +85,36 @@ func (s *Service) helperStructModels(p *plan.Plan, have map[string]bool) []templ
 		}
 	}
 	return out
+}
+
+// modelTypeName extracts the models.<Name> identifier from a Go type spelling
+// (stripping pointers/slices), "" for non-model types.
+func modelTypeName(typ string) string {
+	t := strings.TrimSpace(typ)
+	for {
+		switch {
+		case strings.HasPrefix(t, "*"):
+			t = strings.TrimSpace(t[1:])
+		case strings.HasPrefix(t, "[]"):
+			t = strings.TrimSpace(t[2:])
+		default:
+			goto done
+		}
+	}
+done:
+	if !strings.HasPrefix(t, "models.") {
+		return ""
+	}
+	name := strings.TrimPrefix(t, "models.")
+	if name == "" || !isAliasIdentStart(name[0]) {
+		return ""
+	}
+	for i := 1; i < len(name); i++ {
+		if !isAliasIdentByte(name[i]) {
+			return ""
+		}
+	}
+	return name
 }
 
 func stripCComments(s string) string {
@@ -146,26 +189,28 @@ func parseCStructField(stmt string) (typ, name string, ok bool) {
 		}
 		break
 	}
-	i := len(stmt)
-	for i > 0 && (stmt[i-1] == '_' || stmt[i-1] == ' ' || stmt[i-1] == '\t' || stmt[i-1] == '*' ||
-		(stmt[i-1] >= 'a' && stmt[i-1] <= 'z') || (stmt[i-1] >= 'A' && stmt[i-1] <= 'Z') || (stmt[i-1] >= '0' && stmt[i-1] <= '9')) {
-		i--
-	}
-	tail := strings.TrimSpace(stmt[i:])
-	if tail == "" {
+	// Split the declaration into the leading type tokens and the trailing
+	// declarator. A pointer marker may be attached to either side
+	// (`char *name`, `char* name`); reject malformed names such as `bad$name`
+	// instead of trimming to a valid suffix.
+	fields := strings.Fields(stmt)
+	if len(fields) < 2 {
 		return "", "", false
 	}
-	// Last identifier is the field name; anything before it is the type.
-	k := strings.LastIndexAny(tail, " \t")
-	if k < 0 {
+	decl := fields[len(fields)-1]
+	typ = strings.Join(fields[:len(fields)-1], " ")
+	for strings.HasPrefix(decl, "*") {
+		typ += " *"
+		decl = strings.TrimPrefix(decl, "*")
+	}
+	if decl == "" || !validGoIdent(decl) {
 		return "", "", false
 	}
-	name = strings.TrimSpace(tail[k+1:])
-	typ = strings.TrimSpace(tail[:k] + stmt[:i])
-	if name == "" || typ == "" {
+	typ = strings.TrimSpace(typ)
+	if typ == "" {
 		return "", "", false
 	}
-	return typ, name, true
+	return typ, decl, true
 }
 
 func cStructTypeName(t string) (string, bool) {

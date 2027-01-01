@@ -267,6 +267,7 @@ func stubSynthGateFull(body string, ev stubEvidence, strictSig bool) []string {
 	if _, ferr := goast.Emit("convert: stub synthesis", "package controller\n\n"+body); ferr != nil {
 		errs = append(errs, validate.TrimGoErrors(ferr.Error())...)
 	}
+	errs = append(errs, stubSingleDeclErrs(body, goName)...)
 	if strictSig {
 		want := ev.signature
 		if want == "" {
@@ -305,6 +306,29 @@ func dedupeErrs(errs []string) []string {
 		out = append(out, e)
 	}
 	return out
+}
+
+// stubSingleDeclErrs requires the synthesized body to be exactly one
+// top-level func with the fixed name — no extra functions, methods, types,
+// vars or imports that could hide panic/TODO/SQL behavior from the per-func
+// gates.
+func stubSingleDeclErrs(body, goName string) []string {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "stub.go", "package controller\n\n"+body, 0)
+	if err != nil {
+		return nil // parse errors are reported by goast.Emit
+	}
+	if len(f.Imports) > 0 {
+		return []string{"[signature] synthesized body must not declare imports — emit only the fixed Go func"}
+	}
+	if len(f.Decls) != 1 {
+		return []string{fmt.Sprintf("[signature] synthesized body must contain exactly one top-level Go func declaration, got %d declarations — no extra helpers, types, vars or consts", len(f.Decls))}
+	}
+	fd, ok := f.Decls[0].(*ast.FuncDecl)
+	if !ok || fd.Recv != nil || fd.Name == nil || fd.Name.Name != goName {
+		return []string{"[signature] synthesized body must be one plain func " + goName + "(...) — no receiver, method, type or var declaration"}
+	}
+	return nil
 }
 
 // parsedStubFuncSignature renders the first top-level func declaration's

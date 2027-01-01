@@ -540,7 +540,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		body, rejected, _, err := controllerBody(ctx, opts, res, svc, u, dbBodies, sr, ctrlFilePath)
 		if err != nil {
 			// Keep the last rejected output visible (commented, behind a
-			// panicking placeholder) — and on pre-LLM/view/prompt failures
+			// typed failure placeholder) — and on pre-LLM/view/prompt failures
 			// where no payload exists, still emit a deterministic placeholder
 			// so the method never vanishes.
 			wrote := appendRejectedController(ctx, opts, res, svc, u, ctrlFilePath, rejected, err)
@@ -697,8 +697,10 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			opts.Ledger.Set(u.ID, ledger.StatusAppended, "", relPath(opts.BaseDir, fnFilePath))
 			addMap(opts, res, u, []string{relPath(opts.BaseDir, fnFilePath)})
 		}
-		checkSQLFreeArtifacts(ctx, opts, res, dbFilePath, fnFilePath)
 	}
+	// SQL-free artifact scan runs for every generated controller/helper file,
+	// including service runs with no fn helpers.
+	checkSQLFreeArtifacts(ctx, opts, res, dbFilePath, fnFilePath)
 
 	// 4d. Accounting reconciliation: every planned controller/handler/db/
 	// interface unit must have a terminal ledger state and its method must
@@ -955,12 +957,13 @@ func controllerBody(ctx context.Context, opts Options, res *Result, svc *gen.Ser
 			return prompt, seamMessages(systemPrompt, prompt, prev, fixHintMethodBody, attemptNotes, opts.RetryRepair)
 		},
 		Extract: func(content string) string {
-			return ensureLegacyErrorCodes(repairControllerBody(ctx, u.Name, axisVar, content), fnErrorCodes(view.Source))
+			return repairControllerBody(ctx, u.Name, axisVar, content)
 		},
 		Gate: func(body string) []string {
 			verr := validateBody(opts, body)
 			verr = append(verr, requiredCallErrs(view.Source, body, receiverOf(opts))...)
 			verr = append(verr, controllerTuxedoErrs(body)...)
+			verr = append(verr, controllerSQLErrs(body)...)
 			verr = append(verr, txGateErrs(body, calls)...)
 			// Condition transparency (Workstream B): the empty-if reject
 			// is unconditional; the census gate runs only when the flow
@@ -1034,7 +1037,7 @@ Rules:
 - Call the database exclusively through the store signatures provided — exactly the parameters each signature shows, same count and order, once per legacy SQL statement, in the legacy order. Never write SQL anywhere (no raw strings, no string literals containing SQL).
 - Copy row struct field names character-exact from the definitions provided — never fuse names and never invent fields; a sql.NullString reads through its .String FIELD (no parentheses: row.X.String).
 - On a store error, follow the legacy failure path: set out-params to zero values when the legacy did, then return the legacy failure status (-1).
-- When the legacy logged an error code (S followed by digits) before failing, set the error-message out-param (when present) to a string containing that code; otherwise keep the code in a comment.
+- When the legacy logged an error code (S followed by digits) before failing, set the error-message out-param (when present) to a string containing that code; otherwise return an error whose text carries that code — never place the code only in a comment.
 - Legacy tpcall sites have no outbound Go convention here — return the legacy failure status (no TODO/FIXME/placeholder markers in accepted output).
 - String comparisons use double-quoted literals: flag == "Y", never 'Y'. No logging statements. Every declared local is used. Never drop a planned store/helper call and never leave placeholder/TODO markers; implement the legacy logic or return the explicit failure path. The method already ends with the legacy return — never fall off the end.`
 
@@ -1134,7 +1137,7 @@ func fnHelperBody(ctx context.Context, opts Options, res *Result, svc *gen.Servi
 			return prompt, seamMessages(fnHelperSystem, prompt, prev, fixHintMethod, attemptNotes, opts.RetryRepair)
 		},
 		Extract: func(content string) string {
-			return ensureLegacyErrorCodes(cleanBody(content), fnErrorCodes(view.Source))
+			return cleanBody(content)
 		},
 		Gate: func(body string) []string {
 			errs := fnHelperGate(body, h, structName, view.Source, receiverOf(opts))
@@ -1181,7 +1184,9 @@ func fnHelperGate(body string, h plan.FnHelper, structName, view, receiver strin
 	if _, ferr := goast.Emit("convert: fn helper", "package controller\n\n"+body); ferr != nil {
 		errs = append(errs, validate.TrimGoErrors(ferr.Error())...)
 	}
-	return append(errs, requiredCallErrs(view, body, receiver)...)
+	errs = append(errs, requiredCallErrs(view, body, receiver)...)
+	errs = append(errs, controllerSQLErrs(body)...)
+	return errs
 }
 
 // fnHelperDecl renders the prescribed method declaration for one helper:
@@ -1256,7 +1261,7 @@ func buildFnPrompt(h plan.FnHelper, structName, view, dbContract, rowContracts s
 			strings.Join(calls, ", ") + "\n\n")
 	}
 	if len(errCodes) > 0 {
-		sb.WriteString("Legacy error codes — EVERY listed code must appear somewhere in the method (error-message out-param text, else a comment naming the legacy code): " +
+		sb.WriteString("Legacy error codes — EVERY listed code must be carried on its failure path in error-message out-param text or returned error text (never only in a comment): " +
 			strings.Join(errCodes, ", ") + "\n\n")
 	}
 	if len(helpers) > 0 {
@@ -1491,10 +1496,15 @@ func placeholderFnHelperMethod(h plan.FnHelper, structName string, cause error) 
 	// construction — but oneLine keeps that a property of the renderer
 	// rather than a property of its current caller.
 	b.WriteString("\t// Reason: " + oneLine(cause.Error()) + "\n")
-	// Zero the out-params with their actual element type — a *string needs
-	// "", not the int zero 0 — so a caller that passes addresses gets
-	// defined values rather than whatever it held, matching the int-status
-	// contract the real bodies implement on their error paths.
+	b.WriteString(placeholderFnHelperTail(h))
+	return fnHelperDecl(h, structName) + " {\n" + b.String() + "}\n"
+}
+
+// placeholderFnHelperTail zeros out-params with their actual element type
+// and returns the type-correct failure/zero value for the helper signature —
+// never a bare panic or an int literal for a non-int return.
+func placeholderFnHelperTail(h plan.FnHelper) string {
+	var b strings.Builder
 	for _, p := range h.Params {
 		if !strings.HasPrefix(strings.TrimSpace(p.Type), "*") {
 			continue
@@ -1502,12 +1512,41 @@ func placeholderFnHelperMethod(h plan.FnHelper, structName string, cause error) 
 		elem := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(p.Type), "*"))
 		b.WriteString("\tif " + p.Name + " != nil {\n\t\t*" + p.Name + " = " + goZeroLiteral(elem) + "\n\t}\n")
 	}
-	if h.Return == "" {
-		b.WriteString("\treturn\n")
-	} else {
-		b.WriteString("\treturn -1\n")
+	b.WriteString("\t" + failureReturnStatement(h.Return) + "\n")
+	return b.String()
+}
+
+// failureReturnStatement renders a type-correct failure/zero return for a
+// helper signature: legacy int status -1, string "", pointer/slice/error nil,
+// named structs zero value, void return.
+func failureReturnStatement(ret string) string {
+	t := strings.TrimSpace(ret)
+	switch {
+	case t == "":
+		return "return"
+	case t == "string":
+		return `return ""`
+	case t == "bool":
+		return "return false"
+	case t == "error", t == "any", t == "interface{}":
+		return "return nil"
+	case strings.HasPrefix(t, "*"), strings.HasPrefix(t, "[]"), strings.HasPrefix(t, "map["),
+		strings.HasPrefix(t, "chan "), strings.HasPrefix(t, "func("):
+		return "return nil"
+	case t == "int", t == "int8", t == "int16", t == "int32", t == "int64":
+		return "return -1"
+	case t == "uint", t == "uint8", t == "uint16", t == "uint32", t == "uint64", t == "uintptr",
+		t == "byte", t == "rune", t == "float32", t == "float64", t == "complex64", t == "complex128":
+		return "return 0"
+	case t == "time.Time":
+		return "return time.Time{}"
+	default:
+		if strings.HasPrefix(t, "interface{") {
+			return "return nil"
+		}
+		// Named struct/alias zero value (e.g. models.Row{}).
+		return "return " + t + "{}"
 	}
-	return fnHelperDecl(h, structName) + " {\n" + b.String() + "}\n"
 }
 
 // goZeroLiteral renders a typed Go zero literal for placeholder out-params.
@@ -1553,16 +1592,15 @@ func appendRejectedFnHelper(ctx context.Context, opts Options, res *Result, svc 
 	}
 	structName := common.LowerFirst(svc.Mapping.Service) + "Controller"
 	if strings.TrimSpace(rejected) != "" {
-		body := rejectedBodyComment(h.GoName, rejected, cause) +
-			"\n\tpanic(\"tuxconv: " + h.GoName + " rejected — the commented output above is the last rejected attempt; fix the view or rerun\")"
-		method := fnHelperDecl(h, structName) + " {\n" + body + "\n}\n"
+		body := rejectedBodyComment(h.GoName, rejected, cause) + "\n" + placeholderFnHelperTail(h)
+		method := fnHelperDecl(h, structName) + " {\n" + body + "}\n"
 		wrote, err := writeFnArtifact(ctx, opts, res, svc, path, h.GoName, rejectedBlock(h.GoName, method))
 		if err != nil {
 			telemetry.Log(ctx).Warn("rejected helper output not kept", "unit", u.Name, "error", err.Error())
 		} else if wrote {
 			recordHelperPlaceholder(res, u.Name)
 			telemetry.Log(ctx).Info("rejected helper output kept commented", "unit", u.Name)
-			res.Warnings = append(res.Warnings, u.Name+" failed validation — the last rejected output is kept commented in fns.go (panicking placeholder)")
+			res.Warnings = append(res.Warnings, u.Name+" failed validation — the last rejected output is kept commented in fns.go (typed failure placeholder)")
 			return true
 		}
 	}
@@ -2499,7 +2537,7 @@ func writeControllerArtifact(ctx context.Context, opts Options, res *Result, svc
 }
 
 // appendRejectedController keeps a failed seam's last rejected output
-// visible: the output rides commented inside a panicking placeholder method
+// visible: the output rides commented inside a typed failure placeholder method
 // (the stub-and-carry-on posture of the fn stubs) instead of the method
 // disappearing. Best-effort: the unit still fails in the ledger, so resume
 // retries, and writeControllerArtifact replaces the placeholder when a
@@ -2507,7 +2545,7 @@ func writeControllerArtifact(ctx context.Context, opts Options, res *Result, svc
 func appendRejectedController(ctx context.Context, opts Options, res *Result, svc *gen.Service, u plan.Unit, path, rejected string, cause error) bool {
 	if strings.TrimSpace(rejected) != "" {
 		body := rejectedBodyComment(u.Name, rejected, cause) +
-			"\n\tpanic(\"tuxconv: " + u.Name + " rejected — the commented output above is the last rejected attempt; fix the view or rerun\")"
+			"\n\treturn nil, errors.New(\"tuxconv: " + u.Name + " rejected — the commented output above is the last rejected attempt; fix the view or rerun\")"
 		method, err := svc.RenderControllerMethod(u.Name, body)
 		if err != nil {
 			telemetry.Log(ctx).Warn("rejected output not kept", "unit", u.Name, "error", err.Error())
@@ -2518,7 +2556,7 @@ func appendRejectedController(ctx context.Context, opts Options, res *Result, sv
 			} else if wrote {
 				recordControllerPlaceholder(res, u.Name)
 				telemetry.Log(ctx).Info("rejected output kept commented", "unit", u.Name)
-				res.Warnings = append(res.Warnings, u.Name+" failed validation — the last rejected output is kept commented in the controller (panicking placeholder)")
+				res.Warnings = append(res.Warnings, u.Name+" failed validation — the last rejected output is kept commented in the controller (typed failure placeholder)")
 				return true
 			}
 		}

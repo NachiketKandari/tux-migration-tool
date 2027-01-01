@@ -487,16 +487,29 @@ func hasGeneratedPackages(tmp string) bool {
 			if p == tmp {
 				return nil
 			}
-			if filepath.Dir(p) == tmp && (d.Name() == "pkg" || d.Name() == "stubs" || strings.HasPrefix(d.Name(), ".")) {
+			if filepath.Dir(p) == tmp && (d.Name() == "stubs" || strings.HasPrefix(d.Name(), ".")) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if strings.HasSuffix(d.Name(), ".go") && !strings.HasSuffix(d.Name(), "_test.go") {
-			found = true
-			return filepath.SkipAll
+		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
 		}
-		return nil
+		rel, rerr := filepath.Rel(tmp, p)
+		if rerr != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		// Ignore only the gate's own support-stub roots, not a legitimate
+		// generated service tree that happens to live under pkg/ (many
+		// target modules place services at pkg/services/<name>).
+		if strings.HasPrefix(rel, "stubs/") ||
+			rel == "pkg/logger/logger.go" || rel == "pkg/utils/utils.go" ||
+			rel == "pkg/network/network.go" || rel == "pkg/repo/repo.go" {
+			return nil
+		}
+		found = true
+		return filepath.SkipAll
 	})
 	return found
 }
