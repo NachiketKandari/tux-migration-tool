@@ -169,6 +169,23 @@ paths:
   state: conversion_logs/state     # IR cache, re-indexed on mtime (Phase 2)
   staged: conversion_logs/_staged  # generated-code staging when paths.mainGo is empty
 
+server:                      # `tuxconv serve` HTTP API (docs/server-plan.md)
+  addr: "127.0.0.1:8080"     # listen address; non-loopback requires a token at startup
+  workDir: ""                # per-job workspaces; empty -> unique 0700 dir under os.TempDir()
+  authToken: ""              # literal local-dev bearer token (optional; prefer authTokenEnv;
+                             # gitignored working copy only — never commit a token)
+  authTokenEnv: ""           # env var NAME holding the bearer token; env wins over literal.
+                             # Named-but-unset with no literal is a startup error.
+  maxUploadBytes: 31457280   # 30 MiB total multipart upload (streamed, enforced)
+  maxFileBytes: 5242880      # 5 MiB per uploaded source file
+  maxFiles: 50               # max uploaded files / archive entries per job
+  maxZipUncompressedBytes: 125829120  # 120 MiB zip extraction cap
+  jobTimeoutSeconds: 300     # per-job subprocess timeout
+  syncTimeoutSeconds: 300    # `/api/v1/convert` synchronous wait before 202 job
+  maxConcurrent: 2           # bounded parallel conversion workers (extra jobs queue)
+  retentionMinutes: 60       # finished job workspaces older than this are pruned
+  allowLLM: false            # opt-in; false rejects useLLM=true with 400
+
 # Logs and audit are NOT configurable — `conversion_logs/logs/` and
 # `conversion_logs/audit/` are fixed conventions (move logs with the global
 # `-log-dir` flag). Everything the tool writes lands under `conversion_logs/`.

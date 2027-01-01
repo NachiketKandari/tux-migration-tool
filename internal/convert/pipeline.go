@@ -2580,14 +2580,48 @@ func addMap(opts Options, res *Result, u plan.Unit, targets []string) {
 // absPath resolves a plan unit's target path (an import path) to a file on
 // disk under the run's base directory: the module's first segment maps to
 // the base itself, so the same relative layout holds for the real target
-// service and the staged fallback.
+// service and the staged fallback. The resolved path must stay within base:
+// absolute targets, traversal segments, backslashes/control bytes, and any
+// cleaned result outside base are rejected with a clear error.
 func (o Options) absPath(base, targetPath string) (string, error) {
+	if targetPath == "" {
+		return "", fmt.Errorf("convert: empty target path")
+	}
+	if strings.HasPrefix(targetPath, "/") || filepath.IsAbs(targetPath) {
+		return "", fmt.Errorf("convert: target path %q must be relative, not absolute", targetPath)
+	}
+	if strings.ContainsAny(targetPath, "\\\x00") {
+		return "", fmt.Errorf("convert: target path %q contains invalid characters", targetPath)
+	}
+	for _, r := range targetPath {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("convert: target path %q contains control characters", targetPath)
+		}
+	}
+	for _, seg := range strings.Split(targetPath, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("convert: target path %q must not contain '..' segments", targetPath)
+		}
+	}
 	parts := strings.SplitN(targetPath, "/", 2)
 	rel := targetPath
 	if len(parts) == 2 {
 		rel = parts[1]
 	}
-	return filepath.Join(base, rel), nil
+	if rel == "" || rel == "." {
+		return "", fmt.Errorf("convert: target path %q does not name a file", targetPath)
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return "", fmt.Errorf("convert: resolve base directory %q: %w", base, err)
+	}
+	cleanBase := filepath.Clean(absBase)
+	joined := filepath.Clean(filepath.Join(cleanBase, filepath.FromSlash(rel)))
+	within, err := filepath.Rel(cleanBase, joined)
+	if err != nil || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) || filepath.IsAbs(within) || within == "." {
+		return "", fmt.Errorf("convert: target path %q escapes base directory %s", targetPath, cleanBase)
+	}
+	return joined, nil
 }
 
 func relPath(base, path string) string {

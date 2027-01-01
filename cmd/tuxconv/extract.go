@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -329,9 +330,30 @@ func logConfigRouting(ctx context.Context, cfg *config.Config, source string) {
 		"config", source,
 		"profile", m.Name,
 		"model", m.Model,
-		"api_base", m.APIBase,
+		"api_base", redactAPIBase(m.APIBase),
 		"key_source", keySource,
 	)
+}
+
+// redactAPIBase strips embedded userinfo, query strings and fragments before
+// an endpoint is logged — signed URLs or https://user:pass@host bases must
+// never leak credentials into logs.
+func redactAPIBase(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "invalid"
+	}
+	u.User = nil
+	if u.RawQuery != "" {
+		u.RawQuery = "REDACTED"
+	}
+	if u.Fragment != "" {
+		u.Fragment = "REDACTED"
+	}
+	return u.String()
 }
 
 func writeDirIR(ctx context.Context, cfg *config.Config, outPath string, files []*ir.File, inlineResults map[string]*inline.Result) error {

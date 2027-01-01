@@ -221,6 +221,7 @@ go run ./cmd/tuxconv walkreport <file|dir> [-controller dir] [-json] [-out path]
 go run ./cmd/tuxconv flow <file|dir> [-go] [-scenarios] [-scenarios-dir dir] [-out report.json]   # read-only flow trees: coverage, hints, draft
 go run ./cmd/tuxconv templates list|dump|verify [-dir <override dir>] [-out <export dir>] [-config path] [-force]
 go run ./cmd/tuxconv retrystats <audit-run-dir> [<audit-run-dir-B>]   # retry methodology A/B read-out
+go run ./cmd/tuxconv serve -config <yaml> [-addr addr] [-work-dir dir]   # long-running HTTP API (uploads, jobs, logs, zip archives)
 go run ./cmd/tuxconv version
 ```
 
@@ -371,6 +372,88 @@ calls` on converts, `llm key ok/missing` in the header via
 `GET /api/llm-status`) — an LLM-on run that stays fully `# deterministic`
 means no key resolves: export the key (or point `TUXCONV_CONFIG` at a yaml
 with the literal), restart the server, re-draft.
+
+## Built-in HTTP server (`tuxconv serve`)
+
+`tuxconv serve` is the single-binary server mode — no Node.js or separate
+server executable required. It exposes the conversion pipeline over HTTP,
+spawning the same `tuxconv` binary as a subprocess in an isolated per-job
+workspace. Jobs run deterministic-only (`-no-llm`) unless the server config
+explicitly opts in with `server.allowLLM: true` and the request sets
+`useLLM=true`.
+
+```bash
+go build -o tuxconv ./cmd/tuxconv
+cp configs/.tuxconv.example.yaml server.yaml   # edit server: section
+./tuxconv serve -config server.yaml
+# flags: -addr host:port, -work-dir dir (override the yaml)
+```
+
+The `server:` section of `.tuxconv.yaml` (see
+[`configs/.tuxconv.example.yaml`](configs/.tuxconv.example.yaml) for the
+documented defaults):
+
+```yaml
+server:
+  addr: "127.0.0.1:8080"      # non-loopback requires a resolved auth token
+  workDir: ""                 # empty -> unique private 0700 dir under os.TempDir()
+  authToken: ""               # literal local-dev bearer token (optional)
+  authTokenEnv: ""            # env var name; wins over authToken when set
+  maxUploadBytes: 31457280    # total multipart upload cap (30 MiB)
+  maxFileBytes: 5242880       # per uploaded source file (5 MiB)
+  maxFiles: 50                # uploaded files / archive entries per job
+  maxZipUncompressedBytes: 125829120  # zip extraction cap (120 MiB)
+  jobTimeoutSeconds: 300
+  syncTimeoutSeconds: 300
+  maxConcurrent: 2            # bounded conversion workers; extra jobs queue
+  retentionMinutes: 60        # finished jobs/workspaces pruned after this
+  allowLLM: false             # true permits per-request useLLM=true
+```
+
+**Auth:** if a token resolves (`authTokenEnv` first, then `authToken`), every
+endpoint except `GET /healthz` requires `Authorization: Bearer <token>`. A
+non-loopback `addr` (or bind) without a token is refused at startup, and a
+named `authTokenEnv` that is unset with no literal fallback is a startup
+error. Tokens are never logged.
+
+**API:**
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/healthz` | liveness (unauthenticated): `{"status":"ok","version":"..."}` |
+| `GET` | `/api/v1/version` | service/engine version, `allow_llm`, configured limits |
+| `POST` | `/api/v1/jobs` | upload multipart → `202` queued job JSON (`id`, `status`, …) |
+| `POST` | `/api/v1/convert` | sync shortcut: `?format=zip` (default) returns the zip when done, else `202` job after `syncTimeoutSeconds`; `?format=json` returns job JSON |
+| `GET` | `/api/v1/jobs/{id}` | poll job: `status` (`queued\|running\|done\|failed\|cancelled`), phase, LLM requested/effective/calls, files, mappings, artifacts, notes |
+| `GET` | `/api/v1/jobs/{id}/logs?tail=N` | captured child stdout/stderr tail (text/plain) |
+| `GET` | `/api/v1/jobs/{id}/archive` | zip download when done (`409` otherwise) |
+| `DELETE` | `/api/v1/jobs/{id}` | cancel if running, clean workspace, remove job |
+
+Multipart upload fields: repeated `files` (`.pc`/`.pcf`/`.spz`/`.spc`) or a
+single `archive` (`.zip`), repeated `mapping` (`.yaml`/`.yml`), optional
+`target` (`go|py|cs`, default `go`) and `useLLM` (`true|false`, default
+`false`). Uploads/zip entries are streamed under configured caps; unsafe
+names, dotfiles, traversal, symlinks and config/template files are rejected.
+
+```bash
+# async: upload, poll, fetch logs/archive
+JOB=$(curl -fsS -F files=@SVC_MIN_DML.pc -F mapping=@svc_dml.yaml \
+  http://127.0.0.1:8080/api/v1/jobs)
+ID=$(printf '%s' "$JOB" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+curl -fsS http://127.0.0.1:8080/api/v1/jobs/$ID
+curl -fsS "http://127.0.0.1:8080/api/v1/jobs/$ID/logs?tail=50"
+curl -fsS http://127.0.0.1:8080/api/v1/jobs/$ID/archive -o job.zip
+
+# sync: conversion result as a zip
+curl -fsS -F files=@SVC_MIN_DML.pc -F mapping=@svc_dml.yaml \
+  "http://127.0.0.1:8080/api/v1/convert?format=zip" -o out.zip
+```
+
+Downloaded/sync archives contain `converted/<generated files>`,
+`mapping/<mapping files>` and `summary.json`; raw logs, audit snapshots and
+uploaded inputs are excluded. Structured server logs cover server start/stop,
+requests, auth failures, job lifecycle, and engine command start/finish
+(exit code/duration), alongside per-job captured logs at the endpoint above.
 
 ## Run configuration (.tuxconv.yaml)
 

@@ -454,8 +454,37 @@ func bodyEnd(facts *scanner.SourceFacts, body scanner.FunctionDef) int {
 	return end
 }
 
+// SanitizeServiceName turns an untrusted batch service name (the legacy
+// c_ServiceName literal or the fallback file stem) into a single safe
+// Python/Go identifier usable as a module/file/path segment. Already-valid
+// identifiers are returned unchanged so normal outputs stay byte-identical;
+// every other rune becomes '_', a leading digit is prefixed with '_', and an
+// empty result falls back to "batch". Path separators, backslashes, dots,
+// whitespace, and control characters therefore cannot survive.
+func SanitizeServiceName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	s := b.String()
+	if s == "" {
+		return "batch"
+	}
+	if s[0] >= '0' && s[0] <= '9' {
+		s = "_" + s
+	}
+	return s
+}
+
 // serviceName resolves the batch's service name: the literal assigned to
-// c_ServiceName (strcpy/sprintf), else the file basename.
+// c_ServiceName (strcpy/sprintf), else the file basename. The result is
+// sanitized to a safe module/path segment because c_ServiceName is untrusted
+// source text.
 func serviceName(facts *scanner.SourceFacts, body scanner.FunctionDef, path string) string {
 	for _, c := range facts.Calls {
 		if c.Name != "strcpy" && c.Name != "sprintf" {
@@ -468,11 +497,11 @@ func serviceName(facts *scanner.SourceFacts, body scanner.FunctionDef, path stri
 			continue
 		}
 		if lit := firstQuoted(c.Args); lit != "" {
-			return lit
+			return SanitizeServiceName(lit)
 		}
 	}
 	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-	return strings.ToLower(base)
+	return SanitizeServiceName(strings.ToLower(base))
 }
 
 func firstQuoted(args string) string {

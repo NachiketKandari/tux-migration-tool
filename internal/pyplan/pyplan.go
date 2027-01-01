@@ -205,15 +205,16 @@ type Plan struct {
 // follows the rubric (simple → function DAL, stateful → repository); repo
 // forces the repository shape (BP-4).
 func Build(flow *batchflow.Flow, opts Options) *Plan {
+	service := batchflow.SanitizeServiceName(flow.ServiceName)
 	p := &Plan{
-		Module:       flow.ServiceName,
-		ServiceName:  flow.ServiceName,
-		ClassName:    common.CamelPy(flow.ServiceName) + "Service",
-		RepoName:     common.CamelPy(flow.ServiceName) + "Repository",
+		Module:       service,
+		ServiceName:  service,
+		ClassName:    common.CamelPy(service) + "Service",
+		RepoName:     common.CamelPy(service) + "Repository",
 		Shape:        flow.Shape,
 		DMLLoop:      opts.DMLLoop,
 		ChunkSize:    opts.ChunkSize,
-		LoggerName:   opts.LoggerPrefix + flow.ServiceName,
+		LoggerName:   opts.LoggerPrefix + service,
 		Entrypoint:   opts.Entrypoint,
 		Wrapper:      opts.Wrapper,
 		Flow:         flow,

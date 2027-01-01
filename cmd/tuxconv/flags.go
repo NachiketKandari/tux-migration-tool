@@ -28,4 +28,5 @@ var commandFlags = map[string][]string{
 	"flow":           {"out", "scenarios-dir", "config"},
 	"dbcheck":        {"config"},
 	"walkreport":     {"controller", "out", "config"},
+	"serve":          {"config", "addr", "work-dir"},
 }

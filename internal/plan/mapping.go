@@ -11,6 +11,7 @@ import (
 	"go/token"
 	"os"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
@@ -146,11 +147,11 @@ func LoadMapping(path string) (*Mapping, error) {
 	if err := dec.Decode(&m); err != nil {
 		return nil, fmt.Errorf("plan: parse mapping %s: %w", path, err)
 	}
-	if err := m.Validate(); err != nil {
-		return nil, fmt.Errorf("plan: %s: %w", path, err)
-	}
 	if m.Module == "" {
 		m.Module = m.Service
+	}
+	if err := m.Validate(); err != nil {
+		return nil, fmt.Errorf("plan: %s: %w", path, err)
 	}
 	return &m, nil
 }
@@ -171,8 +172,10 @@ func (m *Mapping) Validate() error {
 	if !token.IsIdentifier(m.Service) {
 		return fmt.Errorf("service %q is not a valid Go identifier", m.Service)
 	}
-	if m.Module != "" && !strings.HasPrefix(m.Module, strings.SplitN(m.Module, "/", 2)[0]) {
-		return fmt.Errorf("module %q is malformed", m.Module)
+	if m.Module != "" {
+		if err := validModulePath(m.Module); err != nil {
+			return err
+		}
 	}
 	if len(m.Endpoints) == 0 {
 		return fmt.Errorf("at least one endpoint must be mapped — the tool never invents endpoints (§4.2.8)")
@@ -253,12 +256,59 @@ func (m *Mapping) Validate() error {
 }
 
 // ImportPath returns the module path with the service folder appended when
-// the last segment is not already the service name.
+// the last segment is not already the service name. An empty module defaults
+// to the service name, mirroring LoadMapping, so a directly-constructed
+// Mapping still yields a relative import path (never a leading slash).
 func (m *Mapping) ImportPath(folder string) string {
-	if folder == "" || strings.HasSuffix(m.Module, "/"+folder) {
-		return m.Module
+	module := m.Module
+	if module == "" {
+		module = m.Service
 	}
-	return m.Module + "/" + folder
+	if folder == "" || strings.HasSuffix(module, "/"+folder) {
+		return module
+	}
+	return module + "/" + folder
+}
+
+// validModulePath validates a mapping module as a relative import path: each
+// slash-separated segment is a non-empty import-path element (letters, digits,
+// '-', '_', '~', or inner '.') with no leading/trailing dot, backslash,
+// whitespace, control character, or traversal segment. This is the prefix the
+// plan turns into output paths and Go import paths, so it must stay a clean
+// relative path.
+func validModulePath(module string) error {
+	if module == "" {
+		return fmt.Errorf("module must not be empty")
+	}
+	if strings.HasPrefix(module, "/") || strings.HasSuffix(module, "/") {
+		return fmt.Errorf("module %q must be a relative import path without leading or trailing slash", module)
+	}
+	if strings.ContainsRune(module, '\\') {
+		return fmt.Errorf("module %q must not contain backslashes", module)
+	}
+	for _, seg := range strings.Split(module, "/") {
+		if seg == "" {
+			return fmt.Errorf("module %q must not contain empty path segments", module)
+		}
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("module %q must not contain %q path segments", module, seg)
+		}
+		if strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".") {
+			return fmt.Errorf("module %q path segments must not start or end with '.'", module)
+		}
+		for _, r := range seg {
+			if unicode.IsControl(r) || unicode.IsSpace(r) {
+				return fmt.Errorf("module %q must not contain whitespace or control characters", module)
+			}
+			// ASCII-only, mirroring Go module import-path rules; this string
+			// becomes both an import path and a directory name.
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' || r == '~' {
+				continue
+			}
+			return fmt.Errorf("module %q contains invalid character %q", module, r)
+		}
+	}
+	return nil
 }
 
 // validEntryName enforces the dir-mode source reference: a bare Pro*C file
@@ -267,6 +317,11 @@ func (m *Mapping) ImportPath(folder string) string {
 func validEntryName(name string) error {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 		return fmt.Errorf("source %q must be a bare %s file name", name, common.ProcSourceLabel())
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("source %q must not contain control characters", name)
+		}
 	}
 	if !common.IsProcSource(name) {
 		return fmt.Errorf("source %q must end in one of %s", name, common.ProcSourceLabel())

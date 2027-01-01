@@ -76,6 +76,7 @@ func main() {
 		"templates":      runTemplates,
 		"dbcheck":        runDBCheck,
 		"walkreport":     runWalkreport,
+		"serve":          runServe,
 	}
 	run, ok := commands[rest[0]]
 	switch {
@@ -258,6 +259,10 @@ Available Commands:
                code (-controller DIR, default the staged tree). Read-only;
                never calls an LLM. -json / -out for the machine form, -strict
                to fail on a finding
+  serve        Serve the HTTP API: tuxconv serve -config <yaml> [-addr addr]
+               [-work-dir dir]. Long-running server mode with job uploads,
+               polling, logs and archive downloads; -addr and -work-dir
+               override the server: section of the config
   version      Print version information
 
 `)

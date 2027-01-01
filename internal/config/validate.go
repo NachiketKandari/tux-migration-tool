@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -77,6 +78,9 @@ func (c *Config) Validate() error {
 		u, err := url.Parse(m.APIBase)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("models[%d].apiBase %q is not a valid http(s) URL", i, m.APIBase)
+		}
+		if u.User != nil {
+			return fmt.Errorf("models[%d].apiBase must not embed credentials; use apiKeyEnv instead", i)
 		}
 		// No apiKeyEnv/apiKey is a deliberate keyless endpoint; a *named*
 		// env var that is unset with no literal fallback errors at
@@ -177,6 +181,49 @@ func (c *Config) Validate() error {
 	}
 	if time.Duration(c.Database.ConnMaxLifetime) < 0 {
 		return fmt.Errorf("database.connMaxLifetime must not be negative")
+	}
+	if err := ValidateServer(c.Server); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ValidateServer enforces the server section's numeric/addr invariants. Token
+// resolution and the loopback/token startup rule live in internal/server so a
+// config file can load cleanly without requiring the named env var at load
+// time (the stock loopback config has no token at all).
+func ValidateServer(s ServerConfig) error {
+	if strings.TrimSpace(s.Addr) == "" {
+		return fmt.Errorf("server.addr must not be empty")
+	}
+	if _, _, err := net.SplitHostPort(strings.TrimSpace(s.Addr)); err != nil {
+		return fmt.Errorf("server.addr %q must be host:port: %w", s.Addr, err)
+	}
+	for _, bad := range []struct {
+		name string
+		v    int64
+	}{
+		{"server.maxUploadBytes", s.MaxUploadBytes},
+		{"server.maxFileBytes", s.MaxFileBytes},
+		{"server.maxZipUncompressedBytes", s.MaxZipUncompressedBytes},
+	} {
+		if bad.v <= 0 {
+			return fmt.Errorf("%s must be positive, got %d", bad.name, bad.v)
+		}
+	}
+	for _, bad := range []struct {
+		name string
+		v    int
+	}{
+		{"server.maxFiles", s.MaxFiles},
+		{"server.jobTimeoutSeconds", s.JobTimeoutSeconds},
+		{"server.syncTimeoutSeconds", s.SyncTimeoutSeconds},
+		{"server.maxConcurrent", s.MaxConcurrent},
+		{"server.retentionMinutes", s.RetentionMinutes},
+	} {
+		if bad.v <= 0 {
+			return fmt.Errorf("%s must be positive, got %d", bad.name, bad.v)
+		}
 	}
 	return nil
 }

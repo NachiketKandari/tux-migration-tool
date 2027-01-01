@@ -83,6 +83,29 @@ func Default() *Config {
 		Paths:       DefaultPaths(),
 		Batchpy:     DefaultBatchpy(),
 		Convert:     Convert{FlowDraft: ptrb(true)},
+		Server:      DefaultServer(),
+	}
+}
+
+// DefaultServer returns the stock HTTP server configuration (the `tuxconv
+// serve` mode, docs/server-plan.md): loopback-only by default, no token,
+// deterministic-only unless allowLLM is explicitly opted in, and conservative
+// upload/timeout/concurrency limits.
+func DefaultServer() ServerConfig {
+	return ServerConfig{
+		Addr:                    "127.0.0.1:8080",
+		WorkDir:                 "",
+		AuthToken:               "",
+		AuthTokenEnv:            "",
+		MaxUploadBytes:          31457280, // 30 MiB total upload
+		MaxFileBytes:            5242880,  // 5 MiB per source file
+		MaxFiles:                50,
+		MaxZipUncompressedBytes: 125829120, // 120 MiB zip extraction cap
+		JobTimeoutSeconds:       300,
+		SyncTimeoutSeconds:      300,
+		MaxConcurrent:           2,
+		RetentionMinutes:        60,
+		AllowLLM:                false,
 	}
 }
 
@@ -134,20 +157,44 @@ func Load(path string) (*Config, error) {
 
 // Config is the root schema of .tuxconv.yaml.
 type Config struct {
-	Run         Run         `yaml:"run"`
-	Models      []Model     `yaml:"models"`
-	Retrieval   Retrieval   `yaml:"retrieval"`
-	Elision     Elision     `yaml:"elision"`
-	Concurrency Concurrency `yaml:"concurrency"`
-	ValidateCfg ValidateCfg `yaml:"validate"`
-	DB          DB          `yaml:"db"`
-	Database    Database    `yaml:"database"`
-	Convert     Convert     `yaml:"convert"`
-	Buffers     Buffers     `yaml:"buffers"`
-	Paths       Paths       `yaml:"paths"`
-	Batchpy     Batchpy     `yaml:"batchpy"`
-	Convertcs   Convertcs   `yaml:"convertcs"`
-	Templates   Templates   `yaml:"templates"`
+	Run         Run          `yaml:"run"`
+	Models      []Model      `yaml:"models"`
+	Retrieval   Retrieval    `yaml:"retrieval"`
+	Elision     Elision      `yaml:"elision"`
+	Concurrency Concurrency  `yaml:"concurrency"`
+	ValidateCfg ValidateCfg  `yaml:"validate"`
+	DB          DB           `yaml:"db"`
+	Database    Database     `yaml:"database"`
+	Convert     Convert      `yaml:"convert"`
+	Buffers     Buffers      `yaml:"buffers"`
+	Paths       Paths        `yaml:"paths"`
+	Batchpy     Batchpy      `yaml:"batchpy"`
+	Convertcs   Convertcs    `yaml:"convertcs"`
+	Templates   Templates    `yaml:"templates"`
+	Server      ServerConfig `yaml:"server"`
+}
+
+// ServerConfig configures the long-running HTTP server (`tuxconv serve`).
+// Auth token resolution happens at server startup: authTokenEnv (trimmed) wins
+// over the literal authToken; naming an unset env var with no literal fallback
+// is a startup error. A non-loopback addr requires a resolved token.
+type ServerConfig struct {
+	Addr         string `yaml:"addr"`
+	WorkDir      string `yaml:"workDir"`
+	AuthToken    string `yaml:"authToken"`
+	AuthTokenEnv string `yaml:"authTokenEnv"`
+
+	MaxUploadBytes          int64 `yaml:"maxUploadBytes"`
+	MaxFileBytes            int64 `yaml:"maxFileBytes"`
+	MaxFiles                int   `yaml:"maxFiles"`
+	MaxZipUncompressedBytes int64 `yaml:"maxZipUncompressedBytes"`
+
+	JobTimeoutSeconds  int `yaml:"jobTimeoutSeconds"`
+	SyncTimeoutSeconds int `yaml:"syncTimeoutSeconds"`
+	MaxConcurrent      int `yaml:"maxConcurrent"`
+	RetentionMinutes   int `yaml:"retentionMinutes"`
+
+	AllowLLM bool `yaml:"allowLLM"`
 }
 
 // Templates carries the user template overlay (the user-tunable template
