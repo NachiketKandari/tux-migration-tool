@@ -1,6 +1,8 @@
 # Deterministic TODO Resolution Plan
 
-Status: **proposed** (2027-01-02, code state `43e92bb`).
+Status: **partially implemented** (2027-01-02; baseline code state `43e92bb`,
+first push landed at `214ff37`). W0–W2 plus integration follow-ups are
+implemented and measured below; W3–W7 remain open.
 Scope: deterministic (`-no-llm`) controller and fn-helper gaps only; excludes
 the LLM completion seam, Tuxedo runtime, and a schema/type-system redesign.
 All counts are from the gitignored local verification runs at `43e92bb` and
@@ -221,3 +223,84 @@ External seams and tpcall placeholders remain explicit by design.
   fixtures (zero unclassified shapes).
 - `internal/sqlchk/compare_test.go` / `normalize_test.go` if array-bind
   modeling is added (separate W6+/future feature).
+
+## Implementation status: first push (2027-01-02, HEAD `214ff37`)
+
+### Landed
+
+- **W0 complete.** The remaining unclassified TODO shapes are registered on
+  existing reason codes, the generated tpcall package comment no longer emits
+  a marker-string false positive, and `walkreport` now reports occurrences
+  alongside exact-message and normalized message-shape uniqueness/repeats
+  (`total`, `unique_messages`, `repeat_occurrences`, etc.). The shape counter
+  is explicitly a deterministic message-shape grouping, not a semantic
+  dataflow root-cause analysis.
+- **W1 complete (W1a + W1b).** `isErrOpLoop` now requires a counted `for` loop
+  whose direct child checks an indexed result slot; it no longer recurses
+  through nested business branches. Elidable hints cannot drop a subtree that
+  carries planned store/helper events; unmappable constructs record a gap and
+  calls remain omitted (never hoisted). C counted loops render for literal,
+  resolved-`#define`, and proven `Foccur`/request-slice bounds; empty-header
+  `for(;;)` renders only with non-empty work; ambiguous/multi-variant fetch
+  loop captures resolve by the FETCH cursor name and otherwise become an
+  explicit loop gap instead of ranging over an arbitrary store capture.
+- **W2 complete (plus integration follow-ups).** Added simple declaration
+  initializers, address-escape invalidation, assignment-aware derived locals in
+  predicates, typed row/scalar producers, `strncmp(..., N)` →
+  `strings.HasPrefix` only when `N == len(literal)`, explicit refusal of
+  `strcmp(x, NULL)`, SQLCODE policy-arm coverage, loop-scoped repeated request
+  element resolution (`request.Field[loopVar]` only when the rendered loop is
+  bounded by the same repeated field and the host's latest dominating `Fget32`
+  read uses the same field/index), chain-scoped else derivation (a standalone
+  preceding `if` no longer contaminates the chain), numeric type inference for
+  header-declared hosts with numeric SQL/default or arithmetic-assignment
+  evidence, and simplification of provably tautological `!=`/`!=` disjunctions
+  to `true` (avoiding go-vet suspect-or failures while preserving semantics).
+  Assignment resolution now lets a dominating in-body assignment over a
+  fetched host (for example `counter = counter + 1`) override the raw read
+  producer.
+- Synthetic regression coverage was added/extended in
+  `internal/flow/patterns_test.go`, `internal/gen/detflow_loop_test.go`,
+  `internal/gen/detflow_loop_scope_test.go`,
+  `internal/gen/detcond_policy_test.go`, and
+  `internal/gen/det_regression_fixtures_test.go`; local-only fixtures were
+  updated where literal `for` loops are now intentionally renderable.
+- Deterministic verification at `214ff37`: all three service runs exit 0,
+  `compile_ok=true`, staged trees are byte-identical on rerun, and `walkreport`
+  reports zero unclassified shapes. Strict `walkreport` passes for Service A
+  and Service C; Service B's only strict finding is the declared tpcall
+  placeholder boundary.
+
+### Measured result vs baseline (`43e92bb` → `214ff37`)
+
+| Service | Baseline TODO occurrences | Final TODO occurrences | Final breakdown |
+|---|---:|---:|---|
+| Service A | 10 | 8 | 1 kept-read + 3 unresolved-helper boundary + 4 semantic |
+| Service B | 289 | 56 | 31 kept-read + 4 tpcall boundary + 2 unresolved-helper + 19 semantic |
+| Service C | 110 | 107 | 10 kept-read + 4 unresolved-helper + 93 semantic |
+| **Combined** | **409** | **171** | **42 informational + 13 declared boundary + 116 semantic** |
+
+Semantic TODO occurrences therefore drop from 382 to 116 (about 70%); raw
+occurrence total drops 58%. Service B drops from 289 to 56 (mostly because the
+large previously omitted loop/branch chain now renders and its producers feed
+store arguments). Service C is the main remaining opportunity: its 93 semantic
+occurrences are dominated by unrendered cursor-variant guards, helper-argument
+gaps, and response-shaping gaps (W3–W5), which were intentionally not part of
+the minimum first push.
+
+### Deliberately deferred / observations
+
+- W3 (full cursor selector guard-path mapping/real disjoint chain), W4
+  (helper return/out-param and derived-expression provenance), W5
+  (response-shaping completion/cardinality redesign), W6 (boundary-code
+  polish), and W7 (reporting-only duplicate consolidation) remain open.
+- The raw combined count is still above the earlier post-W1–W5 estimate
+  because Service C was largely untouched; the plan's expected range assumed
+  W3–W5 as well. No duplicate-comment consolidation was counted as resolution.
+- `strcmp(x, NULL)` remains an explicit refusal because in C it is undefined
+  behavior rather than an emptiness check; `strncmp` lengths other than the
+  literal's exact byte length remain refused.
+- Hosts declared only in included headers are typed only when source facts
+  prove numeric kind; otherwise predicates keep the explicit gap rather than
+  guessing.
+
