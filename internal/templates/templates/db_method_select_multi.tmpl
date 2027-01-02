@@ -12,7 +12,7 @@ func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context{{if 
 
 	err := {{if .TxParam}}tx{{else}}{{.Receiver}}.db{{end}}.SelectContext({{.CtxName}}, &{{.VarName}}, query{{if .ArgList}}, {{.ArgList}}{{end}})
 	if err != nil {
-		logger.Log({{.CtxName}}).Debug(fmt.Sprintf("err: %s", err))
+		logger.Log({{.CtxName}}).Error("Error executing query", zap.Error(err))
 		return nil, err
 	}
 

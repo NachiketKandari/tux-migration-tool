@@ -150,6 +150,7 @@ examples/
 !internal/gen/p0_deterministic_test.go
 !internal/gen/rowshape_test.go
 !internal/gen/small_correctness_test.go
+!internal/gen/sqlformat_render_test.go
 !internal/gen/txspan_controlflow_test.go
 !internal/ir/cursor_variants_test.go
 !internal/ir/occurrence_test.go
@@ -160,7 +161,9 @@ examples/
 !internal/plan/mapping_test.go
 !internal/sqlchk/normalize_test.go
 !internal/sqltext/alias_test.go
+!internal/sqltext/format_test.go
 !internal/templates/specs_test.go
+!internal/templates/logging_policy_test.go
 !internal/validate/validate_test.go
 !internal/walkreport/accounting_test.go
 !internal/walkreport/walkreport_p0_test.go

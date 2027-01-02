@@ -34,7 +34,7 @@ func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context, tx 
 	{{- else -}}
 	if err != nil {
 	{{- end}}
-		logger.Log({{.CtxName}}).Error("Error: ", zap.Any("err: ", err))
+		logger.Log({{.CtxName}}).Error("Error executing query", zap.Error(err))
 	{{- if .RowType}}
 		return nil, err
 	{{- else}}

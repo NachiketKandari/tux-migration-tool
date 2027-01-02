@@ -18,5 +18,6 @@ func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context{{ran
 		return {{if .Returning}}{{.SuccessReturn}}{{else}}nil{{end}}
 	}
 
+	logger.Log({{.CtxName}}).Error("no rows affected", zap.Error(sql.ErrNoRows))
 	return {{.ZeroRowsReturn}}
 }

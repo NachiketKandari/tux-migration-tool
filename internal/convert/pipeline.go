@@ -1022,6 +1022,7 @@ STORE: every c.store.* call once, exact params/order, captured; c.<Name>(...) ge
 FIELDS: verbatim struct/row names; sql.NullString via .String; shape every listed response field.
 LITERALS Go-only: "Y" never 'Y'; 0 never '\0'; == never =.
 ERRORS: check every err; end each path return data, err / return nil, err; variable messages use errors.New(msg); never swallow errors; preserve listed legacy error codes and validation/presence guards.
+LOGGING: never emit logging statements in controller bodies or log errors returned from lower layers — return the error; DB/store methods own DB error logging.
 LEGACY MAP (intent): Fadd32 → append shaped rows; tpreturn(TPSUCCESS) → return data, err; error legs → return nil + S-code; CLOSE/SETNULL/SETLEN/MEMSET/buffer-math/userlog → drop; session prologue (Fget32/chk_sssn/tpalloc) → drop. Never emit tpreturn/tpalloc/Fadd32/Fget32/errlog/userlog/EXEC SQL/FBFR32/unsafe.
 FLOW: same loops/branches/order; typed stub seams use exact signatures.`
 

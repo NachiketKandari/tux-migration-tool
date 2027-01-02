@@ -130,6 +130,7 @@ SIGNATURE: ctx, request, named returns data and err; never req/resp/Response or 
 INPUTS request.<Field> only. STORE: every shown c.store.* once, exact params/order, captured; c.<Name>(...) helpers as shown; no other c.* calls; never SQL.
 FIELDS verbatim; sql.NullString via .String. LITERALS Go-only: "Y" never 'Y'; 0 never '\0'; == never =.
 ERRORS: check every err; variable messages errors.New(msg), never fmt.Errorf(variable); return only where this fragment shows it, else fall through; never swallow errors or panic; never emit TODO/FIXME/placeholder markers.
+LOGGING: never emit logging statements or log errors returned from lower layers — return the error; DB/store methods own DB error logging.
 JOINTS: a closing brace closes an earlier fragment's block; reuse listed earlier locals, never redeclare; := only on first use here.
 LEGACY MAP (intent): Fadd32 → append shaped rows; tpreturn(TPSUCCESS) → return data, err where shown; error legs → return nil + S-code; CLOSE/SETNULL/SETLEN/MEMSET/userlog → drop; session prologue → drop. Never emit tpreturn/tpalloc/Fadd32/Fget32/errlog/userlog/EXEC SQL/FBFR32/unsafe.
 FLOW: same loops/branches/order; every shown store call appears under its condition.`
@@ -145,7 +146,7 @@ KEEP: every shown c.store.* once, same condition/order/params, captured; c.<Name
 UNIFY: one declaration per local (reuse earlier, := first use only); brace joints join cleanly; never shadow data/err.
 SIGNATURE: c, request, data and err; return nil, err on error paths, data, err on success where shown, else fall through.
 LEGACY MAP (intent): Fadd32 → append shaped rows; tpreturn(TPSUCCESS) → return data, err; error legs → return nil + S-code; CLOSE/SETNULL/buffer bookkeeping/userlog → drop. Never emit tpreturn/tpalloc/Fadd32/Fget32/errlog/userlog/EXEC SQL/FBFR32/unsafe.
-FIELDS verbatim; sql.NullString via .String. LITERALS Go-only: "Y", 0 for '\0' (never '\0'), ==. Check every error; variable messages errors.New(msg), never fmt.Errorf(variable); never swallow errors, panic, TODO/FIXME/placeholder markers.`
+FIELDS verbatim; sql.NullString via .String. LITERALS Go-only: "Y", 0 for '\0' (never '\0'), ==. Check every error; variable messages errors.New(msg), never fmt.Errorf(variable); never swallow errors, panic, TODO/FIXME/placeholder markers. LOGGING: never emit logging statements or duplicate lower-layer error logs — return the error; DB/store methods own DB error logging.`
 
 // sliceScanner tracks brace/string/comment state across the flattened view's
 // lines so statement boundaries land only at true depth-0 statement ends —

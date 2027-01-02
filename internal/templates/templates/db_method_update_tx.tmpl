@@ -12,7 +12,7 @@ func ({{.Receiver}} *{{.StoreType}}) {{.Name}}({{.CtxName}} context.Context, tx 
 	count, _ := result.RowsAffected()
 
 	if count == 0 {
-		logger.Log({{.CtxName}}).Error(sql.ErrNoRows.Error())
+		logger.Log({{.CtxName}}).Error("no rows affected", zap.Error(sql.ErrNoRows))
 		return {{.ZeroRowsReturn}}
 	}
 
