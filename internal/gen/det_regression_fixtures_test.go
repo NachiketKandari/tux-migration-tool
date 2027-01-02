@@ -48,12 +48,13 @@ func synParseFnHelper(body string) error {
 const synGateUnrenderableSrc = `void SVC_GATE(TPSVCINFO *rqst) {
 	char c_mode;
 	long i;
+	long l_count;
 	FBFR32 *ptr_fml_Ibuffer;
 	FBFR32 *ptr_fml_Obuffer;
 	Fget32(ptr_fml_Ibuffer, FML_MODE_FLG, 0, &c_mode, 0);
 	if (c_mode == 'A') {
 		EXEC SQL SELECT B INTO :sql_b FROM T_B WHERE X = 1;
-		for (i = 0; i < 3; i++) {
+		for (i = 0; i < l_count; i++) {
 			EXEC SQL SELECT A INTO :sql_a FROM T_A WHERE X = 1;
 		}
 		Fadd32(ptr_fml_Obuffer, FML_PRODUCT_B, &sql_b, 0);
@@ -88,12 +89,13 @@ const synHelperLeakSrc = `void SVC_LEAK(TPSVCINFO *rqst) {
 	char c_acc[12];
 	long l_qty;
 	long i;
+	long l_count;
 	FBFR32 *ptr_fml_Ibuffer;
 	FBFR32 *ptr_fml_Obuffer;
 	Fget32(ptr_fml_Ibuffer, FML_MODE_FLG, 0, &c_mode, 0);
 	Fget32(ptr_fml_Ibuffer, FML_ACCT_REF, 0, c_acc, 0);
 	if (c_mode == 'A') {
-		for (i = 0; i < 3; i++) {
+		for (i = 0; i < l_count; i++) {
 			i_ret = fn_fill(c_ServiceName, c_acc, &l_qty, c_errmsg);
 		}
 		Fadd32(ptr_fml_Obuffer, FML_QTY, &l_qty, 0);
@@ -179,11 +181,12 @@ int fn_drop(char *c_id)
 const synTxDroppedSrc = `void SVC_TX(TPSVCINFO *rqst) {
 	char c_mode;
 	long i;
+	long l_count;
 	FBFR32 *ptr_fml_Ibuffer;
 	FBFR32 *ptr_fml_Obuffer;
 	Fget32(ptr_fml_Ibuffer, FML_MODE_FLG, 0, &c_mode, 0);
 	if (c_mode == 'A') {
-		for (i = 0; i < 3; i++) {
+		for (i = 0; i < l_count; i++) {
 			EXEC SQL UPDATE T_A SET V = 1 WHERE X = 1;
 		}
 		Fadd32(ptr_fml_Obuffer, FML_DONE_FLG, 1, 0);

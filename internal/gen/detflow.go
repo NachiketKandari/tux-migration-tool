@@ -2,7 +2,9 @@ package gen
 
 import (
 	"fmt"
+	"go/token"
 	"sort"
+	"strconv"
 	"strings"
 
 	"tux-migration-tool/internal/flow"
@@ -666,11 +668,11 @@ func (r *detFlowRenderer) renderBranchChain(chain []*detItem, indent string) str
 			}
 			continue
 		}
-		if r.hints[n.Line] != "" && elidableHints[r.hints[n.Line]] {
+		if r.hints[n.Line] != "" && elidableHints[r.hints[n.Line]] && !r.shouldRecordGap(it) {
 			r.elided++
 			continue
 		}
-		if r.sqlCovered[n] {
+		if r.sqlCovered[n] && !r.shouldRecordGap(it) {
 			r.rendered++
 			r.renderedLines[n.Line] = true
 			continue
@@ -726,23 +728,27 @@ func (r *detFlowRenderer) renderBranchChain(chain []*detItem, indent string) str
 func (r *detFlowRenderer) renderLoop(it *detItem, indent string) string {
 	n := it.node
 	r.total++
-	if r.hints[n.Line] != "" && elidableHints[r.hints[n.Line]] {
+	if r.hints[n.Line] != "" && elidableHints[r.hints[n.Line]] && !r.shouldRecordGap(it) {
 		r.elided++
 		return ""
 	}
 	if r.isFetchLoop(n) {
 		capture := r.fetchCapture(n)
 		if capture == "" {
-			r.recordGap(n, "loop")
+			// The fetch query's store call may already have been emitted at
+			// the wrapper/root scope (multi-variant cursor dispatch). When no
+			// planned work remains inside the loop, the loop is accounted for
+			// without inventing a range variable or reporting a false gap.
+			if r.shouldRecordGap(it) {
+				r.recordGap(n, "loop")
+				return ""
+			}
+			r.rendered++
+			r.renderedLines[n.Line] = true
 			return ""
 		}
+		snap := r.snapshotState()
 		body := r.renderItems(it.children, indent+"\t")
-		r.rendered++
-		r.renderedLines[n.Line] = true
-		if body == "" {
-			// The store read's capture + shaping range owns the iteration.
-			return ""
-		}
 		captured := false
 		for dc := range r.emittedCalls {
 			if dc != nil && dc.capture == capture && capture != "" {
@@ -750,17 +756,31 @@ func (r *detFlowRenderer) renderLoop(it *detItem, indent string) string {
 				break
 			}
 		}
-		if capture != "" && !captured {
+		if !captured {
 			// The read that would declare the capture was omitted/not
-			// emitted; keep the loop's body without an undeclared range
-			// variable so the method still compiles.
-			return body
+			// emitted. Never leave its loop body hoisted without the range:
+			// roll back any speculative emissions, then record the loop gap
+			// (or count it rendered when no planned work remains inside).
+			r.restoreState(snap)
+			if r.shouldRecordGap(it) {
+				r.recordGap(n, "loop")
+				return ""
+			}
+			r.rendered++
+			r.renderedLines[n.Line] = true
+			return ""
+		}
+		r.rendered++
+		r.renderedLines[n.Line] = true
+		if body == "" {
+			// The store read's capture + shaping range owns the iteration.
+			return ""
 		}
 		usesRow := strings.Contains(body, "row.")
 		// A producer resolved inside the loop names the row slice capture
 		// (`rows.Field`); rewrite it to the range row variable so the body
 		// indexes the row, not the slice.
-		if capture != "" && strings.Contains(body, capture+".") {
+		if strings.Contains(body, capture+".") {
 			body = strings.ReplaceAll(body, capture+".", "row.")
 			usesRow = true
 		}
@@ -768,9 +788,11 @@ func (r *detFlowRenderer) renderLoop(it *detItem, indent string) string {
 		if usesRow {
 			clause = "for _, row := range " + capture + " {"
 		}
+		r.renderedBodies++
 		return indent + clause + "\n" + body + indent + "}\n"
 	}
-	if n.Sub == "while" {
+	switch n.Sub {
+	case "while":
 		cond := ""
 		tr := strings.TrimSpace(n.Cond)
 		if tr != "1" {
@@ -797,9 +819,394 @@ func (r *detFlowRenderer) renderLoop(it *detItem, indent string) string {
 			return indent + "for {\n" + body + indent + "}\n"
 		}
 		return indent + "for " + cond + " {\n" + body + indent + "}\n"
+	case "for":
+		return r.renderForLoop(n, it, indent)
 	}
 	r.recordGap(n, "loop")
 	return ""
+}
+
+// detForHeader is a parsed C for-loop header in the conservative subset the
+// deterministic renderer can project to Go without guessing.
+type detForHeader struct {
+	infinite bool
+	initVar  string
+	start    string
+	cmpOp    string
+	bound    string // raw right-hand bound token, resolved against facts below
+}
+
+// renderForLoop renders C counted and empty-header for loops. Anything
+// outside the recognized subset records an R-CONTROL-FLOW-NOT-RENDERED gap
+// instead of guessing a bound or step; calls inside an unrenderable loop stay
+// omitted (never hoisted).
+func (r *detFlowRenderer) renderForLoop(n *flow.Node, it *detItem, indent string) string {
+	hdr, ok := parseDetForHeader(n.Cond)
+	if !ok {
+		r.recordGap(n, "loop")
+		return ""
+	}
+	if hdr.infinite {
+		body := r.renderItems(it.children, indent+"\t")
+		if body == "" {
+			r.rendered++
+			r.renderedLines[n.Line] = true
+			return ""
+		}
+		r.rendered++
+		r.renderedLines[n.Line] = true
+		r.renderedBodies++
+		return indent + "for {\n" + body + indent + "}\n"
+	}
+	bound, ok := r.resolveForBound(hdr.bound, n)
+	if !ok {
+		r.recordGap(n, "loop")
+		return ""
+	}
+	body := r.renderItems(it.children, indent+"\t")
+	if body == "" {
+		// Transliterable loop with no planned work: emit no empty for.
+		r.rendered++
+		r.renderedLines[n.Line] = true
+		return ""
+	}
+	r.rendered++
+	r.renderedLines[n.Line] = true
+	r.renderedBodies++
+	return indent + "for " + hdr.initVar + " := " + hdr.start + "; " +
+		hdr.initVar + " " + hdr.cmpOp + " " + bound + "; " + hdr.initVar + "++ {\n" +
+		body + indent + "}\n"
+}
+
+// parseDetForHeader parses `init;cond;post` in the recognized subset:
+// `i = <non-negative literal>; i < bound; i++` (also ++i and i += 1),
+// plus the empty-header infinite loop `for (;;)`.
+func parseDetForHeader(cond string) (detForHeader, bool) {
+	h := compactDetHeader(cond)
+	if h == "" {
+		return detForHeader{infinite: true}, true
+	}
+	parts := detSplitTopLevel(h, ';')
+	if len(parts) != 3 {
+		return detForHeader{}, false
+	}
+	if parts[0] == "" && parts[1] == "" && parts[2] == "" {
+		return detForHeader{infinite: true}, true
+	}
+	if parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return detForHeader{}, false
+	}
+	initVar, start, ok := parseDetForInit(parts[0])
+	if !ok {
+		return detForHeader{}, false
+	}
+	cmpOp, bound, ok := parseDetForCond(parts[1], initVar)
+	if !ok {
+		return detForHeader{}, false
+	}
+	if !parseDetForPost(parts[2], initVar) {
+		return detForHeader{}, false
+	}
+	return detForHeader{initVar: initVar, start: start, cmpOp: cmpOp, bound: bound}, true
+}
+
+func parseDetForInit(clause string) (string, string, bool) {
+	eq := -1
+	for i := 0; i < len(clause); i++ {
+		if clause[i] != '=' {
+			continue
+		}
+		if i > 0 && strings.ContainsRune("=!<>+-*/%&|^", rune(clause[i-1])) {
+			continue
+		}
+		if i+1 < len(clause) && clause[i+1] == '=' {
+			continue
+		}
+		if eq >= 0 {
+			return "", "", false
+		}
+		eq = i
+	}
+	if eq <= 0 || eq == len(clause)-1 {
+		return "", "", false
+	}
+	name := clause[:eq]
+	rhs := clause[eq+1:]
+	if !validGoIdent(name) || token.Lookup(name).IsKeyword() {
+		return "", "", false
+	}
+	start, ok := parseDetNonNegIntLiteral(rhs)
+	if !ok {
+		return "", "", false
+	}
+	return name, start, true
+}
+
+func parseDetForCond(clause, loopVar string) (string, string, bool) {
+	if !strings.HasPrefix(clause, loopVar) {
+		return "", "", false
+	}
+	rest := clause[len(loopVar):]
+	var op string
+	switch {
+	case strings.HasPrefix(rest, "<="):
+		op, rest = "<=", rest[2:]
+	case strings.HasPrefix(rest, "<"):
+		op, rest = "<", rest[1:]
+	default:
+		return "", "", false
+	}
+	if rest == "" || strings.ContainsAny(rest, "<>=!&|;") {
+		return "", "", false
+	}
+	return op, rest, true
+}
+
+func parseDetForPost(clause, loopVar string) bool {
+	switch clause {
+	case loopVar + "++", "++" + loopVar, loopVar + "+=1", loopVar + "=" + loopVar + "+1":
+		return true
+	}
+	return false
+}
+
+// resolveForBound resolves a for-loop bound only from facts: a non-negative
+// integer literal, a known Foccur count variable mapped to the endpoint's
+// repeated request slice length, or a direct Foccur/Foccur32 field count whose
+// request field is a repeated slice in this endpoint's request contract.
+func (r *detFlowRenderer) resolveForBound(raw string, n *flow.Node) (string, bool) {
+	b := compactDetHeader(raw)
+	if lit, ok := parseDetNonNegIntLiteral(b); ok {
+		return lit, true
+	}
+	if validGoIdent(b) {
+		if lit, ok := r.defineIntBound(b, n); ok {
+			return lit, true
+		}
+		return r.occurrenceCountVarBound(b, n)
+	}
+	if field, ok := parseDetFoccurField(b); ok {
+		return r.repeatedRequestLenBound(field)
+	}
+	return "", false
+}
+
+// defineIntBound resolves a loop bound named by a #define constant (and
+// bare-identifier define chains) to its non-negative integer literal. It
+// never invents a value: unresolved/compound/macro defines are declined.
+func (r *detFlowRenderer) defineIntBound(name string, n *flow.Node) (string, bool) {
+	if r == nil || r.s == nil || r.s.Main == nil || n == nil {
+		return "", false
+	}
+	fn := r.s.Main.Entry
+	if r.tree != nil && r.tree.Function != "" {
+		fn = r.tree.Function
+	}
+	seen := map[string]bool{}
+	cur := name
+	for {
+		if seen[cur] {
+			return "", false
+		}
+		seen[cur] = true
+		d, ok := r.s.Main.DefineAt(fn, n.Line, cur)
+		if !ok {
+			return "", false
+		}
+		v := strings.TrimSpace(d.Value)
+		for len(v) >= 2 && v[0] == '(' && v[len(v)-1] == ')' {
+			inner := strings.TrimSpace(v[1 : len(v)-1])
+			if inner == "" {
+				break
+			}
+			v = inner
+		}
+		if lit, ok := parseDetNonNegIntLiteral(v); ok {
+			return lit, true
+		}
+		if !validGoIdent(v) || token.Lookup(v).IsKeyword() {
+			return "", false
+		}
+		cur = v
+	}
+}
+
+func (r *detFlowRenderer) occurrenceCountVarBound(countVar string, n *flow.Node) (string, bool) {
+	if r == nil || r.s == nil || r.s.Main == nil {
+		return "", false
+	}
+	occ := r.s.occurrences()
+	type cand struct {
+		field string
+		o     ir.Occurrence
+	}
+	var matches []cand
+	for field, o := range occ {
+		if o.CountVar == countVar {
+			matches = append(matches, cand{field: field, o: o})
+		}
+	}
+	if len(matches) == 0 {
+		return "", false
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].field < matches[j].field })
+	if len(matches) > 1 && n != nil {
+		var exact []cand
+		for _, c := range matches {
+			if c.o.LoopLine == n.Line && c.o.LoopEnd == n.EndLine {
+				exact = append(exact, c)
+			}
+		}
+		if len(exact) > 0 {
+			matches = exact
+		}
+	}
+	if len(matches) != 1 {
+		return "", false
+	}
+	if !detRequestSideRepeated(matches[0].o) {
+		return "", false
+	}
+	return r.repeatedRequestLenBound(matches[0].field)
+}
+
+func detRequestSideRepeated(o ir.Occurrence) bool {
+	return o.GetRepeated || (o.Repeated && !o.AddRepeated && !o.GetRepeated)
+}
+
+func (r *detFlowRenderer) repeatedRequestLenBound(field string) (string, bool) {
+	if r == nil || r.s == nil || r.s.Main == nil {
+		return "", false
+	}
+	o, ok := r.s.occurrences()[field]
+	if !ok || !detRequestSideRepeated(o) {
+		return "", false
+	}
+	goField := fieldFromFML(field)
+	if goField == "" {
+		return "", false
+	}
+	if len(r.cond.byName) == 0 {
+		return "", false
+	}
+	actual, ok := r.cond.byName[strings.ToLower(goField)]
+	if !ok || actual == "" {
+		return "", false
+	}
+	return "len(request." + actual + ")", true
+}
+
+func parseDetFoccurField(raw string) (string, bool) {
+	s := compactDetHeader(raw)
+	low := strings.ToLower(s)
+	var rest string
+	switch {
+	case strings.HasPrefix(low, "foccur32("):
+		rest = s[len("foccur32("):]
+	case strings.HasPrefix(low, "foccur("):
+		rest = s[len("foccur("):]
+	default:
+		return "", false
+	}
+	if len(rest) == 0 || rest[len(rest)-1] != ')' {
+		return "", false
+	}
+	inner := rest[:len(rest)-1]
+	depth := 0
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return "", false
+			}
+		}
+	}
+	if depth != 0 {
+		return "", false
+	}
+	args := detSplitTopLevel(inner, ',')
+	if len(args) < 2 {
+		return "", false
+	}
+	field := strings.TrimSpace(args[1])
+	for len(field) >= 2 && field[0] == '(' && field[len(field)-1] == ')' {
+		field = strings.TrimSpace(field[1 : len(field)-1])
+	}
+	if !validGoIdent(field) || token.Lookup(field).IsKeyword() {
+		return "", false
+	}
+	return field, true
+}
+
+func compactDetHeader(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\n', '\r', '\v', '\f':
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func detSplitTopLevel(s string, sep byte) []string {
+	var out []string
+	depth := 0
+	quote := byte(0)
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if c == sep && depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, s[start:])
+	return out
+}
+
+func parseDetNonNegIntLiteral(s string) (string, bool) {
+	t := strings.TrimSpace(s)
+	if t == "" || t[0] == '+' || t[0] == '-' {
+		return "", false
+	}
+	for len(t) > 0 && strings.ContainsRune("uUlL", rune(t[len(t)-1])) {
+		t = t[:len(t)-1]
+	}
+	if t == "" {
+		return "", false
+	}
+	v, err := strconv.ParseUint(t, 0, 64)
+	if err != nil {
+		return "", false
+	}
+	return strconv.FormatUint(v, 10), true
 }
 
 func (r *detFlowRenderer) isFetchLoop(n *flow.Node) bool {
@@ -836,6 +1243,79 @@ func (r *detFlowRenderer) fetchCapture(n *flow.Node) string {
 		}
 	}
 	return ""
+}
+
+// detFlowRenderState snapshots the renderer's mutable emission/accounting
+// state so a speculative child render can be rolled back when its enclosing
+// construct cannot be rendered safely (never leave calls hoisted or marked
+// emitted without a body).
+type detFlowRenderState struct {
+	emittedCalls       map[*detCall]bool
+	emittedHelpers     map[*detHelper]bool
+	emittedDepth       map[*detCall]int
+	emittedHelperDepth map[*detHelper]int
+	preDecls           []string
+	preSeen            map[string]bool
+	total              int
+	rendered           int
+	elided             int
+	missing            int
+	renderedBodies     int
+	gaps               []detFlowGap
+	renderedLines      map[int]bool
+	errDecl            bool
+}
+
+func cloneBoolMap[K comparable](in map[K]bool) map[K]bool {
+	out := make(map[K]bool, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneIntMap[K comparable](in map[K]int) map[K]int {
+	out := make(map[K]int, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func (r *detFlowRenderer) snapshotState() detFlowRenderState {
+	return detFlowRenderState{
+		emittedCalls:       cloneBoolMap(r.emittedCalls),
+		emittedHelpers:     cloneBoolMap(r.emittedHelpers),
+		emittedDepth:       cloneIntMap(r.emittedDepth),
+		emittedHelperDepth: cloneIntMap(r.emittedHelperDepth),
+		preDecls:           append([]string(nil), r.preDecls...),
+		preSeen:            cloneBoolMap(r.preSeen),
+		total:              r.total,
+		rendered:           r.rendered,
+		elided:             r.elided,
+		missing:            r.missing,
+		renderedBodies:     r.renderedBodies,
+		gaps:               append([]detFlowGap(nil), r.gaps...),
+		renderedLines:      cloneBoolMap(r.renderedLines),
+		errDecl:            r.errDecl,
+	}
+}
+
+func (r *detFlowRenderer) restoreState(s detFlowRenderState) {
+	r.emittedCalls = s.emittedCalls
+	r.emittedHelpers = s.emittedHelpers
+	r.emittedDepth = s.emittedDepth
+	r.emittedHelperDepth = s.emittedHelperDepth
+	r.preDecls = s.preDecls
+	r.preSeen = s.preSeen
+	r.total = s.total
+	r.rendered = s.rendered
+	r.elided = s.elided
+	r.missing = s.missing
+	r.renderedBodies = s.renderedBodies
+	r.gaps = s.gaps
+	r.renderedLines = s.renderedLines
+	r.errDecl = s.errDecl
 }
 
 func (r *detFlowRenderer) shouldRecordGap(it *detItem) bool {

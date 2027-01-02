@@ -107,27 +107,21 @@ func isOccDecodeLoop(n *Node) bool {
 	return strings.Contains(c, "foccur32") || strings.Contains(c, "foccur")
 }
 
-// isErrOpLoop reports the corpus's Fadd-result check loop: an indexed loop
-// whose body tests a result slot against -1 (the `[i]` slot may appear in
-// the body rather than the header).
+// isErrOpLoop reports the corpus's Fadd-result check loop: a counted for
+// loop whose DIRECT body checks an indexed result slot against -1
+// (`if (i_err[i] == -1)`). Only direct children are inspected: recursing
+// into nested branches misclassified an outer business loop that merely
+// contained a deep result-check branch as an elidable error loop.
 func isErrOpLoop(n *Node) bool {
-	var has func(ns []*Node) bool
-	has = func(ns []*Node) bool {
-		for _, c := range ns {
-			if c.Kind == KindLoop {
-				continue // a nested loop owns its own result checks
-			}
-			if (c.Kind == KindStmt && strings.Contains(c.Text, "-1") && strings.Contains(c.Text, "[")) ||
-				(c.Kind == KindBranch && strings.Contains(c.Cond, "-1") && strings.Contains(c.Cond, "[")) {
-				return true
-			}
-			if has(c.Children) {
-				return true
-			}
-		}
+	if n == nil || n.Kind != KindLoop || n.Sub != "for" {
 		return false
 	}
-	return has(n.Children)
+	for _, c := range n.Children {
+		if c.Kind == KindBranch && strings.Contains(c.Cond, "-1") && strings.Contains(c.Cond, "[") {
+			return true
+		}
+	}
+	return false
 }
 
 // isRequestGuard reports the request-read guard shape: an if whose condition

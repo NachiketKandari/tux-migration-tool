@@ -139,8 +139,10 @@ examples/
 !internal/convert/p0_det_test.go
 !internal/convert/selector_contract_test.go
 !internal/flow/cursor_variants_test.go
+!internal/flow/patterns_test.go
 !internal/gen/detcursor_dispatch_test.go
 !internal/gen/detderived_controlflow_test.go
+!internal/gen/detflow_loop_test.go
 !internal/gen/det_regression_fixtures_test.go
 !internal/gen/fnstub_contract_test.go
 !internal/gen/p0_deterministic_test.go

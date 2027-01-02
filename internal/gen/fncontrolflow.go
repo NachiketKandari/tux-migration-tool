@@ -155,7 +155,7 @@ func (s *Service) detFnControlFlow(h *plan.FnHelper, ordered []*detCall, nested 
 				item.verdict = "covered by the store call's error check (" +
 					string(policy) + ")"
 				item.rendered = true
-			case elidableHints[hints[n.Line]]:
+			case elidableHints[hints[n.Line]] && !fnPlannedInside(n, ordered, nested):
 				item.verdict = "elided: " + string(hints[n.Line]) + " collapses in Go"
 			default:
 				item.verdict = verdictNotRendered
@@ -180,6 +180,28 @@ func (s *Service) detFnControlFlow(h *plan.FnHelper, ordered []*detCall, nested 
 	}
 	rep.leaks = fnFindGuardLeaks(rep.items, ordered, nested)
 	return rep
+}
+
+// fnPlannedInside reports whether any planned store call or nested helper
+// lies inside the construct's legacy span. An elidable hint may not hide
+// planned work: the hint only licenses dropping a construct with no planned
+// events, otherwise the structured walker must render it or it stays an
+// honest not-rendered gap.
+func fnPlannedInside(n *flow.Node, ordered []*detCall, nested []detHelper) bool {
+	if n == nil {
+		return false
+	}
+	for _, dc := range ordered {
+		if dc != nil && dc.line >= n.Line && dc.line <= n.EndLine {
+			return true
+		}
+	}
+	for _, nh := range nested {
+		if nh.line >= n.Line && nh.line <= n.EndLine {
+			return true
+		}
+	}
+	return false
 }
 
 // fnFindGuardLeaks pairs each emitted statement with the smallest unrendered
