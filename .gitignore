@@ -141,6 +141,7 @@ examples/
 !internal/flow/cursor_variants_test.go
 !internal/flow/patterns_test.go
 !internal/gen/detcond_policy_test.go
+!internal/gen/detflow_loop_scope_test.go
 !internal/gen/detcursor_dispatch_test.go
 !internal/gen/detderived_controlflow_test.go
 !internal/gen/detflow_loop_test.go
