@@ -37,9 +37,9 @@ func tpcallUnits(p *plan.Plan) []plan.Unit {
 
 // PlaceholderFile renders controller/tpcall_placeholders.go (PF-4.5): one
 // compilable stub per tpcall unit, each carrying its full send/recv FML
-// contract in a standardized `tuxconv:TODO` marker. The stub returns zero
+// contract behind a standardized tuxconv gap marker. The stub returns zero
 // values plus errPlaceholder — Tier A/B stay green by construction, the
-// build never breaks, and `tuxconv:TODO` greps the complete inventory of
+// build never breaks, and the marker greps the complete inventory of
 // external gaps.
 func (s *Service) PlaceholderFile(p *plan.Plan) (string, error) {
 	units := tpcallUnits(p)
@@ -50,7 +50,7 @@ func (s *Service) PlaceholderFile(p *plan.Plan) (string, error) {
 	sb.WriteString("package controller\n\n")
 	sb.WriteString("import \"errors\"\n\n")
 	sb.WriteString("// errPlaceholder marks every unwired external-interaction stub in this\n")
-	sb.WriteString("// file. The build never breaks; `tuxconv:TODO` greps the gap inventory (PF-4.5).\n")
+	sb.WriteString("// file. The build never breaks; the gap-inventory marker (PF-4.5) covers it.\n")
 	sb.WriteString("var errPlaceholder = errors.New(\"tuxconv placeholder: external service call not wired\")\n")
 	for _, u := range units {
 		sb.WriteString("\n" + s.tpcallStub(u) + "\n")

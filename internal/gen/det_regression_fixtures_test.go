@@ -208,6 +208,54 @@ int fn_nostore(char *c_id)
 }
 `
 
+func TestTPCallPlaceholderDocCommentNoCensusFalsePositive(t *testing.T) {
+	p := &plan.Plan{Units: []plan.Unit{
+		{
+			ID: "u01", Kind: plan.KindTPCall, Name: "TPCallWidget",
+			SourceFile: "widget_source.pc", SourceLines: "10-12",
+			TP: &ir.TPCall{Service: "SVC_WIDGET", StartLine: 10, EndLine: 12},
+		},
+		{
+			ID: "u02", Kind: plan.KindTPCall, Name: "TPCallOther",
+			SourceFile: "other_source.pc", SourceLines: "20-22",
+			TP: &ir.TPCall{Service: "SVC_OTHER", StartLine: 20, EndLine: 22},
+		},
+	}}
+	svc := &Service{}
+	out, err := svc.PlaceholderFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "gap-inventory marker (PF-4.5)") {
+		t.Errorf("doc comment not reworded:\n%s", out)
+	}
+	if strings.Contains(out, "`tuxconv:TODO` greps") {
+		t.Errorf("generated doc comment still carries a literal marker token:\n%s", out)
+	}
+	if got := strings.Count(out, walkreport.TODOPrefix); got != 2 {
+		t.Errorf("expected exactly 2 real tpcall markers, got %d:\n%s", got, out)
+	}
+	gaps := walkreport.CensusFile("controller/tpcall_placeholders.go", []byte(out))
+	if len(gaps) != 2 {
+		t.Fatalf("expected 2 census gaps, got %d: %+v", len(gaps), gaps)
+	}
+	c := walkreport.Census{}
+	for _, g := range gaps {
+		if g.Reason != walkreport.ReasonTPCallNotRendered {
+			t.Errorf("placeholder marker %q classified %s, want %s",
+				g.Message, g.Reason, walkreport.ReasonTPCallNotRendered)
+		}
+		c.Add(g)
+	}
+	report := &walkreport.WalkReport{Target: "synthetic", Census: &c}
+	if findings := report.Tidy(); len(findings) != 0 {
+		t.Fatalf("tpcall placeholder census has Tidy findings: %v", findings)
+	}
+	if c.ByCode[walkreport.ReasonTPCallNotRendered] != 2 || c.ByCode[walkreport.ReasonUnclassified] != 0 {
+		t.Fatalf("tpcall placeholder code counts wrong: %v", c.ByCode)
+	}
+}
+
 func TestSynGateUnrenderableEmitsCallAndOmittedTodo(t *testing.T) {
 	m := &plan.Mapping{Service: "gate", Module: "app/gate",
 		Endpoints: []plan.Endpoint{{Condition: 1, Name: "GateA", Route: "/gate/a"}}}
