@@ -78,8 +78,10 @@ examples/
 
 # docs/ — working notes, design/plan records and the deck generator. Local
 # only: the plans are breadcrumbs for this checkout, and the .pptx/.pdf the
-# generator writes are regenerable artifacts.
-/docs/
+# generator writes are regenerable artifacts. The deterministic TODO
+# resolution plan is tracked as an explicit exception.
+/docs/*
+!/docs/deterministic-todo-resolution-plan.md
 
 # local-only Comp sources, their derived goldens and run artifacts — never
 # committed. The tests that pin against them skip when they are absent.
