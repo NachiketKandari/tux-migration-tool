@@ -193,6 +193,12 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 	tpTODOs := detTpTODOs(p, c)
 
 	tree := s.treeFor()
+	var condReads map[string][]detOccRead
+	var condCtrl *detControlIndex
+	if tree != nil {
+		condReads = detOccurrenceReads(s)
+		condCtrl = buildDetControlIndex(tree, len(s.sourceLines())+2)
+	}
 	var sc *flow.Scenario
 	if e.ScenarioRef != "" || e.ScenarioFilter != "" {
 		sc = s.scenarioOf(*e)
@@ -267,6 +273,8 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 			producers: producers,
 			locals:    filteredLocals,
 			derived:   derived,
+			occReads:  condReads,
+			ctrl:      condCtrl,
 		}
 		flowR = newDetFlowRenderer(s, detFlowController, tree, condCtx, ordered, helpers, endpoint, cursorGroups)
 		configure(flowR)
@@ -608,6 +616,12 @@ func (s *Service) DeterministicFnHelperRender(goName string, p *plan.Plan) (*Det
 		declared = append(declared, pr.Name)
 	}
 	tree := s.helperFlowTree(h.Name)
+	var condReads map[string][]detOccRead
+	var condCtrl *detControlIndex
+	if tree != nil {
+		condReads = detOccurrenceReads(s)
+		condCtrl = buildDetControlIndex(tree, len(s.sourceLines())+2)
+	}
 	lo, hi := 0, 1<<30
 	if tree != nil {
 		lo, hi = h.StartLine, h.EndLine
@@ -663,6 +677,8 @@ func (s *Service) DeterministicFnHelperRender(goName string, p *plan.Plan) (*Det
 			declared:  h.Params,
 			locals:    filteredLocals,
 			derived:   fnDerived,
+			occReads:  condReads,
+			ctrl:      condCtrl,
 		}
 		flowR = newDetFlowRenderer(s, detFlowFnHelper, tree, condCtx, ordered, nested, goName)
 		flowR.setFnHelperReturn(outs, h.Return, false)

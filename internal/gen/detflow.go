@@ -875,7 +875,20 @@ func (r *detFlowRenderer) renderForLoop(n *flow.Node, it *detItem, indent string
 		r.recordGap(n, "loop")
 		return ""
 	}
+	// Only a strict `<` len(request.<Field>) bound proves every executed loop
+	// iteration indexes a valid element. Other rendered counted loops still
+	// render, but do not authorize slice indexing for scalar hosts.
+	savedCond := r.cond
+	if bound.goField != "" && hdr.cmpOp == "<" {
+		r.cond = r.cond.withLoop(detLoopScope{
+			loopVar: hdr.initVar,
+			goField: bound.goField,
+			line:    n.Line,
+			endLine: n.EndLine,
+		})
+	}
 	body := r.renderItems(it.children, indent+"\t")
+	r.cond = savedCond
 	if body == "" {
 		// Transliterable loop with no planned work: emit no empty for.
 		r.rendered++
@@ -886,7 +899,7 @@ func (r *detFlowRenderer) renderForLoop(n *flow.Node, it *detItem, indent string
 	r.renderedLines[n.Line] = true
 	r.renderedBodies++
 	return indent + "for " + hdr.initVar + " := " + hdr.start + "; " +
-		hdr.initVar + " " + hdr.cmpOp + " " + bound + "; " + hdr.initVar + "++ {\n" +
+		hdr.initVar + " " + hdr.cmpOp + " " + bound.expr + "; " + hdr.initVar + "++ {\n" +
 		body + indent + "}\n"
 }
 
@@ -982,25 +995,33 @@ func parseDetForPost(clause, loopVar string) bool {
 	return false
 }
 
+// detForBound is the resolved Go bound expression for a C counted loop plus,
+// when the bound was proven from a repeated request field, the actual Go
+// request field owning that slice.
+type detForBound struct {
+	expr    string
+	goField string
+}
+
 // resolveForBound resolves a for-loop bound only from facts: a non-negative
 // integer literal, a known Foccur count variable mapped to the endpoint's
 // repeated request slice length, or a direct Foccur/Foccur32 field count whose
 // request field is a repeated slice in this endpoint's request contract.
-func (r *detFlowRenderer) resolveForBound(raw string, n *flow.Node) (string, bool) {
+func (r *detFlowRenderer) resolveForBound(raw string, n *flow.Node) (detForBound, bool) {
 	b := compactDetHeader(raw)
 	if lit, ok := parseDetNonNegIntLiteral(b); ok {
-		return lit, true
+		return detForBound{expr: lit}, true
 	}
 	if validGoIdent(b) {
 		if lit, ok := r.defineIntBound(b, n); ok {
-			return lit, true
+			return detForBound{expr: lit}, true
 		}
 		return r.occurrenceCountVarBound(b, n)
 	}
 	if field, ok := parseDetFoccurField(b); ok {
 		return r.repeatedRequestLenBound(field)
 	}
-	return "", false
+	return detForBound{}, false
 }
 
 // defineIntBound resolves a loop bound named by a #define constant (and
@@ -1043,9 +1064,9 @@ func (r *detFlowRenderer) defineIntBound(name string, n *flow.Node) (string, boo
 	}
 }
 
-func (r *detFlowRenderer) occurrenceCountVarBound(countVar string, n *flow.Node) (string, bool) {
+func (r *detFlowRenderer) occurrenceCountVarBound(countVar string, n *flow.Node) (detForBound, bool) {
 	if r == nil || r.s == nil || r.s.Main == nil {
-		return "", false
+		return detForBound{}, false
 	}
 	occ := r.s.occurrences()
 	type cand struct {
@@ -1059,7 +1080,7 @@ func (r *detFlowRenderer) occurrenceCountVarBound(countVar string, n *flow.Node)
 		}
 	}
 	if len(matches) == 0 {
-		return "", false
+		return detForBound{}, false
 	}
 	sort.Slice(matches, func(i, j int) bool { return matches[i].field < matches[j].field })
 	if len(matches) > 1 && n != nil {
@@ -1074,10 +1095,10 @@ func (r *detFlowRenderer) occurrenceCountVarBound(countVar string, n *flow.Node)
 		}
 	}
 	if len(matches) != 1 {
-		return "", false
+		return detForBound{}, false
 	}
 	if !detRequestSideRepeated(matches[0].o) {
-		return "", false
+		return detForBound{}, false
 	}
 	return r.repeatedRequestLenBound(matches[0].field)
 }
@@ -1086,26 +1107,26 @@ func detRequestSideRepeated(o ir.Occurrence) bool {
 	return o.GetRepeated || (o.Repeated && !o.AddRepeated && !o.GetRepeated)
 }
 
-func (r *detFlowRenderer) repeatedRequestLenBound(field string) (string, bool) {
+func (r *detFlowRenderer) repeatedRequestLenBound(field string) (detForBound, bool) {
 	if r == nil || r.s == nil || r.s.Main == nil {
-		return "", false
+		return detForBound{}, false
 	}
 	o, ok := r.s.occurrences()[field]
 	if !ok || !detRequestSideRepeated(o) {
-		return "", false
+		return detForBound{}, false
 	}
 	goField := fieldFromFML(field)
 	if goField == "" {
-		return "", false
+		return detForBound{}, false
 	}
 	if len(r.cond.byName) == 0 {
-		return "", false
+		return detForBound{}, false
 	}
 	actual, ok := r.cond.byName[strings.ToLower(goField)]
 	if !ok || actual == "" {
-		return "", false
+		return detForBound{}, false
 	}
-	return "len(request." + actual + ")", true
+	return detForBound{expr: "len(request." + actual + ")", goField: actual}, true
 }
 
 func parseDetFoccurField(raw string) (string, bool) {

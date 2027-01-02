@@ -29,11 +29,51 @@ type detCondCtx struct {
 	// a string scalar; predicates that would have to compare the slice stay
 	// explicit refusals instead of emitting uncompilable Go.
 	reqTypes map[string]string
+	// loops is the active stack of rendered counted loops whose bound was
+	// proven from a repeated request field. Only a loop in this stack whose
+	// field matches the predicate's repeated request field, and whose
+	// variable matches the legacy host's Fget32 occurrence index, authorizes
+	// slice indexing.
+	loops []detLoopScope
+	// occReads maps normalized legacy hosts to their Fget32 field/index
+	// provenance in source. It proves the host actually holds the element at
+	// the active loop's index rather than a fixed occurrence or another field.
+	occReads map[string][]detOccRead
+	// ctrl is the flow-tree control index used to verify an occurrence read
+	// dominates the predicate use. Nil means no tree is available.
+	ctrl *detControlIndex
+}
+
+// detLoopScope records one rendered counted loop whose bound was proven from a
+// repeated request field.
+type detLoopScope struct {
+	loopVar string
+	goField string
+	line    int
+	endLine int
+}
+
+// detOccRead records one Fget32 binding of a legacy scalar host to a request
+// field at an occurrence index expression.
+type detOccRead struct {
+	field string
+	index string
+	line  int
 }
 
 // at returns a copy of ctx bound to a source line for derived provenance.
 func (ctx detCondCtx) at(line int) detCondCtx {
 	ctx.line = line
+	return ctx
+}
+
+// withLoop returns a copy of ctx with one rendered loop scope pushed. The copy
+// keeps sibling/nested renders isolated: popping the scope restores the outer
+// context without mutating shared slices.
+func (ctx detCondCtx) withLoop(sc detLoopScope) detCondCtx {
+	loops := make([]detLoopScope, len(ctx.loops), len(ctx.loops)+1)
+	copy(loops, ctx.loops)
+	ctx.loops = append(loops, sc)
 	return ctx
 }
 
@@ -58,15 +98,67 @@ func detKindForType(typ string) detValKind {
 }
 
 // requestFieldVal renders one request contract field as a predicate value with
-// its contract type. []string fields stay detValSlice so comparisons refuse.
-func (ctx detCondCtx) requestFieldVal(field string) detVal {
+// its contract type. []string fields stay detValSlice so comparisons refuse,
+// except when an active proven loop over that same field and the host's
+// Fget32 index evidence both agree on the loop variable: then the scalar host
+// is the current element request.<Field>[<loopVar>].
+func (ctx detCondCtx) requestFieldVal(field, host string) detVal {
 	kind := detValString
 	if ctx.reqTypes != nil {
 		if typ, ok := ctx.reqTypes[strings.ToLower(field)]; ok && typ != "" {
 			kind = detKindForType(typ)
 		}
 	}
+	if kind == detValSlice {
+		if expr, ok := ctx.indexedRequestField(field, host); ok {
+			return detVal{expr: expr, kind: detValString}
+		}
+	}
 	return detVal{expr: "request." + field, kind: kind}
+}
+
+// indexedRequestField resolves a repeated request field to request.<Field>[v]
+// only when the latest Fget32 read of the legacy host before this predicate
+// (a) reads this same request field, (b) uses exactly the active rendered
+// loop's variable as its occurrence index, (c) sits inside that rendered loop,
+// and (d) dominates the predicate use. Anything less exact stays refused.
+func (ctx detCondCtx) indexedRequestField(field, host string) (string, bool) {
+	if host == "" || len(ctx.loops) == 0 || len(ctx.occReads) == 0 {
+		return "", false
+	}
+	var latest *detOccRead
+	for i := range ctx.occReads[host] {
+		rd := &ctx.occReads[host][i]
+		if ctx.line > 0 && rd.line >= ctx.line {
+			continue
+		}
+		if latest == nil || rd.line > latest.line {
+			latest = rd
+		}
+	}
+	if latest == nil || latest.index == "" {
+		return "", false
+	}
+	if !strings.EqualFold(latest.field, field) {
+		return "", false
+	}
+	if ctx.ctrl != nil && ctx.line > 0 && !ctx.ctrl.dominates(latest.line, ctx.ctrl.ancestryOf(ctx.line)) {
+		return "", false
+	}
+	for i := len(ctx.loops) - 1; i >= 0; i-- {
+		sc := ctx.loops[i]
+		if sc.loopVar == "" || !strings.EqualFold(sc.goField, field) {
+			continue
+		}
+		if latest.index != sc.loopVar {
+			continue
+		}
+		if latest.line < sc.line || (sc.endLine > 0 && latest.line > sc.endLine) {
+			continue
+		}
+		return "request." + field + "[" + sc.loopVar + "]", true
+	}
+	return "", false
 }
 
 // detProducerCondVal renders a producer into a predicate value with its
@@ -185,7 +277,7 @@ func (ctx detCondCtx) identValue(name string) (detVal, bool) {
 	host := normHost(name)
 	if host != "" {
 		if f := ctx.reqByHost[host]; f != "" {
-			return ctx.requestFieldVal(f), true
+			return ctx.requestFieldVal(f, host), true
 		}
 		if loc, ok := ctx.locals[host]; ok && loc.goName != "" {
 			return detVal{expr: loc.goName, kind: detKindForType(loc.typ)}, true
@@ -197,7 +289,11 @@ func (ctx detCondCtx) identValue(name string) (detVal, bool) {
 		}
 	}
 	if f := ctx.byName[strings.ToLower(name)]; f != "" {
-		return ctx.requestFieldVal(f), true
+		h := normHost(name)
+		if h == "" {
+			h = strings.ToLower(name)
+		}
+		return ctx.requestFieldVal(f, h), true
 	}
 	for _, pr := range ctx.declared {
 		if pr.Name == name || normHost(pr.Name) == host {
@@ -476,4 +572,56 @@ func detStrcmpOperand(raw string, ctx detCondCtx) (string, bool) {
 		return "", false
 	}
 	return v.expr, true
+}
+
+// detOccurrenceReads collects every non-composite Fget32 host binding in the
+// source, keyed by normalized host, with the request field and raw occurrence
+// index it was read at. It is evidence only: indexedRequestField requires the
+// index to match an active rendered loop variable exactly.
+func detOccurrenceReads(s *Service) map[string][]detOccRead {
+	out := map[string][]detOccRead{}
+	if s == nil {
+		return out
+	}
+	facts := s.guardFacts()
+	if facts == nil {
+		return out
+	}
+	for i := range facts.Calls {
+		c := &facts.Calls[i]
+		if c.Name != "Fget32" {
+			continue
+		}
+		args := detSplitTopArgs(c.Args)
+		if len(args) < 4 {
+			continue
+		}
+		argField := strings.TrimSpace(args[1])
+		for len(argField) >= 2 && argField[0] == '(' && argField[len(argField)-1] == ')' {
+			argField = strings.TrimSpace(argField[1 : len(argField)-1])
+		}
+		field := fieldFromFML(argField)
+		if field == "" {
+			continue
+		}
+		idx := compactDetHeader(args[2])
+		if idx == "" {
+			continue
+		}
+		target := parseDetArg(args[3])
+		if target.literal != "" || !validGoIdent(target.root) {
+			continue
+		}
+		// Composite targets (subscripted or member access) are not bare
+		// scalar hosts and cannot be indexed as request.<Field>[loopVar].
+		if strings.ContainsAny(args[3], "[].") {
+			continue
+		}
+		host := normHost(target.root)
+		if host == "" {
+			continue
+		}
+		out[host] = append(out[host], detOccRead{field: field, index: idx, line: c.Line})
+	}
+	return out
 }
