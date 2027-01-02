@@ -100,6 +100,11 @@ type detCall struct {
 	rowName   string            // models row type (reads only)
 	rowByHost map[string]string // normalized host → row Go field
 	rowFields []templates.FieldSpec
+	// hostTypes carries the canonical Go scalar type of each row host from
+	// its source declaration (long → int64, double → float64, char → string)
+	// so predicate typing can compare numeric row fields numerically while
+	// the row expression itself stays the generated .String field.
+	hostTypes map[string]string
 	// pre holds deterministic local declarations the call references (derived
 	// legacy locals resolved from source), emitted immediately before it.
 	pre []string
@@ -126,13 +131,21 @@ type detFieldMap struct {
 	Repeated bool   // response field is a repeated []string DTO field
 }
 
-// detProducer is one earlier read/returning call a later call's string arg or
-// response field can reference.
+// detProducer is one earlier read/returning call a later call's string arg,
+// predicate or response field can reference.
 type detProducer struct {
 	capture string // getItemHistoryRows
 	field   string // SampleItemCd (sql.NullString — read via .String)
 	expr    string // direct expression (RETURNING OUT local, already string)
 	slice   bool   // capture is a row slice; outside an explicit range use [0]
+	// typ is the Go type of detProducerExpr (normally "string"; a scalar
+	// capture's expression is int64).
+	typ string
+	// condKind/numericType project the legacy declared scalar for branch
+	// predicates. A sql.NullString row field keeps its .String expression for
+	// args/shaping; predicate comparison converts it only at the comparison.
+	condKind    detValKind
+	numericType string
 }
 
 // DeterministicControllerBody synthesizes one endpoint's controller body
@@ -234,6 +247,7 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 		derived.tree = tree
 		derived.scalarCaps = buildDetScalarCaptures(ordered)
 		derived.locals = prevLocals
+		derived.reqTypes = reqTypes
 		for _, dc := range ordered {
 			dc.pre = nil
 			dc.call.Args = detCallArgs(dc, reqMap, byName, producers, argTODOs, derived, reqTypes)
@@ -249,8 +263,10 @@ func (s *Service) DeterministicControllerRender(endpoint string, p *plan.Plan) (
 		condCtx = detCondCtx{
 			reqByHost: detFilterReqMap(detCondRequestMap(s, c, reqMap), byName),
 			byName:    byName,
+			reqTypes:  reqTypes,
 			producers: producers,
 			locals:    filteredLocals,
+			derived:   derived,
 		}
 		flowR = newDetFlowRenderer(s, detFlowController, tree, condCtx, ordered, helpers, endpoint, cursorGroups)
 		configure(flowR)
@@ -646,6 +662,7 @@ func (s *Service) DeterministicFnHelperRender(goName string, p *plan.Plan) (*Det
 			producers: producers,
 			declared:  h.Params,
 			locals:    filteredLocals,
+			derived:   fnDerived,
 		}
 		flowR = newDetFlowRenderer(s, detFlowFnHelper, tree, condCtx, ordered, nested, goName)
 		flowR.setFnHelperReturn(outs, h.Return, false)
@@ -1007,9 +1024,47 @@ func (s *Service) detResolveCall(origID string, call budget.DBCall) (*detCall, e
 				}
 			}
 			dc.rowByHost = byHost
+			dc.hostTypes = map[string]string{}
+			for _, hv := range canon.RowShape {
+				h := normHost(hv)
+				if h == "" {
+					continue
+				}
+				if _, ok := dc.hostTypes[h]; !ok {
+					dc.hostTypes[h] = s.detHostGoType(h)
+				}
+			}
 		}
 	}
 	return dc, nil
+}
+
+// detHostGoType returns the canonical Go scalar type for one normalized host
+// declared in the service source, or "" when the declaration is absent.
+func (s *Service) detHostGoType(norm string) string {
+	if s == nil || s.Main == nil || norm == "" {
+		return ""
+	}
+	for _, hv := range s.Main.HostVars {
+		if normHost(hv.Name) == norm {
+			return GoTypeFor(hv)
+		}
+	}
+	return ""
+}
+
+// detProducerScalarType reduces a canonical Go type to the producer's
+// predicate kind and numeric parse type.
+func detProducerScalarType(goType string) (kind detValKind, numericType string) {
+	switch strings.TrimSpace(goType) {
+	case "bool":
+		return detValBool, ""
+	case "int", "int32", "int64":
+		return detValNumber, "int64"
+	case "float32", "float64":
+		return detValNumber, "float64"
+	}
+	return detValString, ""
 }
 
 // detScope builds the endpoint-wide provenance index over the body's reads
@@ -1142,12 +1197,25 @@ func (s *Service) branchSource(from, to int) string {
 // capture/field) for later string args. First producer wins — deterministic.
 func detRegisterProducer(producers map[string]detProducer, dc *detCall) {
 	if dc.shape == "returning" {
+		outTypes := map[string]string{}
+		for _, o := range dc.outputs {
+			t := strings.TrimSpace(o.Type)
+			if t == "" {
+				t = "string"
+			}
+			outTypes[o.Name] = t
+		}
 		for norm, expr := range dc.outputByHost {
 			if norm == "" || expr == "" {
 				continue
 			}
 			if _, ok := producers[norm]; !ok {
-				producers[norm] = detProducer{expr: expr}
+				typ := outTypes[expr]
+				if typ == "" {
+					typ = "string"
+				}
+				kind, num := detProducerScalarType(typ)
+				producers[norm] = detProducer{expr: expr, typ: typ, condKind: kind, numericType: num}
 			}
 		}
 		return
@@ -1160,7 +1228,14 @@ func detRegisterProducer(producers map[string]detProducer, dc *detCall) {
 			continue
 		}
 		if _, ok := producers[norm]; !ok {
-			producers[norm] = detProducer{capture: dc.capture, field: field, slice: dc.shape == "rows"}
+			// The Go row field is always sql.NullString, so the expression
+			// stays .String for args/shaping; condKind carries the source
+			// scalar type for predicate comparisons.
+			kind, num := detProducerScalarType(dc.hostTypes[norm])
+			producers[norm] = detProducer{
+				capture: dc.capture, field: field, slice: dc.shape == "rows",
+				typ: "string", condKind: kind, numericType: num,
+			}
 		}
 	}
 }
@@ -1177,6 +1252,15 @@ func detProducerExpr(prd detProducer) string {
 		return prd.capture + "." + prd.field + ".String"
 	}
 	return ""
+}
+
+// detProducerArgType reports the Go type of detProducerExpr for parameter
+// adaptation. Unknown types default to string, the historical producer shape.
+func detProducerArgType(prd detProducer) string {
+	if t := strings.TrimSpace(prd.typ); t != "" {
+		return t
+	}
+	return "string"
 }
 
 // detCallArgs resolves one store call's argument expressions: request
@@ -1229,7 +1313,7 @@ func detCallArgs(dc *detCall, reqMap, byName map[string]string, producers map[st
 		if pr.Type == "string" && bind != "" {
 			if prd, ok := producers[normHost(bind)]; ok {
 				if expr := detProducerExpr(prd); expr != "" {
-					out = append(out, expr)
+					out = append(out, adaptDetValueToParam(expr, detProducerArgType(prd), pr.Type))
 					continue
 				}
 			}
@@ -1290,7 +1374,7 @@ func detFnCallArgs(dc *detCall, params []plan.FnParam, producers map[string]detP
 		if pr.Type == "string" && bind != "" {
 			if prd, ok := producers[normHost(bind)]; ok {
 				if expr := detProducerExpr(prd); expr != "" {
-					out = append(out, expr)
+					out = append(out, adaptDetValueToParam(expr, detProducerArgType(prd), pr.Type))
 					continue
 				}
 			}

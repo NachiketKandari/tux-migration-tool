@@ -633,7 +633,8 @@ func (r *detResolver) resolvePlain(root string, pr plan.FnParam) (string, bool) 
 		return name, true
 	}
 	if prd, ok := r.producers[host]; ok {
-		if expr := detProducerExpr(prd); expr != "" && (strings.TrimSpace(pr.Type) == "" || strings.TrimSpace(pr.Type) == "string") {
+		if expr := detProducerExpr(prd); expr != "" && (strings.TrimSpace(pr.Type) == "" || strings.TrimSpace(pr.Type) == "string") &&
+			detProducerArgType(prd) == "string" {
 			return expr, true
 		}
 		return "", false

@@ -21,10 +21,11 @@ type detDerivedCtx struct {
 	lines      []string
 	reqMap     map[string]string
 	byName     map[string]string
+	reqTypes   map[string]string // lowercased request Go field name → contract type
 	producers  map[string]detProducer
 	locals     map[string]detLocal
-	declared   map[string]string // fn-helper param name → Go type
-	scalarCaps map[string]string // normalized host → scalar capture expression
+	declared   map[string]string      // fn-helper param name → Go type
+	scalarCaps map[string]detProducer // normalized host → scalar capture producer
 	used       map[string]bool
 
 	assignBuilt bool
@@ -40,7 +41,7 @@ type detDerivedCtx struct {
 func newDetDerivedCtx(s *Service, reqMap, byName map[string]string, producers map[string]detProducer) *detDerivedCtx {
 	d := &detDerivedCtx{
 		s: s, reqMap: reqMap, byName: byName, producers: producers,
-		scalarCaps: map[string]string{}, used: map[string]bool{},
+		scalarCaps: map[string]detProducer{}, used: map[string]bool{},
 	}
 	if s != nil && s.source != "" {
 		d.lines = s.sourceLines()
@@ -64,12 +65,209 @@ func (d *detDerivedCtx) ensureAssignments() {
 			strings.HasPrefix(ln, "update ") || strings.HasPrefix(ln, "delete ") || strings.HasPrefix(ln, "merge ") {
 			continue
 		}
+		if lhs, rhs, ok := detParseDeclarationInit(l); ok {
+			if host := normHost(lhs); host != "" {
+				d.assigns[host] = append(d.assigns[host], detAssign{line: i + 1, rhs: rhs})
+			}
+			continue
+		}
 		if lhs, rhs, ok := detParseAssignment(l); ok {
 			if host := normHost(lhs); host != "" {
 				d.assigns[host] = append(d.assigns[host], detAssign{line: i + 1, rhs: rhs})
 			}
 		}
 	}
+}
+
+// detParseDeclarationInit parses a simple C declaration with an initializer
+// (`char c_flag = 'N';`, `long n = 0;`, `char buf[4] = "A";`) as an
+// assignment at the declaration line. Initializers outside the simple
+// expression subset (calls, compound literals, address-of, casts) are ignored
+// rather than guessed.
+func detParseDeclarationInit(line string) (lhs, rhs string, ok bool) {
+	l := strings.TrimSpace(line)
+	if l == "" {
+		return "", "", false
+	}
+	semi := detFindTopLevelSemi(l)
+	if semi < 0 {
+		return "", "", false
+	}
+	stmt := strings.TrimSpace(l[:semi])
+	eq := detFindAssignEq(stmt)
+	if eq <= 0 {
+		return "", "", false
+	}
+	decl := strings.TrimSpace(stmt[:eq])
+	rhs = strings.TrimSpace(stmt[eq+1:])
+	if decl == "" || rhs == "" || !detSimpleDeclInitializer(rhs) {
+		return "", "", false
+	}
+	fields := strings.Fields(decl)
+	if len(fields) < 2 || !detIsCTypeToken(fields[0]) {
+		return "", "", false
+	}
+	for _, tok := range fields[:len(fields)-1] {
+		if tok == "*" || strings.ContainsAny(tok, "*()[]=;,{}\"'") {
+			return "", "", false
+		}
+		if !detIsCTypeToken(tok) && !detIsCQualifier(tok) {
+			return "", "", false
+		}
+	}
+	name := fields[len(fields)-1]
+	if strings.ContainsAny(name, "*()=;,{}\"'.") {
+		return "", "", false
+	}
+	if i := strings.IndexByte(name, '['); i >= 0 {
+		// A simple array declarator (`buf[4]`) is still a scalar host for
+		// bind/predicate provenance; a malformed suffix is ignored.
+		if !strings.HasSuffix(name, "]") {
+			return "", "", false
+		}
+		name = name[:i]
+	}
+	if _, ok := detSimpleIdent(name); !ok {
+		return "", "", false
+	}
+	return name, rhs, true
+}
+
+func detIsCTypeToken(tok string) bool {
+	switch strings.ToLower(tok) {
+	case "char", "varchar", "varchar2", "int", "long", "short", "float", "double", "bool", "boolean":
+		return true
+	}
+	return false
+}
+
+func detIsCQualifier(tok string) bool {
+	switch strings.ToLower(tok) {
+	case "unsigned", "signed", "const", "volatile", "static", "register":
+		return true
+	}
+	return false
+}
+
+func detFindTopLevelSemi(s string) int {
+	quote := byte(0)
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ';':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func detFindAssignEq(s string) int {
+	quote := byte(0)
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case '=':
+			if depth != 0 {
+				continue
+			}
+			if i+1 < len(s) && s[i+1] == '=' {
+				i++
+				continue
+			}
+			if i > 0 && strings.ContainsRune("=!<>+-*/%&|^", rune(s[i-1])) {
+				continue
+			}
+			return i
+		}
+	}
+	return -1
+}
+
+// detSimpleDeclInitializer accepts the literal/identifier/operator subset the
+// derived resolver understands, rejecting calls, braces, casts and address-of
+// forms so an unmodelled initializer never becomes provenance.
+func detSimpleDeclInitializer(raw string) bool {
+	t := strings.TrimSpace(raw)
+	if t == "" || strings.ContainsAny(t, "(){}[];,") || strings.Contains(t, "->") || strings.Contains(t, "&") {
+		return false
+	}
+	if _, _, ok := detDerivedLiteral(t); ok {
+		return true
+	}
+	hasAtom := false
+	for i := 0; i < len(t); i++ {
+		c := t[i]
+		if c == '\'' || c == '"' {
+			j := i + 1
+			for j < len(t) {
+				if t[j] == '\\' && j+1 < len(t) {
+					j += 2
+					continue
+				}
+				if t[j] == c {
+					break
+				}
+				j++
+			}
+			if j >= len(t) {
+				return false
+			}
+			hasAtom = true
+			i = j
+			continue
+		}
+		switch {
+		case c == '_' || unicode.IsLetter(rune(c)):
+			hasAtom = true
+		case c >= '0' && c <= '9':
+			hasAtom = true
+		case c == ' ' || c == '\t':
+		case strings.ContainsRune("+-*/%!<>=?:|^.", rune(c)):
+		default:
+			return false
+		}
+	}
+	return hasAtom
 }
 
 // resolveBind resolves one legacy bind host at beforeLine into a Go
@@ -191,6 +389,9 @@ func (d *detDerivedCtx) resolveAssignedHost(host string, beforeLine, depth int, 
 		if !found {
 			return "", "", "", false
 		}
+		if d.hostEscapedBetween(host, best.line, beforeLine) {
+			return "", "", "", false
+		}
 		if expr, typ, ok := d.resolveExpr(best.rhs, best.line, depth+1, cloneVisited(visited)); ok {
 			return expr, typ, "", true
 		}
@@ -213,6 +414,11 @@ func (d *detDerivedCtx) resolveAssignedHost(host string, beforeLine, depth int, 
 		if d.hostOverwrittenByQuery(host, a.line, beforeLine) {
 			continue
 		}
+		// An intervening address-of/out-param write means the visible
+		// assignment no longer determines the value on every path.
+		if d.hostEscapedBetween(host, a.line, beforeLine) {
+			continue
+		}
 		if d.ctrl.dominates(a.line, useAnc) {
 			if dom == nil || a.line > dom.line {
 				copyA := a
@@ -231,6 +437,9 @@ func (d *detDerivedCtx) resolveAssignedHost(host string, beforeLine, depth int, 
 			continue
 		}
 		if d.hostOverwrittenByQuery(host, a.line, beforeLine) {
+			continue
+		}
+		if d.hostEscapedBetween(host, a.line, beforeLine) {
 			continue
 		}
 		if a.line <= domLine {
@@ -326,7 +535,19 @@ func (d *detDerivedCtx) resolveAssignChain(host string, overrides []detAssign, d
 	}
 	// The chain must be complete (has else) or have a dominating fallback.
 	hasElse := chain[len(chain)-1].Sub == "else"
-	if !hasElse && dom == nil {
+	// A fallback is needed only when the chain has no else arm or some arm
+	// leaves the host unchanged. A complete chain with every arm assigning
+	// does not depend on the pre-chain value at all, so an unresolvable
+	// dominating initializer (for example an unexplained pre-assignment)
+	// must not veto the complete chain.
+	needFallback := !hasElse
+	for _, c := range chain {
+		if _, ok := armAssign[c]; !ok {
+			needFallback = true
+			break
+		}
+	}
+	if needFallback && dom == nil {
 		return "", "", false
 	}
 	// Every override must be one of the chain arms and dominate its arm's end.
@@ -343,7 +564,7 @@ func (d *detDerivedCtx) resolveAssignChain(host string, overrides []detAssign, d
 		}
 	}
 	var fallbackExpr, fallbackTyp string
-	if dom != nil {
+	if needFallback && dom != nil {
 		e, t, ok := d.resolveExpr(dom.rhs, dom.line, depth+1, cloneVisited(visited))
 		if !ok {
 			return "", "", false
@@ -408,7 +629,7 @@ func (d *detDerivedCtx) resolveAssignChain(host string, overrides []detAssign, d
 		typ = "string"
 	}
 	if elseVal == "" {
-		if !hasElse || fallbackExpr == "" {
+		if fallbackExpr == "" {
 			return "", "", false
 		}
 		elseVal = fallbackExpr
@@ -456,6 +677,130 @@ func (d *detDerivedCtx) hostOverwrittenByQuery(host string, afterLine, beforeLin
 	return false
 }
 
+// hostEscapedBetween reports whether a call between afterLine and beforeLine
+// takes the host's address, which may overwrite it through an out-parameter.
+// Such a host's earlier assignment/initializer is not known at the use site.
+func (d *detDerivedCtx) hostEscapedBetween(host string, afterLine, beforeLine int) bool {
+	if d == nil || host == "" || len(d.lines) == 0 {
+		return false
+	}
+	if afterLine < 0 {
+		afterLine = 0
+	}
+	for i := afterLine; i < len(d.lines); i++ {
+		lineNo := i + 1
+		if beforeLine > 0 && lineNo >= beforeLine {
+			break
+		}
+		if detLineAddressesHost(d.lines[i], host) {
+			return true
+		}
+	}
+	return false
+}
+
+func detLineAddressesHost(line, host string) bool {
+	quote := byte(0)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c != '&' {
+			continue
+		}
+		if i > 0 && line[i-1] == '&' {
+			continue
+		}
+		if i+1 < len(line) && line[i+1] == '&' {
+			continue
+		}
+		// Passing the address to a known read-only API (Fadd32/userlog/...)
+		// does not overwrite the host; an Fget or unknown helper can.
+		if detEnclosingCallReadOnly(line, i) {
+			continue
+		}
+		j := i + 1
+		// Scan the argument tail for an identifier matching the host. Casts
+		// such as `(char *)&x` or `&(char *)x` include non-host tokens that
+		// simply don't match.
+		for j < len(line) {
+			ch := line[j]
+			if ch == ',' || ch == ';' || ch == ')' {
+				break
+			}
+			if ch == '_' || unicode.IsLetter(rune(ch)) {
+				k := j
+				for k < len(line) && (line[k] == '_' || unicode.IsLetter(rune(line[k])) || unicode.IsDigit(rune(line[k]))) {
+					k++
+				}
+				if normHost(line[j:k]) == host {
+					return true
+				}
+				j = k
+				continue
+			}
+			j++
+		}
+	}
+	return false
+}
+
+// detEnclosingCallReadOnly reports whether the address-of at ampIdx sits in
+// the arguments of a call known to only read through its pointer argument.
+func detEnclosingCallReadOnly(line string, ampIdx int) bool {
+	name := detEnclosingCallName(line, ampIdx)
+	if name == "" {
+		return false
+	}
+	switch strings.ToLower(name) {
+	case "fadd32", "fadd", "fadd64", "fprint32", "fprint", "userlog", "errlog",
+		"tpreturn", "tpabort", "tpterm", "tpfree", "strlen", "strcmp", "strncmp",
+		"initdblvl", "fstrerror32":
+		return true
+	}
+	return false
+}
+
+func detEnclosingCallName(line string, ampIdx int) string {
+	depth := 0
+	for k := ampIdx - 1; k >= 0; k-- {
+		switch line[k] {
+		case ')':
+			depth++
+		case '(':
+			if depth > 0 {
+				depth--
+				continue
+			}
+			j := k - 1
+			for j >= 0 && (line[j] == ' ' || line[j] == '\t' || line[j] == '\n' || line[j] == '\r') {
+				j--
+			}
+			end := j + 1
+			for j >= 0 && (line[j] == '_' || unicode.IsLetter(rune(line[j])) || unicode.IsDigit(rune(line[j]))) {
+				j--
+			}
+			if end > j+1 {
+				return line[j+1 : end]
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
 // detControlIndex maps source lines to their enclosing branch/loop ancestry
 // from a flow tree, plus parent/children links for recognizing if/else chains.
 type detControlIndex struct {
@@ -478,10 +823,11 @@ func buildDetControlIndex(tree *flow.Tree, numLines int) *detControlIndex {
 	}
 	var build func(nodes []*flow.Node, path []*flow.Node, parent *flow.Node)
 	build = func(nodes []*flow.Node, path []*flow.Node, parent *flow.Node) {
-		if parent == nil {
-			// Register root children under nil parent explicitly.
-			idx.children[nil] = nodes
-		} else if _, ok := idx.children[parent]; !ok {
+		// Register only the first child list seen for a parent. Non-branch
+		// nodes recursively share their parent (including the root's nil
+		// parent), so overwriting here would erase the root sibling list and
+		// make root-level if/else chains look unchainable.
+		if _, ok := idx.children[parent]; !ok {
 			idx.children[parent] = nodes
 		}
 		for _, n := range nodes {
@@ -683,12 +1029,12 @@ func (d *detDerivedCtx) resolveIdent(name string, line, depth int, visited map[s
 	host := normHost(name)
 	if d.reqMap != nil {
 		if f := d.reqMap[host]; f != "" {
-			return "request." + f, fieldTypeFromSpec(f, d.s, true), true
+			return "request." + f, d.requestFieldType(f), true
 		}
 	}
 	if host == "" && d.byName != nil {
 		if f := d.byName[strings.ToLower(name)]; f != "" {
-			return "request." + f, fieldTypeFromSpec(f, d.s, true), true
+			return "request." + f, d.requestFieldType(f), true
 		}
 	}
 	if d.locals != nil {
@@ -710,14 +1056,24 @@ func (d *detDerivedCtx) resolveIdent(name string, line, depth int, visited map[s
 		}
 	}
 	if d.scalarCaps != nil {
-		if cap, ok := d.scalarCaps[host]; ok && cap != "" {
-			return cap, "int64", true
+		if cap, ok := d.scalarCaps[host]; ok {
+			if expr := detProducerExpr(cap); expr != "" {
+				typ := cap.typ
+				if typ == "" {
+					typ = "int64"
+				}
+				return expr, typ, true
+			}
 		}
 	}
 	if d.producers != nil {
 		if prd, ok := d.producers[host]; ok {
 			if expr := detProducerExpr(prd); expr != "" {
-				return expr, "string", true
+				typ := prd.typ
+				if typ == "" {
+					typ = "string"
+				}
+				return expr, typ, true
 			}
 		}
 	}
@@ -798,6 +1154,23 @@ func (d *detDerivedCtx) resolveOperatorExpr(raw string, line, depth int, visited
 				i = j
 				continue
 			}
+			// A numeric producer whose Go expression is a string row field
+			// (sql.NullString.String) needs the numeric parse expression when
+			// it participates in arithmetic/comparison.
+			if d.producers != nil {
+				if prd, ok := d.producers[normHost(name)]; ok {
+					if v, vok := detProducerCondVal(prd); vok && v.kind == detValNumber {
+						typ := prd.numericType
+						if typ == "" {
+							typ = "int64"
+						}
+						sb.WriteString(" " + v.expr + " ")
+						varTypes = append(varTypes, typ)
+						i = j
+						continue
+					}
+				}
+			}
 			expr, typ, ok := d.resolveIdent(name, line, depth+1, visited)
 			if !ok {
 				return "", "", false
@@ -859,9 +1232,18 @@ func (d *detDerivedCtx) resolveOperatorExpr(raw string, line, depth int, visited
 	if !hasOp && len(varTypes) == 0 {
 		return "", "", false
 	}
+	for _, vt := range varTypes {
+		// A repeated request field is a Go slice. C string equality on it is
+		// not a Go comparison (and arithmetic is not either); refuse rather
+		// than emitting an uncompilable predicate or flattening first-element
+		// semantics.
+		if strings.HasPrefix(strings.TrimSpace(vt), "[]") {
+			return "", "", false
+		}
+	}
 	if hasArith {
 		for _, vt := range varTypes {
-			if strings.TrimSpace(vt) == "string" || strings.HasPrefix(strings.TrimSpace(vt), "[]") || strings.TrimSpace(vt) == "bool" {
+			if strings.TrimSpace(vt) == "string" || strings.TrimSpace(vt) == "bool" {
 				return "", "", false
 			}
 		}
@@ -900,6 +1282,9 @@ func detDerivedLiteral(raw string) (string, string, bool) {
 		return t, "bool", true
 	}
 	num := strings.TrimRight(t, "LlUu")
+	if strings.Contains(num, ".") {
+		num = strings.TrimRight(num, "Ff")
+	}
 	if isDetNumber(num) {
 		if strings.Contains(num, ".") {
 			return num, "float64", true
@@ -986,6 +1371,15 @@ func detSplitTernary(s string) (cond, a, b string, ok bool) {
 	return strings.TrimSpace(s[:qIdx]), strings.TrimSpace(s[qIdx+1 : colonIdx]), strings.TrimSpace(s[colonIdx+1:]), true
 }
 
+func (d *detDerivedCtx) requestFieldType(goField string) string {
+	if d != nil && d.reqTypes != nil {
+		if t := strings.TrimSpace(d.reqTypes[strings.ToLower(goField)]); t != "" {
+			return t
+		}
+	}
+	return fieldTypeFromSpec(goField, d.s, true)
+}
+
 func fieldTypeFromSpec(goField string, s *Service, request bool) string {
 	if s == nil {
 		return "string"
@@ -1000,22 +1394,24 @@ func fieldTypeFromSpec(goField string, s *Service, request bool) string {
 }
 
 // buildDetScalarCaptures indexes scalar (COUNT) query row hosts to the
-// deterministic capture variable so derived locals can reference counts.
-func buildDetScalarCaptures(ordered []*detCall) map[string]string {
-	out := map[string]string{}
+// deterministic capture producer (an int64 count) so derived locals and
+// branch predicates can reference counts with their real Go type.
+func buildDetScalarCaptures(ordered []*detCall) map[string]detProducer {
+	out := map[string]detProducer{}
 	for _, dc := range ordered {
 		if dc.shape != "scalar" || dc.query == nil {
 			continue
 		}
+		prod := detProducer{expr: dc.capture, typ: "int64", condKind: detValNumber, numericType: "int64"}
 		for _, hv := range dc.query.RowShape {
 			if h := normHost(hv); h != "" {
-				out[h] = dc.capture
+				out[h] = prod
 			}
 		}
 		for _, b := range dc.query.Binds {
 			if h := normHost(b); h != "" {
 				if _, ok := out[h]; !ok {
-					out[h] = dc.capture
+					out[h] = prod
 				}
 			}
 		}

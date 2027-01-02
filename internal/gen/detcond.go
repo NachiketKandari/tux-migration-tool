@@ -1,6 +1,7 @@
 package gen
 
 import (
+	"strconv"
 	"strings"
 
 	"tux-migration-tool/internal/common"
@@ -18,6 +19,98 @@ type detCondCtx struct {
 	producers map[string]detProducer
 	declared  []plan.FnParam
 	locals    map[string]detLocal
+	// derived supplies control-flow/dominance-aware assignment chains,
+	// declaration initializers, scalar captures and helper locals at the
+	// predicate's source line. line is the line the predicate is evaluated at.
+	derived *detDerivedCtx
+	line    int
+	// reqTypes maps lowercased request Go field names to their contract type
+	// (for example "[]string" for a repeated field). A repeated field is not
+	// a string scalar; predicates that would have to compare the slice stay
+	// explicit refusals instead of emitting uncompilable Go.
+	reqTypes map[string]string
+}
+
+// at returns a copy of ctx bound to a source line for derived provenance.
+func (ctx detCondCtx) at(line int) detCondCtx {
+	ctx.line = line
+	return ctx
+}
+
+func detKindForType(typ string) detValKind {
+	t := strings.TrimSpace(typ)
+	t = strings.TrimPrefix(t, "*")
+	t = strings.TrimSpace(t)
+	switch t {
+	case "":
+		return detValString
+	case "bool":
+		return detValBool
+	case "int", "int8", "int16", "int32", "int64",
+		"uint", "uint8", "uint16", "uint32", "uint64",
+		"float32", "float64", "byte", "rune":
+		return detValNumber
+	}
+	if strings.HasPrefix(t, "[]") {
+		return detValSlice
+	}
+	return detValString
+}
+
+// requestFieldVal renders one request contract field as a predicate value with
+// its contract type. []string fields stay detValSlice so comparisons refuse.
+func (ctx detCondCtx) requestFieldVal(field string) detVal {
+	kind := detValString
+	if ctx.reqTypes != nil {
+		if typ, ok := ctx.reqTypes[strings.ToLower(field)]; ok && typ != "" {
+			kind = detKindForType(typ)
+		}
+	}
+	return detVal{expr: "request." + field, kind: kind}
+}
+
+// detProducerCondVal renders a producer into a predicate value with its
+// declared scalar kind. A numeric row producer is a sql.NullString .String in
+// generated Go, so comparison converts it only here (arguments and response
+// shaping keep the raw .String expression).
+func detProducerCondVal(prd detProducer) (detVal, bool) {
+	expr := detProducerExpr(prd)
+	if expr == "" {
+		return detVal{}, false
+	}
+	kind := prd.condKind
+	if kind == detValUnknown {
+		kind = detValString
+	}
+	switch kind {
+	case detValString:
+		return detVal{expr: expr, kind: detValString}, true
+	case detValBool:
+		if detProducerArgType(prd) != "bool" {
+			return detVal{}, false
+		}
+		return detVal{expr: expr, kind: detValBool}, true
+	case detValNumber:
+		typ := prd.numericType
+		if typ == "" {
+			typ = "int64"
+		}
+		if detProducerArgType(prd) == "string" || strings.HasSuffix(expr, ".String") {
+			if typ == "float64" {
+				return detVal{
+					expr: "func() float64 { v, _ := strconv.ParseFloat(" + expr + ", 64); return v }()",
+					kind: detValNumber,
+				}, true
+			}
+			return detVal{
+				expr: "func() int64 { v, _ := strconv.ParseInt(" + expr + ", 10, 64); return v }()",
+				kind: detValNumber,
+			}, true
+		}
+		return detVal{expr: expr, kind: detValNumber}, true
+	default:
+		return detVal{}, false
+	}
 }
 
 type detValKind int
@@ -27,6 +120,7 @@ const (
 	detValString
 	detValNumber
 	detValBool
+	detValSlice
 )
 
 type detVal struct {
@@ -46,6 +140,16 @@ func detGoCond(e *pred.Expr, ctx detCondCtx) (string, bool) {
 		goField := common.FieldFromFML(field)
 		if goField == "" {
 			return "", false
+		}
+		typ := ""
+		if ctx.reqTypes != nil {
+			typ = strings.TrimSpace(ctx.reqTypes[strings.ToLower(goField)])
+		}
+		if strings.HasPrefix(typ, "[]") {
+			if present {
+				return "len(request." + goField + ") != 0", true
+			}
+			return "len(request." + goField + ") == 0", true
 		}
 		if present {
 			return "request." + goField + ` != ""`, true
@@ -81,36 +185,28 @@ func (ctx detCondCtx) identValue(name string) (detVal, bool) {
 	host := normHost(name)
 	if host != "" {
 		if f := ctx.reqByHost[host]; f != "" {
-			return detVal{expr: "request." + f, kind: detValString}, true
+			return ctx.requestFieldVal(f), true
 		}
 		if loc, ok := ctx.locals[host]; ok && loc.goName != "" {
-			kind := detValString
-			if t := strings.TrimSpace(loc.typ); t != "" && t != "string" {
-				kind = detValNumber
-			}
-			return detVal{expr: loc.goName, kind: kind}, true
+			return detVal{expr: loc.goName, kind: detKindForType(loc.typ)}, true
 		}
 		if prd, ok := ctx.producers[host]; ok {
-			if expr := detProducerExpr(prd); expr != "" {
-				return detVal{expr: expr, kind: detValString}, true
+			if v, ok := detProducerCondVal(prd); ok {
+				return v, true
 			}
 		}
 	}
 	if f := ctx.byName[strings.ToLower(name)]; f != "" {
-		return detVal{expr: "request." + f, kind: detValString}, true
+		return ctx.requestFieldVal(f), true
 	}
 	for _, pr := range ctx.declared {
 		if pr.Name == name || normHost(pr.Name) == host {
-			kind := detValString
-			t := strings.TrimSpace(strings.TrimPrefix(pr.Type, "*"))
-			if t == "int" || t == "int32" || t == "int64" || t == "float32" || t == "float64" || t == "bool" {
-				if t == "bool" {
-					kind = detValBool
-				} else {
-					kind = detValNumber
-				}
-			}
-			return detVal{expr: pr.Name, kind: kind}, true
+			return detVal{expr: pr.Name, kind: detKindForType(pr.Type)}, true
+		}
+	}
+	if ctx.derived != nil {
+		if expr, typ, ok := ctx.derived.resolveIdent(name, ctx.line, 1, map[string]bool{}); ok && expr != "" {
+			return detVal{expr: expr, kind: detKindForType(typ)}, true
 		}
 	}
 	return detVal{}, false
@@ -194,6 +290,17 @@ func (ctx detCondCtx) exprValue(e *pred.Expr, parentPrec int) (detVal, bool) {
 			return detVal{expr: s, kind: detValBool}, true
 		}
 		return detVal{}, false
+	case pred.KindRaw:
+		// A degraded predicate (for example one containing a C ternary) can
+		// still be rendered when the derived resolver understands every token
+		// as a boolean expression; anything else stays unresolved.
+		if ctx.derived != nil {
+			visited := map[string]bool{}
+			if expr, typ, ok := ctx.derived.resolveExpr(e.Text, ctx.line, 1, visited); ok && expr != "" && strings.TrimSpace(typ) == "bool" {
+				return detVal{expr: expr, kind: detValBool}, true
+			}
+		}
+		return detVal{}, false
 	default:
 		return detVal{}, false
 	}
@@ -211,6 +318,9 @@ func detLiteralVal(text string) (detVal, bool) {
 		return detVal{expr: t, kind: detValString}, true
 	}
 	num := strings.TrimRight(t, "LlUu")
+	if strings.Contains(num, ".") {
+		num = strings.TrimRight(num, "Ff")
+	}
 	if isDetNumber(num) {
 		return detVal{expr: num, kind: detValNumber}, true
 	}
@@ -221,26 +331,114 @@ func detStrcmpCmp(e *pred.Expr, ctx detCondCtx) (string, bool) {
 	if e == nil || e.Kind != pred.KindCmp || (e.Op != "==" && e.Op != "!=") {
 		return "", false
 	}
-	if e.R == nil || e.R.Kind != pred.KindLit || strings.TrimSpace(e.R.Text) != "0" {
+	zeroR := e.R != nil && e.R.Kind == pred.KindLit && strings.TrimSpace(e.R.Text) == "0"
+	zeroL := e.L != nil && e.L.Kind == pred.KindLit && strings.TrimSpace(e.L.Text) == "0"
+	if zeroR && e.L != nil && e.L.Kind == pred.KindCall {
+		return detStrcmpCallEquality(e.L, e.Op, ctx)
+	}
+	if zeroL && e.R != nil && e.R.Kind == pred.KindCall {
+		return detStrcmpCallEquality(e.R, e.Op, ctx)
+	}
+	return "", false
+}
+
+// detStrcmpCallEquality renders strcmp equality and the one provably
+// equivalent strncmp shape: strncmp(s, "LIT", N) compared to 0 where N equals
+// the literal's byte length (and either side carries the literal), which is
+// exactly strings.HasPrefix(s, "LIT"). Length-bounded tests with a different N
+// stay refused rather than becoming a full equality or a guessed prefix.
+func detStrcmpCallEquality(call *pred.Expr, op string, ctx detCondCtx) (string, bool) {
+	if call == nil || call.Kind != pred.KindCall {
 		return "", false
 	}
-	if e.L == nil || e.L.Kind != pred.KindCall || (e.L.Name != "strcmp" && e.L.Name != "strncmp") || len(e.L.Args) != 2 {
+	switch call.Name {
+	case "strcmp":
+		if len(call.Args) != 2 || (op != "==" && op != "!=") {
+			return "", false
+		}
+		a, ok := detStrcmpOperand(call.Args[0], ctx)
+		if !ok {
+			return "", false
+		}
+		b, ok := detStrcmpOperand(call.Args[1], ctx)
+		if !ok {
+			return "", false
+		}
+		return a + " " + op + " " + b, true
+	case "strncmp":
+		if len(call.Args) != 3 {
+			return "", false
+		}
+		if op != "==" && op != "!=" {
+			return "", false
+		}
+		n, ok := detStrncmpLen(call.Args[2])
+		if !ok {
+			return "", false
+		}
+		var litExpr, otherExpr string
+		litArg, otherRaw := "", ""
+		if isDetStringLiteralArg(call.Args[0]) {
+			litArg, otherRaw = call.Args[0], call.Args[1]
+		} else if isDetStringLiteralArg(call.Args[1]) {
+			litArg, otherRaw = call.Args[1], call.Args[0]
+		} else {
+			return "", false
+		}
+		litVal, ok := detStrcmpLiteralOperand(litArg)
+		if !ok {
+			return "", false
+		}
+		unq, err := strconv.Unquote(litVal)
+		if err != nil || len(unq) != n {
+			return "", false
+		}
+		otherExpr, ok = detStrcmpOperand(otherRaw, ctx)
+		if !ok || otherExpr == "" {
+			return "", false
+		}
+		litExpr = litVal
+		prefix := "strings.HasPrefix(" + otherExpr + ", " + litExpr + ")"
+		if op == "==" {
+			return prefix, true
+		}
+		return "!" + prefix, true
+	}
+	return "", false
+}
+
+func isDetStringLiteralArg(raw string) bool {
+	parts := parseDetArg(raw)
+	t := strings.TrimSpace(parts.literal)
+	if parts.root != "" || len(t) < 2 {
+		return false
+	}
+	return strings.HasPrefix(t, `"`) && strings.HasSuffix(t, `"`)
+}
+
+func detStrcmpLiteralOperand(raw string) (string, bool) {
+	parts := parseDetArg(raw)
+	if parts.literal == "" || parts.root != "" {
 		return "", false
 	}
-	if e.L.Name == "strncmp" {
-		// flow refuses strncmp for code: it is a length-bounded test, not
-		// string equality. Keep the same refusal here.
+	v, ok := detLiteralVal(parts.literal)
+	if !ok || v.kind != detValString {
 		return "", false
 	}
-	a, ok := detStrcmpOperand(e.L.Args[0], ctx)
-	if !ok {
-		return "", false
+	return v.expr, true
+}
+
+func detStrncmpLen(raw string) (int, bool) {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return 0, false
 	}
-	b, ok := detStrcmpOperand(e.L.Args[1], ctx)
-	if !ok {
-		return "", false
+	t = strings.TrimRight(t, "LlUu")
+	n, err := strconv.Atoi(t)
+	if err != nil || n < 0 {
+		return 0, false
 	}
-	return a + " " + e.Op + " " + b, true
+	return n, true
 }
 
 func parseDetCond(text string) pred.Expr {
@@ -248,18 +446,10 @@ func parseDetCond(text string) pred.Expr {
 }
 
 func detStrcmpEquality(call *pred.Expr, op string, ctx detCondCtx) (string, bool) {
-	if call == nil || call.Kind != pred.KindCall || call.Name != "strcmp" || len(call.Args) != 2 {
+	if call == nil || call.Kind != pred.KindCall {
 		return "", false
 	}
-	a, ok := detStrcmpOperand(call.Args[0], ctx)
-	if !ok {
-		return "", false
-	}
-	b, ok := detStrcmpOperand(call.Args[1], ctx)
-	if !ok {
-		return "", false
-	}
-	return a + " " + op + " " + b, true
+	return detStrcmpCallEquality(call, op, ctx)
 }
 
 func detStrcmpOperand(raw string, ctx detCondCtx) (string, bool) {
@@ -272,6 +462,13 @@ func detStrcmpOperand(raw string, ctx detCondCtx) (string, bool) {
 		return v.expr, true
 	}
 	if parts.root == "" {
+		return "", false
+	}
+	// strcmp(x, NULL) is not a string-presence test: C's strcmp takes two
+	// string pointers, so passing NULL is undefined (and in practice a null
+	// dereference), not an empty-string or presence comparison. Refuse it
+	// explicitly rather than translating to `x != ""`.
+	if strings.EqualFold(strings.TrimSpace(parts.root), "NULL") {
 		return "", false
 	}
 	v, ok := ctx.identValue(parts.root)

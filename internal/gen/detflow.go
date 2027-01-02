@@ -250,10 +250,10 @@ func (r *detFlowRenderer) setFnHelperReturn(outs []plan.FnParam, returnType stri
 
 func (r *detFlowRenderer) markSQLCodeCovered(nodes []*flow.Node, callLines map[int]bool) {
 	for i, n := range nodes {
-		if n.Kind == flow.KindBranch && flow.ParseGuardPolicy(n.Cond).IsSet() {
+		if n.Kind == flow.KindBranch && detStatusPolicyArm(n.Cond) {
 			if i > 0 {
 				prev := nodes[i-1]
-				covered := prev.Kind == flow.KindSQL
+				covered := prev.Kind == flow.KindSQL || r.sqlCovered[prev]
 				if prev.Kind == flow.KindStmt || prev.Kind == flow.KindUnknown {
 					for l := prev.Line; l <= prev.EndLine; l++ {
 						if callLines[l] {
@@ -272,6 +272,18 @@ func (r *detFlowRenderer) markSQLCodeCovered(nodes []*flow.Node, callLines map[i
 		}
 		r.markSQLCodeCovered(n.Children, callLines)
 	}
+}
+
+// detStatusPolicyArm reports whether a branch condition is a pure SQL status
+// policy arm owned by the error-policy layer: a strict/tolerant guard
+// (`SQLCODE != 0`, `SQLCODE != 0 && SQLCODE != NO_DATA_FOUND`) or the benign
+// success arm (`SQLCODE == NO_DATA_FOUND`). Mixed business predicates are not
+// policy arms and stay gated by normal predicate translation.
+func detStatusPolicyArm(cond string) bool {
+	if strings.TrimSpace(cond) == "" {
+		return false
+	}
+	return flow.ParseGuardPolicy(cond).IsSet() || flow.IsBenignStatusCond(cond)
 }
 
 // setScopeRoot configures a controller endpoint already selected to one
@@ -566,7 +578,7 @@ func (r *detFlowRenderer) branchCond(n *flow.Node, chainRoot bool) (string, bool
 	}
 	if residual, ok := r.scenarioResidual[n]; ok && strings.TrimSpace(residual) != "" {
 		e := parseDetCond(residual)
-		return detGoCond(&e, r.cond)
+		return detGoCond(&e, r.cond.at(n.Line))
 	}
 	if n.Sub == "else" {
 		if !chainRoot {
@@ -575,13 +587,13 @@ func (r *detFlowRenderer) branchCond(n *flow.Node, chainRoot bool) (string, bool
 		return r.deriveElseCond(n)
 	}
 	if n.Predicate != nil {
-		return detGoCond(n.Predicate, r.cond)
+		return detGoCond(n.Predicate, r.cond.at(n.Line))
 	}
 	if strings.TrimSpace(n.Cond) == "" {
 		return "", false
 	}
 	e := parseDetCond(n.Cond)
-	return detGoCond(&e, r.cond)
+	return detGoCond(&e, r.cond.at(n.Line))
 }
 
 func (r *detFlowRenderer) deriveElseCond(n *flow.Node) (string, bool) {
@@ -597,7 +609,7 @@ func (r *detFlowRenderer) deriveElseCond(n *flow.Node) (string, bool) {
 		if b.Predicate == nil {
 			return "", false
 		}
-		cond, ok := detGoCond(b.Predicate, r.cond)
+		cond, ok := detGoCond(b.Predicate, r.cond.at(n.Line))
 		if !ok {
 			return "", false
 		}
@@ -800,7 +812,7 @@ func (r *detFlowRenderer) renderLoop(it *detItem, indent string) string {
 				r.recordGap(n, "loop")
 				return ""
 			}
-			goCond, ok := detGoCond(n.Predicate, r.cond)
+			goCond, ok := detGoCond(n.Predicate, r.cond.at(n.Line))
 			if !ok {
 				r.recordGap(n, "loop")
 				return ""
@@ -1440,7 +1452,11 @@ func (r *detFlowRenderer) emitCursorDispatch(sb *strings.Builder, g *detCursorGr
 			seenElse = true
 		default:
 			e := parseDetCond(a.legacy)
-			if cond, ok := detGoCond(&e, r.cond); ok && strings.TrimSpace(cond) != "" {
+			guardLine := a.line
+			if guardLine <= 0 {
+				guardLine = g.line
+			}
+			if cond, ok := detGoCond(&e, r.cond.at(guardLine)); ok && strings.TrimSpace(cond) != "" {
 				a.cond = cond
 				a.mapped = true
 			} else {
