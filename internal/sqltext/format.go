@@ -22,14 +22,25 @@ var formatClauseHeads = map[string]bool{
 // formatSelectPrefixes ride the SELECT head line (`SELECT DISTINCT a, …`).
 var formatSelectPrefixes = map[string]bool{"DISTINCT": true, "ALL": true, "UNIQUE": true}
 
+// formatCommaClauses are the non-SELECT top-level clauses whose comma lists
+// split one entry per line at formatIndent. FROM covers table lists, GROUP
+// and ORDER cover the list after GROUP BY / ORDER BY, and SET / RETURNING /
+// VALUES keep their existing assignment/item/tuple layout.
+var formatCommaClauses = map[string]bool{
+	"SET": true, "RETURNING": true, "VALUES": true,
+	"FROM": true, "GROUP": true, "ORDER": true,
+}
+
 // Format renders SQL in the shared pretty layout: top-level clauses start at
-// column zero, select-list entries, SET assignments, RETURNING items,
-// multi-row VALUES tuples and top-level AND/OR continuations are indented
-// one level, INSERT column lists and VALUES tuples split one item per line
-// inside their parens, and BETWEEN's AND never splits. Whitespace outside
-// string literals, quoted identifiers and comments is normalized; token
-// text, casing and literals are untouched, so the result stays executable
-// SQL and Format is idempotent. Empty input stays empty.
+// column zero, select-list entries, FROM table lists, GROUP BY / ORDER BY
+// items, SET assignments, RETURNING items, multi-row VALUES tuples and
+// top-level AND/OR continuations are indented one level, INSERT column lists
+// and VALUES tuples split one item per line inside their parens, and
+// BETWEEN's AND never splits. RETURNING's INTO output-bind list stays on one
+// line once INTO is seen. Whitespace outside string literals, quoted
+// identifiers and comments is normalized; token text, casing and literals are
+// untouched, so the result stays executable SQL and Format is idempotent.
+// Empty input stays empty.
 func Format(sql string) string {
 	toks := formatTokens(sql)
 	if len(toks) == 0 {
@@ -49,6 +60,8 @@ func Format(sql string) string {
 	// that clause per open paren; only depth-1 commas under INSERT/VALUES
 	// split, deeper function commas never do.
 	lastClause := ""
+	returningInto := false
+	updateHead := false
 	var parenStack []string
 	for i := 0; i < len(toks); i++ {
 		t := toks[i]
@@ -93,18 +106,36 @@ func Format(sql string) string {
 				inSelect = true
 				selectHead = true
 				lastClause = "SELECT"
+				returningInto = false
+				updateHead = false
 			case formatClauseHeads[up] &&
 				!(up == "FROM" && prevWord == "DELETE") &&
-				!(up == "SET" && prevWord == "UPDATE") &&
+				!(up == "SET" && (prevWord == "UPDATE" || updateHead)) &&
 				!(up == "WHEN" && caseDepth > 0):
 				w.newline("")
 				inSelect = false
 				lastClause = up
+				returningInto = false
 			case formatClauseHeads[up]:
 				// Held on the same line (DELETE FROM, MERGE's UPDATE SET,
 				// CASE's WHEN) but still a new list context.
 				inSelect = false
 				lastClause = up
+				returningInto = false
+			}
+			switch up {
+			case "UPDATE":
+				updateHead = true
+			case "SET":
+				updateHead = false
+			case "INSERT", "DELETE", "MERGE", "UNION", "MINUS", "INTERSECT":
+				updateHead = false
+			}
+			// RETURNING's OUT bind list after INTO is one logical target
+			// list; keep its commas inline instead of splitting them like
+			// RETURNING select expressions.
+			if up == "INTO" && lastClause == "RETURNING" {
+				returningInto = true
 			}
 			switch up {
 			case "CASE":
@@ -130,9 +161,12 @@ func Format(sql string) string {
 			switch {
 			case depth == 0 && inSelect:
 				w.newline(formatIndent)
-			case depth == 0 && (lastClause == "SET" || lastClause == "RETURNING" || lastClause == "VALUES"):
-				// UPDATE SET assignments, RETURNING items and
-				// inter-tuple VALUES commas: one entry per line.
+			case depth == 0 && lastClause == "RETURNING" && returningInto:
+				// RETURNING ... INTO :a, :b: keep the OUT binds inline.
+			case depth == 0 && formatCommaClauses[lastClause]:
+				// UPDATE SET assignments, RETURNING items, inter-tuple
+				// VALUES commas, FROM table lists and GROUP/ORDER BY
+				// items: one entry per line.
 				w.newline(formatIndent)
 			case depth == 1 && len(parenStack) > 0 && (parenStack[len(parenStack)-1] == "INSERT" || parenStack[len(parenStack)-1] == "VALUES"):
 				// INSERT column lists and VALUES tuples: one item per
