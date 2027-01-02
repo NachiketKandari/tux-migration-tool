@@ -69,15 +69,18 @@ const (
 	ReasonStoreArgUnresolved = "R-STORE-ARG-UNRESOLVED"
 
 	// ReasonResponseFieldUnresolved is a response field with no row match,
-	// so it is emitted as a zero value. Two shapes carry it: the per-field
-	// list form ("response fields without row match") and the per-call form
-	// ("has no response-field match — kept for its error check"). P3's
-	// provenance-driven shaping targets this code.
+	// so it is emitted as a zero value, or a scalar capture that shaping
+	// could not attribute cleanly. Shapes carried here include the per-field
+	// list form ("response fields without row source"), the per-call form
+	// ("has no response-field match — kept for its error check"), the
+	// unused/by-position scalar notes, and an unmatched repeated response
+	// field. P3's provenance-driven shaping targets this code.
 	ReasonResponseFieldUnresolved = "R-RESPONSE-FIELD-UNRESOLVED"
 
-	// ReasonNoStoreCalls is a fn helper whose body rendered empty: the
-	// emitter understood the helper and produced no statements for it.
-	// internal/gen emits this as NoStoreCallsMark; on the corpus it is
+	// ReasonNoStoreCalls is a fn helper whose body rendered empty, or a
+	// controller body with no store calls resolved: the emitter understood
+	// the source and produced no store work for it. internal/gen emits the
+	// helper form with NoStoreCallsMark; on the corpus it is
 	// FnFindSampleItem, whose C body is FML plus tpcall with no SQL, so
 	// there is no store call to project and the old output was a bare
 	// `return 0` that read like an intentional no-op.
@@ -164,8 +167,10 @@ const (
 
 	// ReasonCallNotRendered is a planned store call or same-file helper the
 	// deterministic renderer did not emit (for example because it is guarded
-	// by an unrenderable branch/loop). It is never hoisted out of its guard;
-	// the emitted body carries one TODO naming the omitted call/helper.
+	// by an unrenderable branch/loop, or because the helper resolved to a
+	// package stub whose out-pointer contract the deterministic path cannot
+	// bind). It is never hoisted out of its guard; the emitted body carries
+	// one TODO naming the omitted call/helper.
 	ReasonCallNotRendered = "R-CALL-NOT-RENDERED"
 
 	// ReasonDetGateFailed marks a deterministic placeholder emitted because
@@ -259,6 +264,18 @@ var (
 	// anchor here silently pushed those two into R-UNCLASSIFIED.
 	storeArgRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*: no request-field provenance`)
 
+	// storeHelperArgRe matches the fn-helper store-arg wording mismatch:
+	// "FnSaveThing.c_item_id: no helper-param provenance for "c_item_id"
+	// (assignment at line 42 has no resolvable expression) — zero value
+	// passed; LLM maps it". It is a store-call argument whose provenance
+	// failed, emitted by detFnCallArgs rather than the bare-identifier
+	// detResolver.unresolved form (nestedHelperArgRe), so it belongs with
+	// R-STORE-ARG-UNRESOLVED: same call site and same underlying missing
+	// provenance, only the prose says "helper-param". Registering it keeps
+	// the wording mismatch from surfacing as R-UNCLASSIFIED.
+	storeHelperArgRe = regexp.MustCompile(
+		`^[A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*: no helper-param provenance`)
+
 	// rowSourceRe matches "response fields without row source (zero values): …".
 	// The wording changed in P3A and the change is load-bearing: the old
 	// "without row match" was emitted once per READ, so one unsourced field
@@ -273,12 +290,41 @@ var (
 	// response-field match — kept for its error check; …".
 	responseRoleRe = regexp.MustCompile(`^[a-z][A-Za-z0-9]* \([A-Za-z][A-Za-z0-9]*\) has no response-field match`)
 
+	// scalarShapeRe matches the two scalar-capture shaping notes emitted by
+	// detEmitShaping:
+	//
+	//	scalar getFoo unused in shaping — LLM maps its branch role
+	//	scalar getFoo mapped to FieldName by position — verify
+	//
+	// Both are response-shaping gaps (the scalar capture carries a value
+	// that did not become a response field cleanly), so they share
+	// R-RESPONSE-FIELD-UNRESOLVED. Neither is a separate reason code: P3's
+	// provenance-driven shaping is what closes them, the same workstream
+	// that closes the other R-RESPONSE-FIELD-UNRESOLVED shapes.
+	scalarShapeRe = regexp.MustCompile(
+		`^scalar [A-Za-z_][A-Za-z0-9_]* (?:unused in shaping|mapped to [A-Za-z_][A-Za-z0-9_]* by position)\b`)
+
+	// repeatedResponseFieldRe matches the unmatched repeated-response-field
+	// note: "repeated response field some_tag: occurrence loop values
+	// unresolved — LLM maps them". Same response-shaping provenance gap as
+	// the other R-RESPONSE-FIELD-UNRESOLVED shapes.
+	repeatedResponseFieldRe = regexp.MustCompile(
+		`^repeated response field \S+: occurrence loop values unresolved\b`)
+
 	// noStoreCallsRe matches the empty-helper-body marker internal/gen emits
 	// as "R-NO-STORE-CALLS: FnFindSampleItem — the helper body rendered
 	// empty; …". It is anchored on the code itself rather than on the prose
 	// after it: the prose is the human-readable half and may be reworded
 	// without the gap changing, whereas the code is what the census tracks.
 	noStoreCallsRe = regexp.MustCompile(`^` + ReasonNoStoreCalls + `\b`)
+
+	// noStoreCallsResolvedRe matches the controller form "no store calls
+	// resolved — legacy logic needs the LLM seam": the endpoint body had no
+	// resolved store work at all. Same meaning as the code-marked helper
+	// form above, so it uses R-NO-STORE-CALLS rather than being a second
+	// unclassified shape.
+	noStoreCallsResolvedRe = regexp.MustCompile(
+		`^no store calls resolved\b`)
 
 	// nestedHelperArgRe matches "FnInsertItem(c_item_id): no
 	// helper-param provenance — zero value passed; LLM maps it". It is the
@@ -305,10 +351,14 @@ var (
 	callOutsideGuardRe = regexp.MustCompile(`^` + ReasonCallOutsideItsGuard + `\b`)
 
 	// tpcallRe matches gen's `R-TPCALL: tpcall calls "SVC_EXAMPLE" at legacy
-	// line 4393 — a call into another service is not rendered; …`. The callee
-	// and line ride in the message so a gap names the specific dropped call
-	// rather than only the helper it sits in.
-	tpcallRe = regexp.MustCompile(`^(` + ReasonTPCallNotRendered + `\b|tpcall .+ site omitted)`)
+	// line 4393 — a call into another service is not rendered; …` and the
+	// placeholder-file marker `tp:SVC_EXAMPLE — SVC_SOURCE.pc:4390-4400`.
+	// The callee and line ride in the message so a gap names the specific
+	// dropped call rather than only the helper it sits in. The tp: marker
+	// is the same declared tpcall boundary recorded as a compilable stub,
+	// so it shares R-TPCALL instead of inflating R-UNCLASSIFIED.
+	tpcallRe = regexp.MustCompile(
+		`^(?:` + ReasonTPCallNotRendered + `\b|tpcall .+ site omitted|tp:\S+\s+—\s+\S+:\S+)`)
 
 	// responseReadKeptRe matches gen's "R-RESPONSE-READ-KEPT: getSampleItem
 	// (SampleItem) feeds no response field — the walk keeps it for its own sake;
@@ -319,6 +369,16 @@ var (
 	// callNotRenderedRe matches gen's "R-CALL-NOT-RENDERED: store call
 	// c.store.GetTA at line 42 — …" / "helper FnFillUsr at line 51 — …".
 	callNotRenderedRe = regexp.MustCompile(`^` + ReasonCallNotRendered + `\b`)
+
+	// unresolvedHelperOmittedRe matches "unresolved helper fn_stub call
+	// omitted — LLM maps it to the package stub" (detStubTODOs). It is a
+	// planned same-file helper the deterministic renderer omitted, which is
+	// exactly R-CALL-NOT-RENDERED's definition ("a planned store call or
+	// same-file helper the deterministic renderer did not emit"), not
+	// R-HELPER-ARG-UNRESOLVED (which is a zero value passed to an emitted
+	// helper call).
+	unresolvedHelperOmittedRe = regexp.MustCompile(
+		`^unresolved helper [A-Za-z_][A-Za-z0-9_]* call omitted\b`)
 
 	// detGateFailedRe matches the placeholder marker emitted when a
 	// deterministic body fails its gates.
@@ -348,11 +408,11 @@ var (
 // Classify still walks AllReasons so the reporting order is deterministic.
 var patterns = map[string][]*regexp.Regexp{
 	ReasonHelperArgUnresolved:       {helperArgRe},
-	ReasonStoreArgUnresolved:        {storeArgRe},
-	ReasonResponseFieldUnresolved:   {rowSourceRe, responseRoleRe},
-	ReasonNoStoreCalls:              {noStoreCallsRe},
+	ReasonStoreArgUnresolved:        {storeArgRe, storeHelperArgRe},
+	ReasonResponseFieldUnresolved:   {rowSourceRe, responseRoleRe, scalarShapeRe, repeatedResponseFieldRe},
+	ReasonNoStoreCalls:              {noStoreCallsRe, noStoreCallsResolvedRe},
 	ReasonResponseReadKept:          {responseReadKeptRe},
-	ReasonCallNotRendered:           {callNotRenderedRe},
+	ReasonCallNotRendered:           {callNotRenderedRe, unresolvedHelperOmittedRe},
 	ReasonDetGateFailed:             {detGateFailedRe},
 	ReasonLLMFailed:                 {llmFailedRe},
 	ReasonNestedHelperArgUnresolved: {nestedHelperArgRe},
@@ -389,6 +449,81 @@ func Classify(message string) string {
 	return ReasonUnclassified
 }
 
+// MessageShape normalizes one TODO message into a stable grouping key for
+// reporting. It is deliberately a DETERMINISTIC MESSAGE-SHAPE grouping, not
+// a semantic root-cause analysis: prose cannot recover dataflow roots, and
+// collapsing distinct messages that merely resemble each other would hide a
+// real gap. The transformation is conservative:
+//
+//   - double-quoted and single-quoted literals become <str>;
+//   - numeric literals, line numbers, line spans and byte offsets become
+//     <num>;
+//   - emitter-position names that may be plain lowercase (helper/function
+//     names after "unresolved helper", scalar captures, tpcall services and
+//     files, repeated-field tags) become <ident>;
+//   - code-like identifiers — dotted/qualified names, snake_case, mixed-case
+//     (Pascal/camel/initialism-prefixed), and letter+digit tokens — become
+//     <ident>;
+//   - a single identifier inside parentheses becomes (<ident>);
+//   - reason-code tokens (R-…) and prose words stay verbatim, so distinct
+//     message shapes remain distinct.
+//
+// Two messages with identical normalized shapes share an emitter template
+// and differ only in per-site/per-endpoint identifiers, literals or line
+// numbers. That is the repeat-occurrence proxy the census reports alongside
+// the raw occurrence total; it does not claim the two occurrences share a
+// semantic cause.
+func MessageShape(message string) string {
+	s := strings.TrimSpace(message)
+	// Literals first (before identifier/numeric normalization could split
+	// their contents). Single-quoted char literals are deliberately one
+	// character so an apostrophe in prose cannot pair with a later one.
+	s = doubleQuotedLiteralRe.ReplaceAllString(s, "<str>")
+	s = singleQuotedLiteralRe.ReplaceAllString(s, "<str>")
+	// Positional names that may be plain lowercase (not caught by the
+	// code-like identifier rule below).
+	s = unresolvedHelperShapeRe.ReplaceAllString(s, "${1}<ident>${2}")
+	s = scalarShapeNameRe.ReplaceAllString(s, "${1}<ident>${2}")
+	s = scalarMappedNameRe.ReplaceAllString(s, "${1}<ident>${2}")
+	s = tpcallSiteShapeRe.ReplaceAllString(s, "${1}<ident>${2}")
+	s = repeatedFieldShapeRe.ReplaceAllString(s, "${1}<ident>${2}")
+	s = tpPlaceholderShapeRe.ReplaceAllString(s, "${1}<ident>${2}<ident>:<num>")
+	s = numericSpanRe.ReplaceAllString(s, "<num>")
+	s = singleParenIdentRe.ReplaceAllString(s, "(<ident>)")
+	s = codeIdentRe.ReplaceAllStringFunc(s, func(tok string) string {
+		if reasonCodeRe.MatchString(tok) {
+			return tok
+		}
+		return "<ident>"
+	})
+	return strings.TrimSpace(s)
+}
+
+var (
+	doubleQuotedLiteralRe = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+	singleQuotedLiteralRe = regexp.MustCompile(`'(?:\\.|[^'\\])'`)
+	numericSpanRe         = regexp.MustCompile(`\b[0-9]+(?:\s*[-–]\s*[0-9]+)?\b`)
+
+	unresolvedHelperShapeRe = regexp.MustCompile(`^(unresolved helper )\S+( call omitted\b)`)
+	scalarShapeNameRe       = regexp.MustCompile(`^(scalar )\S+( mapped to | unused in shaping\b)`)
+	scalarMappedNameRe      = regexp.MustCompile(`( mapped to )\S+( by position\b)`)
+	tpcallSiteShapeRe       = regexp.MustCompile(`^(tpcall )\S+( site omitted\b)`)
+	repeatedFieldShapeRe    = regexp.MustCompile(`^(repeated response field )\S+(: occurrence loop values unresolved\b)`)
+	tpPlaceholderShapeRe    = regexp.MustCompile(`^(tp:)\S+(\s+—\s+)\S+:\S+`)
+
+	singleParenIdentRe = regexp.MustCompile(`\([A-Za-z_][A-Za-z0-9_]*\)`)
+
+	// codeIdentRe matches code-like identifiers in one pass. Reason codes
+	// are matched first so they survive untouched.
+	codeIdentRe = regexp.MustCompile(
+		`\bR-[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*\b` + // reason code: keep verbatim
+			`|\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b` + // qualified/dotted
+			`|\b[A-Za-z_][A-Za-z0-9]*_[A-Za-z0-9_]*\b` + // snake_case
+			`|\b(?:[A-Z]+[a-z][A-Za-z0-9_]*|[a-z][a-z0-9]*[A-Z][A-Za-z0-9_]*)\b` + // Pascal/camel
+			`|\b[A-Za-z_][A-Za-z0-9_]*[0-9][A-Za-z0-9_]*\b`) // letter+digit
+	reasonCodeRe = regexp.MustCompile(`^R-[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*$`)
+)
+
 // Gap is one TODO found in an emitted tree.
 type Gap struct {
 	// File is the emitted file's path relative to the tree root, slash-
@@ -409,14 +544,40 @@ type Gap struct {
 // Census is the gap tally. ByCode is the primary KPI; the rest are cuts of
 // the same population, so a phase can show WHERE a drop happened without
 // re-deriving anything.
+//
+// Total and ByCode count OCCURRENCES (one per emitted TODO). The
+// uniqueness/repeat fields are additive reporting cuts of that same
+// population, kept separate so duplicate per-site/per-endpoint comments are
+// never mistaken for resolved work:
+//
+//   - UniqueMessages / ExactRepeatOccurrences use exact message text;
+//   - UniqueShapes / RepeatOccurrences / ByShape use MessageShape's
+//     deterministic normalized message-shape grouping. That grouping is a
+//     repeat-occurrence proxy, NOT a semantic root-cause count: prose cannot
+//     recover a dataflow root. Distinct shapes stay distinct.
+//
+// RepeatOccurrences is Total - UniqueShapes (occurrences that share a
+// normalized shape with at least one other occurrence); it is a subset of
+// the raw occurrences, never an addition to or replacement for Total.
 type Census struct {
 	Total    int            `json:"total"`
 	ByCode   map[string]int `json:"by_code"`
 	ByMethod map[string]int `json:"by_method,omitempty"`
 	ByFile   map[string]int `json:"by_file,omitempty"`
+
+	UniqueMessages         int            `json:"unique_messages"`
+	ExactRepeatOccurrences int            `json:"exact_repeat_occurrences"`
+	UniqueShapes           int            `json:"unique_shapes"`
+	RepeatOccurrences      int            `json:"repeat_occurrences"`
+	ByShape                map[string]int `json:"by_shape,omitempty"`
+
 	// Gaps keeps every finding so -json is enough to diff two phases
 	// without re-reading both trees.
 	Gaps []Gap `json:"gaps,omitempty"`
+
+	// messages tracks exact-message uniqueness incrementally in Add; it is
+	// not serialized (UniqueMessages carries the count).
+	messages map[string]int
 }
 
 // Add folds one gap into the census.
@@ -430,10 +591,22 @@ func (c *Census) Add(g Gap) {
 	if c.ByFile == nil {
 		c.ByFile = map[string]int{}
 	}
+	if c.ByShape == nil {
+		c.ByShape = map[string]int{}
+	}
+	if c.messages == nil {
+		c.messages = map[string]int{}
+	}
 	c.Total++
 	c.ByCode[g.Reason]++
 	c.ByMethod[g.Method]++
 	c.ByFile[g.File]++
+	c.messages[g.Message]++
+	c.ByShape[MessageShape(g.Message)]++
+	c.UniqueMessages = len(c.messages)
+	c.UniqueShapes = len(c.ByShape)
+	c.ExactRepeatOccurrences = c.Total - c.UniqueMessages
+	c.RepeatOccurrences = c.Total - c.UniqueShapes
 	c.Gaps = append(c.Gaps, g)
 }
 
@@ -762,9 +935,13 @@ func (r *WalkReport) Render(w *strings.Builder) {
 		}
 		fmt.Fprintf(w, "  %-28s %5d  %3d%%\n", code, n, pct)
 	}
+	fmt.Fprintf(w, "  occurrences: %d; unique exact messages: %d (%d exact repeat(s)); unique message shapes: %d (%d repeat(s) by normalized shape; shape grouping is deterministic and not a semantic root-cause count)\n",
+		r.Census.Total, r.Census.UniqueMessages, r.Census.ExactRepeatOccurrences,
+		r.Census.UniqueShapes, r.Census.RepeatOccurrences)
 
 	printTally(w, "by method", r.Census.ByMethod)
 	printTally(w, "by file", r.Census.ByFile)
+	printTally(w, "by message shape (normalized; not semantic root causes)", r.Census.ByShape)
 
 	if r.Reconcile != nil {
 		r.Reconcile.Render(w)
