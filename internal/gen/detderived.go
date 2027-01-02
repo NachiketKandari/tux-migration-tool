@@ -1055,6 +1055,16 @@ func (d *detDerivedCtx) resolveIdent(name string, line, depth int, visited map[s
 			return name, typ, true
 		}
 	}
+	// A dominating assignment between a read and the use (for example an
+	// increment of a fetched counter) overrides the read producer. The
+	// recursive RHS lookup carries host in visited, so it still falls back to
+	// the producer for the fetched value instead of recursing forever.
+	if !visited[host] {
+		visited[host] = true
+		if expr, typ, _, ok := d.resolveAssignedHost(host, line, depth+1, visited); ok {
+			return expr, typ, true
+		}
+	}
 	if d.scalarCaps != nil {
 		if cap, ok := d.scalarCaps[host]; ok {
 			if expr := detProducerExpr(cap); expr != "" {
@@ -1085,12 +1095,6 @@ func (d *detDerivedCtx) resolveIdent(name string, line, depth int, visited map[s
 					return lit, typ, true
 				}
 			}
-		}
-	}
-	if !visited[host] {
-		visited[host] = true
-		if expr, typ, _, ok := d.resolveAssignedHost(host, line, depth+1, visited); ok {
-			return expr, typ, true
 		}
 	}
 	return "", "", false

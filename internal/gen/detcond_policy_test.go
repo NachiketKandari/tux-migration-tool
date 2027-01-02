@@ -762,6 +762,94 @@ const synRepeatedPredSrc = `void SVC_REPEAT_PRED(TPSVCINFO *rqst) {
 }
 `
 
+func TestDisjunctiveComparisonTautologyIsSimplified(t *testing.T) {
+	ctx := detCondCtx{
+		reqByHost: map[string]string{normHost("c_ord"): "OrdTyp"},
+		reqTypes:  map[string]string{"ordtyp": "string"},
+	}
+	for _, cond := range []string{
+		`strcmp(c_ord, "P") == 0 || strcmp(c_ord, "NS") || strcmp(c_ord, "NF")`,
+		`strcmp(c_ord, "NS") || strcmp(c_ord, "NF")`,
+		`c_ord != 'A' || c_ord != 'B'`,
+		`c_ord == 'A' || c_ord != 'A'`,
+	} {
+		e := parseDetCond(cond)
+		got, ok := detGoCond(&e, ctx)
+		if !ok || got != "true" {
+			t.Errorf("tautological predicate %q = %q (ok=%v), want true", cond, got, ok)
+		}
+	}
+	for _, cond := range []string{
+		`strcmp(c_ord, "P") == 0 || strcmp(c_ord, "NF")`,
+		`strcmp(c_ord, "A") == 0 || strcmp(c_ord, "B") == 0`,
+		`c_ord == 'A' || c_ord != 'B'`,
+	} {
+		e := parseDetCond(cond)
+		got, ok := detGoCond(&e, ctx)
+		if !ok || got == "true" {
+			t.Errorf("non-tautological predicate %q = %q (ok=%v), must not be simplified to true", cond, got, ok)
+		}
+	}
+	if got := detSQLExprNumericType(`NVL(CNT_COL, 0)`); got != "int64" {
+		t.Errorf("NVL(...,0) numeric type = %q, want int64", got)
+	}
+	if got := detSQLExprNumericType(`NVL(AMT_COL, 0.0)`); got != "float64" {
+		t.Errorf("NVL(...,0.0) numeric type = %q, want float64", got)
+	}
+	if got := detSQLExprNumericType(`NVL(NAME_COL, '0')`); got != "" {
+		t.Errorf("string-default NVL was inferred numeric: %q", got)
+	}
+	if got := detSQLExprNumericType(`SUBSTR(NAME_COL, 1, 4)`); got != "" {
+		t.Errorf("SUBSTR with numeric args was inferred numeric: %q", got)
+	}
+}
+
+const synHeaderNumericPredSrc = `void SVC_NUM_PRED(TPSVCINFO *rqst) {
+	char c_id[12];
+	char c_mode;
+	FBFR32 *ptr_fml_Ibuffer;
+	FBFR32 *ptr_fml_Obuffer;
+	Fget32(ptr_fml_Ibuffer, FML_ID_CD, 0, c_id, 0);
+	Fget32(ptr_fml_Ibuffer, FML_MODE_FLG, 0, &c_mode, 0);
+	if (c_mode == 'A') {
+		EXEC SQL SELECT NVL(DONE_CNT, 0) INTO :sql_done_cnt FROM T_A WHERE ID = :c_id;
+		sql_done_cnt = sql_done_cnt + 1;
+		EXEC SQL SELECT NVL(TOTAL_CNT, 0) INTO :sql_total_cnt FROM T_A WHERE ID = :c_id;
+		if (sql_done_cnt < sql_total_cnt) {
+			EXEC SQL UPDATE T_SYN SET FLAG = 'Y' WHERE ID = :c_id;
+		} else {
+			EXEC SQL UPDATE T_SYN SET FLAG = 'N' WHERE ID = :c_id;
+		}
+	}
+	tpreturn(TPSUCCESS, 0L, ptr_fml_Obuffer, 0L, 0);
+}
+`
+
+func TestNumericHeaderHostsResolveIncrementPredicateAndElse(t *testing.T) {
+	m := &plan.Mapping{Service: "numpred", Module: "app/numpred",
+		Endpoints: []plan.Endpoint{{Condition: 1, Name: "NumPred", Route: "/num/pred"}}}
+	svc, p := synDetService(t, synHeaderNumericPredSrc, m)
+	body, err := svc.DeterministicControllerBody("NumPred", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body, "strconv.ParseInt") || !strings.Contains(body, " + 1") {
+		t.Errorf("numeric fetched counter increment did not resolve:\n%s", body)
+	}
+	if !strings.Contains(body, " < ") {
+		t.Errorf("numeric comparison predicate did not render:\n%s", body)
+	}
+	if !strings.Contains(body, "} else {") {
+		t.Errorf("else arm after numeric comparison was not rendered:\n%s", body)
+	}
+	if strings.Contains(body, ControlFlowNotRendered) {
+		t.Errorf("numeric comparison branch was left as unrendered:\n%s", body)
+	}
+	if err := parseMethodBody(body); err != nil {
+		t.Errorf("numeric predicate body does not parse: %v\n%s", err, body)
+	}
+}
+
 func TestRepeatedRequestFieldPredicateGapNotInvalidGo(t *testing.T) {
 	m := &plan.Mapping{Service: "repeatpred", Module: "app/repeatpred",
 		Endpoints: []plan.Endpoint{{Condition: 1, Name: "RepeatPred", Route: "/repeat/pred"}}}

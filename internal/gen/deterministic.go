@@ -1057,14 +1057,272 @@ func (s *Service) detResolveCall(origID string, call budget.DBCall) (*detCall, e
 
 // detHostGoType returns the canonical Go scalar type for one normalized host
 // declared in the service source, or "" when the declaration is absent.
+// Pro*C host variables declared in an included table header have no type in
+// the scanned source; for those only, numeric evidence from the SQL select
+// expression that populates the host (for example NVL(col, 0)) or from an
+// arithmetic assignment in the body supplies the scalar kind.
 func (s *Service) detHostGoType(norm string) string {
 	if s == nil || s.Main == nil || norm == "" {
 		return ""
 	}
 	for _, hv := range s.Main.HostVars {
 		if normHost(hv.Name) == norm {
-			return GoTypeFor(hv)
+			if t := GoTypeFor(hv); t != "" {
+				return t
+			}
+			break
 		}
+	}
+	return s.detInferHostNumericType(norm)
+}
+
+// detInferHostNumericType returns "int64"/"float64" only when source facts
+// prove the selected host is numeric: its SELECT expression has a numeric SQL
+// function/default, or the body assigns it an arithmetic expression with a
+// numeric literal. Everything else stays unknown (empty) rather than guessed.
+func (s *Service) detInferHostNumericType(norm string) string {
+	if s == nil || s.Main == nil || norm == "" {
+		return ""
+	}
+	for _, q := range s.Main.Queries {
+		if q == nil || len(q.RowShape) == 0 {
+			continue
+		}
+		exprs := detSelectExpressions(q.SQL)
+		for i, hv := range q.RowShape {
+			if normHost(hv) != norm || i >= len(exprs) {
+				continue
+			}
+			if typ := detSQLExprNumericType(exprs[i]); typ != "" {
+				return typ
+			}
+		}
+	}
+	for _, raw := range s.sourceLines() {
+		lhs, rhs, ok := detParseAssignment(strings.TrimSpace(raw))
+		if !ok || normHost(lhs) != norm {
+			continue
+		}
+		if typ := detArithmeticExprNumericType(rhs); typ != "" {
+			return typ
+		}
+	}
+	return ""
+}
+
+// detSelectExpressions splits the top-level SELECT list of one SQL string.
+func detSelectExpressions(sql string) []string {
+	up := strings.ToUpper(sql)
+	start := strings.Index(up, "SELECT")
+	if start < 0 {
+		return nil
+	}
+	start += len("SELECT")
+	end := len(sql)
+	depth := 0
+	quote := byte(0)
+	for i := start; i < len(sql); i++ {
+		c := sql[i]
+		if quote != 0 {
+			if c == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			quote = c
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth != 0 || (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+				continue
+			}
+			rest := strings.TrimLeft(sql[i:], " \t\n\r")
+			upRest := strings.ToUpper(rest)
+			for _, kw := range []string{"FROM", "INTO"} {
+				if strings.HasPrefix(upRest, kw) {
+					if len(upRest) == len(kw) || upRest[len(kw)] == ' ' || upRest[len(kw)] == '\t' || upRest[len(kw)] == '\n' || upRest[len(kw)] == '\r' {
+						end = i
+						i = len(sql)
+						break
+					}
+				}
+			}
+		}
+	}
+	list := strings.TrimSpace(sql[start:end])
+	if list == "" {
+		return nil
+	}
+	return detSplitTopLevel(list, ',')
+}
+
+// detSQLExprNumericType classifies a SQL select expression as numeric only
+// from an explicit numeric SQL construct or a numeric default argument. It
+// never infers from column names.
+func detSQLExprNumericType(expr string) string {
+	u := detStripSQLStrings(expr)
+	up := strings.ToUpper(u)
+	if strings.Contains(up, "SUM(") || strings.Contains(up, "COUNT(") || strings.Contains(up, "AVG(") || strings.Contains(up, "ROUND(") {
+		if strings.Contains(u, ".") {
+			return "float64"
+		}
+		return "int64"
+	}
+	for _, fn := range []string{"NVL(", "COALESCE("} {
+		for pos := 0; ; {
+			idx := strings.Index(up[pos:], fn)
+			if idx < 0 {
+				break
+			}
+			open := pos + idx + len(fn) - 1
+			close := detMatchingParen(u, open)
+			if close < 0 {
+				break
+			}
+			args := detSplitTopLevel(u[open+1:close], ',')
+			for _, arg := range args[1:] {
+				if typ := detNumericLiteralType(arg); typ != "" {
+					return typ
+				}
+			}
+			pos = close + 1
+		}
+	}
+	return ""
+}
+
+func detMatchingParen(s string, open int) int {
+	if open < 0 || open >= len(s) || s[open] != '(' {
+		return -1
+	}
+	depth := 0
+	quote := byte(0)
+	for i := open; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func detStripSQLStrings(s string) string {
+	var b strings.Builder
+	quote := byte(0)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func detNumericLiteralType(raw string) string {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return ""
+	}
+	if t[0] == '+' || t[0] == '-' {
+		t = strings.TrimSpace(t[1:])
+	}
+	if t == "" {
+		return ""
+	}
+	hasDigit, hasDot := false, false
+	for i := 0; i < len(t); i++ {
+		c := t[i]
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+			continue
+		}
+		if c == '.' && !hasDot {
+			hasDot = true
+			continue
+		}
+		return ""
+	}
+	if !hasDigit {
+		return ""
+	}
+	if hasDot {
+		return "float64"
+	}
+	return "int64"
+}
+
+// detArithmeticExprNumericType recognizes a simple arithmetic assignment RHS
+// with a numeric literal (for example `counter + 1`) and returns its numeric
+// kind. A bare literal without an arithmetic operator is intentionally not
+// evidence here: it may seed a string or handle flag.
+func detArithmeticExprNumericType(rhs string) string {
+	r := strings.TrimSpace(rhs)
+	if r == "" {
+		return ""
+	}
+	// Ignore quoted content and reject calls/field syntax that could be a
+	// pointer or composite expression.
+	clean := detStripSQLStrings(r)
+	if strings.ContainsAny(clean, "[]()") || strings.Contains(clean, "->") {
+		return ""
+	}
+	hasOp := strings.ContainsAny(clean, "+-*/%")
+	if !hasOp {
+		return ""
+	}
+	// Find the first numeric literal token.
+	for i := 0; i < len(clean); i++ {
+		c := clean[i]
+		if c < '0' || c > '9' {
+			continue
+		}
+		if i > 0 && ((clean[i-1] >= 'A' && clean[i-1] <= 'Z') || (clean[i-1] >= 'a' && clean[i-1] <= 'z') || clean[i-1] == '_') {
+			continue
+		}
+		j := i
+		hasDot := false
+		for j < len(clean) && ((clean[j] >= '0' && clean[j] <= '9') || (clean[j] == '.' && !hasDot)) {
+			if clean[j] == '.' {
+				hasDot = true
+			}
+			j++
+		}
+		if hasDot {
+			return "float64"
+		}
+		return "int64"
 	}
 	return ""
 }

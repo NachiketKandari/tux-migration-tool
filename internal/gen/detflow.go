@@ -621,14 +621,21 @@ func (r *detFlowRenderer) deriveElseCond(n *flow.Node) (string, bool) {
 func findPrevChainBranches(nodes []*flow.Node, target *flow.Node) ([]*flow.Node, bool) {
 	for i, n := range nodes {
 		if n == target {
+			// Walk back only through this else arm's own if/elseif chain.
+			// A preceding standalone `if` is not part of the chain, so stop
+			// once the chain's opening `if` is included; continuing across
+			// it would fold an unrelated SQLCODE guard into the else
+			// condition and make the arm unrenderable.
 			start := i
 			for start > 0 {
 				p := nodes[start-1]
-				if p.Kind == flow.KindBranch && (p.Sub == "if" || p.Sub == "elseif") {
-					start--
-					continue
+				if p.Kind != flow.KindBranch || (p.Sub != "if" && p.Sub != "elseif") {
+					break
 				}
-				break
+				start--
+				if p.Sub == "if" {
+					break
+				}
 			}
 			if start == i {
 				return nil, false
@@ -1265,17 +1272,73 @@ func (r *detFlowRenderer) isFetchLoop(n *flow.Node) bool {
 }
 
 func (r *detFlowRenderer) fetchCapture(n *flow.Node) string {
+	if n == nil {
+		return ""
+	}
+	// The loop's QueryIDs include every query whose line span overlaps the
+	// loop body, not only the cursor being fetched. Resolve the FETCH
+	// statement's own cursor name and use only that cursor's query capture(s).
+	if cursor := detFetchCursorName(n); cursor != "" {
+		caps := map[string]bool{}
+		if r.s != nil && r.s.Main != nil {
+			for _, q := range r.s.Main.Queries {
+				if q == nil || !strings.EqualFold(q.CursorName, cursor) {
+					continue
+				}
+				if cap := r.captureByQID[q.ID]; cap != "" {
+					caps[cap] = true
+				}
+			}
+		}
+		if len(caps) == 1 {
+			for cap := range caps {
+				return cap
+			}
+		}
+		// Multiple variants share/select different captures, or none maps:
+		// do not range over an arbitrary store result.
+		return ""
+	}
 	for _, q := range n.QueryIDs {
 		if cap := r.captureByQID[q]; cap != "" {
 			return cap
 		}
 	}
-	for _, ev := range r.allEvents {
-		if ev.dc != nil && ev.line >= n.Line && ev.line <= n.EndLine && ev.dc.capture != "" {
-			return ev.dc.capture
+	return ""
+}
+
+// detFetchCursorName extracts the cursor named by the FETCH SQL statement
+// inside n (not crossing into a nested loop, which owns its own fetch).
+func detFetchCursorName(n *flow.Node) string {
+	if n == nil {
+		return ""
+	}
+	var cursor string
+	var walk func(ns []*flow.Node)
+	walk = func(ns []*flow.Node) {
+		for _, c := range ns {
+			if cursor != "" {
+				return
+			}
+			if c.Kind == flow.KindSQL && c.Sub == "FETCH" {
+				fields := strings.Fields(strings.TrimSpace(c.Text))
+				if len(fields) >= 2 && strings.EqualFold(fields[0], "FETCH") {
+					cur := strings.TrimPrefix(fields[1], ":")
+					cur = strings.Trim(cur, ",;")
+					if cur != "" {
+						cursor = cur
+						return
+					}
+				}
+			}
+			if c.Kind == flow.KindLoop {
+				continue
+			}
+			walk(c.Children)
 		}
 	}
-	return ""
+	walk(n.Children)
+	return cursor
 }
 
 // detFlowRenderState snapshots the renderer's mutable emission/accounting

@@ -282,6 +282,24 @@ func (ctx detCondCtx) identValue(name string) (detVal, bool) {
 		if loc, ok := ctx.locals[host]; ok && loc.goName != "" {
 			return detVal{expr: loc.goName, kind: detKindForType(loc.typ)}, true
 		}
+	}
+	// Derived resolution is assignment-aware: a dominating arithmetic
+	// assignment over a fetched host (counter = counter + 1) must win over
+	// the raw read producer, while merge-less producers still resolve
+	// through detDerivedCtx.resolveIdent's producer fallback.
+	if ctx.derived != nil {
+		if expr, typ, ok := ctx.derived.resolveIdent(name, ctx.line, 1, map[string]bool{}); ok && expr != "" {
+			if host != "" && ctx.producers != nil {
+				if prd, ok := ctx.producers[host]; ok && expr == detProducerExpr(prd) {
+					if v, ok := detProducerCondVal(prd); ok {
+						return v, true
+					}
+				}
+			}
+			return detVal{expr: expr, kind: detKindForType(typ)}, true
+		}
+	}
+	if host != "" {
 		if prd, ok := ctx.producers[host]; ok {
 			if v, ok := detProducerCondVal(prd); ok {
 				return v, true
@@ -300,11 +318,6 @@ func (ctx detCondCtx) identValue(name string) (detVal, bool) {
 			return detVal{expr: pr.Name, kind: detKindForType(pr.Type)}, true
 		}
 	}
-	if ctx.derived != nil {
-		if expr, typ, ok := ctx.derived.resolveIdent(name, ctx.line, 1, map[string]bool{}); ok && expr != "" {
-			return detVal{expr: expr, kind: detKindForType(typ)}, true
-		}
-	}
 	return detVal{}, false
 }
 
@@ -319,6 +332,12 @@ func (ctx detCondCtx) exprValue(e *pred.Expr, parentPrec int) (detVal, bool) {
 		sep := " || "
 		if e.Kind == pred.KindAnd {
 			prec, sep = 2, " && "
+		} else if detCondOrTautology(ctx, e) {
+			// A disjunction such as `x != "A" || x != "B"` (including a bare
+			// strcmp truthy term, which is `x != "B"`) is true for every
+			// value. Emitting the expanded Go condition is both noisy and a
+			// go-vet suspect-or error; the exact equivalent is `true`.
+			return detVal{expr: "true", kind: detValBool}, true
 		}
 		parts := make([]string, 0, len(e.Items))
 		for i := range e.Items {
@@ -400,6 +419,162 @@ func (ctx detCondCtx) exprValue(e *pred.Expr, parentPrec int) (detVal, bool) {
 	default:
 		return detVal{}, false
 	}
+}
+
+type detCondConstraint struct {
+	key string
+	op  string
+	lit string
+}
+
+// detCondOrTautology reports a provable disjunction tautology: two terms over
+// the same value, either opposite equality/inequality operators against the
+// same literal, or inequalities against two distinct literals. It handles
+// bare strcmp(...) terms as the inequality they denote in C (nonzero means
+// not equal). Terms it cannot resolve are simply ignored; a pair that proves
+// the whole OR true is enough regardless of the other disjuncts.
+func detCondOrTautology(ctx detCondCtx, e *pred.Expr) bool {
+	if e == nil || e.Kind != pred.KindOr {
+		return false
+	}
+	cs := make([]detCondConstraint, 0, len(e.Items))
+	for i := range e.Items {
+		if c, ok := detCondConstraintOf(ctx, &e.Items[i]); ok {
+			cs = append(cs, c)
+		}
+	}
+	for i := 0; i < len(cs); i++ {
+		for j := i + 1; j < len(cs); j++ {
+			if cs[i].key == "" || cs[i].key != cs[j].key {
+				continue
+			}
+			if cs[i].op == "!=" && cs[j].op == "!=" && cs[i].lit != cs[j].lit {
+				return true
+			}
+			if cs[i].op != cs[j].op && cs[i].lit == cs[j].lit {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func detCondConstraintOf(ctx detCondCtx, e *pred.Expr) (detCondConstraint, bool) {
+	if e == nil {
+		return detCondConstraint{}, false
+	}
+	switch e.Kind {
+	case pred.KindCmp:
+		if e.Op != "==" && e.Op != "!=" {
+			return detCondConstraint{}, false
+		}
+		if call, ok := detStrcmpZeroCall(e); ok {
+			if c, ok := detStrcmpConstraint(ctx, call, e.Op); ok {
+				return c, true
+			}
+		}
+		if c, ok := ctx.detCmpConstraintFromValues(e.L, e.R, e.Op); ok {
+			return c, true
+		}
+	case pred.KindCall:
+		if c, ok := detStrcmpConstraint(ctx, e, "!="); ok {
+			return c, true
+		}
+	case pred.KindNot:
+		if e.Inner != nil && e.Inner.Kind == pred.KindCall {
+			if c, ok := detStrcmpConstraint(ctx, e.Inner, "=="); ok {
+				return c, true
+			}
+		}
+	}
+	return detCondConstraint{}, false
+}
+
+// detStrcmpZeroCall extracts the strcmp call from `strcmp(...) == 0` (or the
+// reversed literal-first form).
+func detStrcmpZeroCall(e *pred.Expr) (*pred.Expr, bool) {
+	if e == nil || e.Kind != pred.KindCmp {
+		return nil, false
+	}
+	isCall := func(x *pred.Expr) bool {
+		return x != nil && x.Kind == pred.KindCall && x.Name == "strcmp" && len(x.Args) == 2
+	}
+	isZero := func(x *pred.Expr) bool {
+		return x != nil && x.Kind == pred.KindLit && strings.TrimSpace(x.Text) == "0"
+	}
+	if isCall(e.L) && isZero(e.R) {
+		return e.L, true
+	}
+	if isCall(e.R) && isZero(e.L) {
+		return e.R, true
+	}
+	return nil, false
+}
+
+// detStrcmpConstraint resolves the two strcmp operands and identifies which
+// side is the compared value and which is the literal (delivered either as a
+// quoted literal or as a compile-time define/macro that resolves to one).
+func detStrcmpConstraint(ctx detCondCtx, call *pred.Expr, op string) (detCondConstraint, bool) {
+	if call == nil || call.Kind != pred.KindCall || call.Name != "strcmp" || len(call.Args) != 2 {
+		return detCondConstraint{}, false
+	}
+	a, okA := detStrcmpOperand(call.Args[0], ctx)
+	b, okB := detStrcmpOperand(call.Args[1], ctx)
+	if !okA || !okB || a == "" || b == "" {
+		return detCondConstraint{}, false
+	}
+	aLit, bLit := detIsStringLiteralExpr(a), detIsStringLiteralExpr(b)
+	switch {
+	case aLit && !bLit:
+		return detCondConstraint{key: b, op: op, lit: a}, true
+	case bLit && !aLit:
+		return detCondConstraint{key: a, op: op, lit: b}, true
+	default:
+		return detCondConstraint{}, false
+	}
+}
+
+func detIsStringLiteralExpr(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
+		return false
+	}
+	_, err := strconv.Unquote(s)
+	return err == nil
+}
+
+// detCmpConstraintFromValues classifies a direct equality/inequality when
+// exactly one side resolves to a literal value and the other to a value.
+func (ctx detCondCtx) detCmpConstraintFromValues(lNode, rNode *pred.Expr, op string) (detCondConstraint, bool) {
+	if lNode == nil || rNode == nil {
+		return detCondConstraint{}, false
+	}
+	l, okL := ctx.exprValue(lNode, 4)
+	r, okR := ctx.exprValue(rNode, 4)
+	if !okL || !okR || l.expr == "" || r.expr == "" || l.kind == detValBool || r.kind == detValBool || l.kind == detValSlice || r.kind == detValSlice {
+		return detCondConstraint{}, false
+	}
+	lLit, rLit := detValIsLiteral(l), detValIsLiteral(r)
+	switch {
+	case lLit && !rLit:
+		return detCondConstraint{key: r.expr, op: op, lit: l.expr}, true
+	case rLit && !lLit:
+		return detCondConstraint{key: l.expr, op: op, lit: r.expr}, true
+	default:
+		return detCondConstraint{}, false
+	}
+}
+
+func detValIsLiteral(v detVal) bool {
+	switch v.kind {
+	case detValString:
+		return detIsStringLiteralExpr(v.expr)
+	case detValNumber:
+		return detNumericLiteralType(v.expr) != ""
+	case detValBool:
+		return v.expr == "true" || v.expr == "false"
+	}
+	return false
 }
 
 func detLiteralVal(text string) (detVal, bool) {

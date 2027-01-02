@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"tux-migration-tool/internal/flow"
+	"tux-migration-tool/internal/ir"
 	"tux-migration-tool/internal/plan"
 	"tux-migration-tool/internal/walkreport"
 )
@@ -685,5 +686,81 @@ func TestCForInfiniteLoopRendersCallInside(t *testing.T) {
 	}
 	if again.Body != body {
 		t.Errorf("rerun not byte-identical")
+	}
+}
+
+const synElseAfterStandaloneIfSrc = `void SVC_ELSE_CHAIN(TPSVCINFO *rqst) {
+	char c_mode;
+	char c_kind;
+	FBFR32 *ptr_fml_Ibuffer;
+	FBFR32 *ptr_fml_Obuffer;
+	Fget32(ptr_fml_Ibuffer, FML_MODE_FLG, 0, &c_mode, 0);
+	Fget32(ptr_fml_Ibuffer, FML_KIND_FLG, 0, &c_kind, 0);
+	if (c_mode == 'A') {
+		if (c_kind == 'X') {
+			EXEC SQL SELECT A INTO :sql_a FROM T_A WHERE K = 1;
+		}
+		if (c_kind == 'Y') {
+			userlog("no store work in this arm");
+		} else {
+			EXEC SQL SELECT C INTO :sql_c FROM T_C WHERE K = 1;
+		}
+	}
+	tpreturn(TPSUCCESS, 0L, ptr_fml_Obuffer, 0L, 0);
+}
+`
+
+func TestElseChainStartsAtItsOwningIfNotEarlierSibling(t *testing.T) {
+	m := &plan.Mapping{Service: "elsechain", Module: "app/elsechain",
+		Endpoints: []plan.Endpoint{{Condition: 1, Name: "ElseChain", Route: "/else/chain"}}}
+	svc, p := synDetService(t, synElseAfterStandaloneIfSrc, m)
+	body, err := svc.DeterministicControllerBody("ElseChain", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body, "GetTA(") || !strings.Contains(body, "GetTC(") {
+		t.Errorf("if/else arms after an unrelated standalone if were not rendered:\n%s", body)
+	}
+	if strings.Contains(body, ControlFlowNotRendered) {
+		t.Errorf("else arm reported unrendered:\n%s", body)
+	}
+	// The else condition must negate only its own if guard, not the earlier
+	// unrelated request check.
+	if strings.Contains(body, `!(request.KindFlg == "X")`) {
+		t.Errorf("unrelated preceding if leaked into else condition:\n%s", body)
+	}
+	if !strings.Contains(body, `!(request.KindFlg == "Y")`) {
+		t.Errorf("else condition does not synthesize its own if guard:\n%s", body)
+	}
+	if err := parseMethodBody(body); err != nil {
+		t.Errorf("else-chain body does not parse: %v\n%s", err, body)
+	}
+}
+
+func TestFetchCaptureUsesNamedCursorNotFirstOverlappingQuery(t *testing.T) {
+	n := &flow.Node{
+		Kind: flow.KindLoop, Sub: "while", Line: 1, EndLine: 20,
+		QueryIDs: []string{"q_other", "cur_rows"},
+		Children: []*flow.Node{
+			{Kind: flow.KindSQL, Sub: "SELECT", Text: "SELECT A INTO :x FROM T"},
+			{Kind: flow.KindSQL, Sub: "FETCH", Text: "FETCH :cur_rows INTO :x"},
+		},
+	}
+	r := &detFlowRenderer{
+		s: &Service{Main: &ir.File{Queries: []*ir.Query{
+			{ID: "q_other", StartLine: 2},
+			{ID: "cur_rows", CursorName: "cur_rows"},
+		}}},
+		captureByQID: map[string]string{"q_other": "innerRead", "cur_rows": "rows"},
+	}
+	if got := r.fetchCapture(n); got != "rows" {
+		t.Errorf("fetchCapture = %q, want cursor capture rows (not first overlapping query)", got)
+	}
+	// Two variants of one cursor with different captures are ambiguous: never
+	// range over an arbitrary one.
+	r.captureByQID["cur_rows_2"] = "otherRows"
+	r.s.Main.Queries = append(r.s.Main.Queries, &ir.Query{ID: "cur_rows_2", CursorName: "cur_rows"})
+	if got := r.fetchCapture(n); got != "" {
+		t.Errorf("ambiguous multi-variant cursor capture = %q, want empty gap", got)
 	}
 }
